@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Bevy lens flare by convolution</title>
-<meta name="claude:search" content="A report on a lens glare and ghost plugin for the Bevy game engine that convolves the HDR image with an aperture's diffraction pattern by FFT. It compares renders and clips against Bevy's bloom, shows sun glints off red cars, checks accuracy against an exact convolution, and lists GPU timings by grid size. Dark page with renders, videos, a before and after slider, bar charts and tables.">
+<meta name="claude:search" content="A technical report on bevy_lens_flare, a Bevy plugin that convolves the HDR image with an aperture's diffraction pattern by FFT and adds lens ghosts. It compares renders against Bevy's bloom, describes the method, checks accuracy against an exact convolution, and gives measured GPU times. Dark page with renders, a video, comparison sliders and tables.">
 <link rel="preconnect" href="https://fonts.googleapis.com">
 <link href="https://fonts.googleapis.com/css2?family=Instrument+Sans:wght@500;600&family=Inter:wght@400;500&display=swap" rel="stylesheet">
 <style>
@@ -14,7 +14,7 @@
 html{scroll-padding-top:72px}
 body{margin:0;background:var(--bg);color:var(--ink);font:16px/1.6 Inter,system-ui,sans-serif;overflow-x:clip}
 h1,h2,h3{font-family:"Instrument Sans",Inter,sans-serif;font-weight:600;line-height:1.08;margin:0 0 .5em}
-h1{font-size:clamp(32px,4.6vw,52px);max-width:20ch}
+h1{font-size:clamp(28px,3.6vw,40px);max-width:28ch}
 h2{font-size:clamp(24px,3vw,34px);max-width:30ch}
 h3{font-size:19px}
 p{margin:0 0 1em;max-width:68ch}
@@ -34,9 +34,8 @@ nav a:hover{color:var(--ink)}
 .scroll{overflow-x:auto}
 .hero{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,2.1fr);gap:clamp(20px,3vw,40px);align-items:end}
 .figs{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:20px 24px;margin-top:28px}
-.fig b{display:block;font:600 clamp(30px,3.4vw,42px)/1 "Instrument Sans",sans-serif;color:var(--ink)}
+.fig b{display:block;font:600 22px/1.2 "Instrument Sans",sans-serif;color:var(--ink)}
 .fig span{color:var(--dim);font-size:14px}
-.fig.hot b{color:var(--accent)}
 .cmp{position:relative;border-radius:6px;overflow:hidden;background:#000;aspect-ratio:16/9;user-select:none}
 .cmp img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover}
 .cmp .top{clip-path:inset(0 0 0 var(--x,50%))}
@@ -71,34 +70,34 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
 <script>new MutationObserver(()=>{for(const c of document.querySelectorAll('.stack td:not([data-l])')){let i=0,p=c;while(p=p.previousElementSibling)i+=p.colSpan;c.dataset.l=c.closest('table').rows[0].cells[i]?.textContent||''}}).observe(document,{childList:true,subtree:true})</script>
 </head>
 <body>
-<nav><div class="scroll"><a href="#compare">Compared with bloom</a><a href="#motion">In motion</a><a href="#glint">Car glint</a><a href="#method">How it works</a><a href="#kernel">The kernel</a><a href="#accuracy">Accuracy</a><a href="#cost">Cost</a><a href="#limits">Limits</a><a href="#run">Run it</a></div></nav>
+<nav><div class="scroll"><a href="#compare">Compared with bloom</a><a href="#method">Method</a><a href="#kernel">Kernel and ghosts</a><a href="#accuracy">Accuracy</a><a href="#cost">Cost</a><a href="#limits">Limits</a><a href="#run">Running it</a></div></nav>
 
 <header class="band"><div class="wrap hero">
   <div>
-    <h1>Glare and ghosts from the aperture, in under 4 ms</h1>
-    <p class="lede">A standalone Bevy 0.20 plugin. It convolves the HDR image with the lens's point spread function by FFT, so every bright pixel gets its starburst, halo and ghosts. There are no sprites and no light lists. It replaces Bloom.</p>
+    <h1>bevy_lens_flare: glare and ghosts by FFT convolution</h1>
+    <p class="lede">A Bevy 0.20 plugin that replaces Bloom. It convolves the HDR image with a point spread function computed from an aperture, so every bright pixel gets glare in the shape and colour a real lens would give it, and adds ghosts traced through a lens prescription. There are no sprites and no light lists.</p>
     <div class="figs">
-      <div class="fig hot"><b>3.4–3.9 ms</b><span>GPU, 1024 grid, 1080p, Apple M5</span></div>
-      <div class="fig"><b>1.25 ms</b><span>GPU, 512 grid: soft glow, no spikes</span></div>
-      <div class="fig"><b>3%</b><span>L1 error against an exact convolution</span></div>
-      <div class="fig"><b>0.1%</b><span>energy difference: glare moves light and adds none</span></div>
+      <div class="fig"><b>0.93 ms</b><span>GPU time of the compute pass, 512 grid (default), 1080p, Apple M5</span></div>
+      <div class="fig"><b>2.8 ms</b><span>The same at the 1024 grid, which resolves sharper spikes</span></div>
+      <div class="fig"><b>3%</b><span>L1 error against an exact full-resolution convolution</span></div>
+      <div class="fig"><b>0.1%</b><span>Energy difference between input and output</span></div>
     </div>
   </div>
   <div>
     <div class="cmp" id="hero" style="--x:50%">
-      <img alt="Sun scene with Bevy's bloom" src="sun-bloom.jpg">
-      <img class="top" alt="Sun scene with the lens flare plugin" src="sun-flare.jpg">
+      <img alt="BMW M3 in a studio with Bevy's bloom" src="studio-bloom.jpg">
+      <img class="top" alt="The same frame with the lens flare plugin" src="studio-flare.jpg">
       <div class="rule"></div>
       <span class="tag l">Bloom</span><span class="tag r">Lens flare</span>
       <input type="range" min="0" max="100" value="50" aria-label="Split between bloom and lens flare">
     </div>
-    <p class="cap">Drag across the image. Left: Bevy's <code>Bloom::NATURAL</code>. Right: this plugin with 1% of each pixel's light in the glare and halo 0.15, a third of the physical default below. AgX tonemapping in both.</p>
+    <p class="cap">Drag across the image. Left: Bevy's <code>Bloom::NATURAL</code>. Right: the plugin at its defaults (3-blade aperture, f/8, 512 grid). The reflection of a studio light in the rear wing is red, so its glare is red. ACES fitted tonemapping and SMAA in both.</p>
   </div>
 </div></header>
 
 <section class="band" id="compare"><div class="wrap">
   <h2>Compared with Bevy's bloom</h2>
-  <p>Bloom spreads light with a fixed blur pyramid, so every light gets the same soft disc. Here, the light's shape comes from the iris: seven blades give fourteen spikes, the spikes fan out in colour by wavelength, and a power-law halo carries the long tail. Ghosts are traced through a double-Gauss 50 mm f/2 lens.</p>
+  <p>Bloom spreads light with a blur pyramid, so every source gets the same soft disc. Here the glare's shape comes from the aperture: three blades give six spikes, which fan out in colour by wavelength, and a power-law halo carries the long tail. Each pixel's glare takes that pixel's colour, so coloured reflections give coloured glare without special cases.</p>
   <div class="seg" id="scenes" role="group" aria-label="Scene"></div>
   <div class="cmp" id="cmp" style="--x:50%">
     <img alt="" id="cmpA"><img class="top" alt="" id="cmpB">
@@ -107,79 +106,42 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
     <input type="range" min="0" max="100" value="50" aria-label="Split between bloom and lens flare">
   </div>
   <p class="cap" id="cmpCap"></p>
-</div></section>
-
-<section class="band" id="motion"><div class="wrap">
-  <h2>In motion, the glare follows every bright pixel</h2>
-  <p>The camera walks left past the colonnade, so the sun slides along a pillar's edge. As the pillar covers part of the sun, the glare and its spikes dim smoothly. Nothing is tied to a light, so there is no pop. Four seconds at 60 fps, rendered offscreen at 1280×720.</p>
-  <video src="sun-walk.mp4" controls loop muted playsinline autoplay style="width:100%;border-radius:6px;background:#000"></video>
-  <p class="cap">Left: Bevy's bloom. Right: the lens flare at its defaults.</p>
-</div></section>
-
-<section class="band" id="glint"><div class="wrap two">
-  <div>
-    <h2>A sun glint off a red car flares in the glint's colour</h2>
-    <p>The car scene puts the sun behind the camera, so any flare comes from reflections alone. One car has clear lacquer over red metallic paint, as real car paint does. The other is bare red metal.</p>
-    <p>The lacquer reflects about 4% of the sun at every wavelength, so its glint is white: its brightest pixels sit near 200 in linear units. Bare red metal reflects about 75% of red and little else, so its glint is red and about ten times brighter, near 2,400 in the red channel and 5,000 times the scene's median. The convolution needs no special case for either: each pixel's glare carries its colour, giving a red glow around the bare metal and a white one on the lacquer.</p>
-    <p>The glints blow out, at hundreds of times the surrounding paint, but a starburst's spikes scale with a source's total light, not its peak. A flat windshield turned to the sun sends the camera about 1/12 of the sun disk's light, and the curved bodies far less. With the lens's real diffraction strength, their spikes are faint: the same as a real f/8 lens would show.</p>
-  </div>
-  <div>
-    <img src="glints.jpg" alt="Crops of two glints, flare off and with 1% and 4% of the light in the glare: a red glint on bare metal above, a white glint on lacquered paint below">
-    <p class="cap">Top: bare red metal. Bottom: lacquered. Left to right: no flare, 1% and 4% of the light in the glare (the physical default is 3.1%).</p>
-    <video src="car-dolly-i0.04.mp4" controls loop muted playsinline style="width:100%;border-radius:6px;background:#000;margin-top:14px"></video>
-    <p class="cap">The camera dollies past the cars with 4% of the light in the glare, and the glints slide along the bodies.</p>
-  </div>
-</div></section>
-
-<section class="band" id="garage"><div class="wrap">
-  <h2>Against a dark background, the glints throw stars</h2>
-  <p>The same cars in a dark concrete building, lit by a shaft of sun through a hole in the roof, exposed for the dark at EV 11 instead of 14. Nothing else changed: the plugin is at its physical f/8 default and the glints carry the same light. With no sunlit surfaces around them, their spikes stand out: white off the windshield's glass, red off the bare metal door, and a soft red glow from the curved bodies. Bevy's bloom gives the same glints a faint haze.</p>
-  <div class="two">
-    <img src="garage-flare.jpg" alt="Two red cars in a dark garage, a white starburst on the windshield and a red one on a door panel">
-    <img src="garage-bloom.jpg" alt="The same view with Bevy's bloom: a faint glow and no spikes">
-  </div>
-  <p class="cap">Left: the plugin's physical default. Right: Bevy's <code>Bloom::NATURAL</code>.</p>
-  <video src="garage-dolly.mp4" controls loop muted playsinline style="width:100%;border-radius:6px;background:#000;margin-top:14px"></video>
-  <p class="cap">The camera drifts through the spot where the flat panels reflect the sun: the red star flares, then the white one, then both fade as the reflections leave the lens.</p>
-</div></section>
-
-<section class="band" id="strength"><div class="wrap">
-  <h2>The glare's strength is set by a real lens's diffraction</h2>
-  <p>The starburst is drawn about 38 times larger than a real f/8 lens's, so its spikes read at screen resolution. Far from its core, a diffraction pattern holds energy in proportion to its size: the light beyond a radius falls as 1/r, which the plugin's kernel follows to within 5% from 5 to 40 Airy radii. So the pattern is weighted by the ratio of a real lens's Airy disk (1.22 λ N over a 24 mm full-frame height) to the drawn one, and its spikes carry the same light as the real lens's. At f/8 with the defaults that is 3.1% of each pixel's light, three times the earlier hand-picked 1%. The weight halves with each halving of the f-number, and stays physical at every grid size: smaller grids draw a larger pattern and weight it less. <code>intensity</code> now scales this; 1.0 is the real lens.</p>
-  <img src="physical-intensity.jpg" alt="Sun, car, night and point-light scenes with the physical f/8 glare strength, beside the old default for sun and car">
-  <p class="cap">Left column top two: the old 1% default. Others: physical f/8 strength. The sun gains clear spikes. The car glints stay faint, as they would through a real lens. The night street, with 200,000-nit lamps exposed for the dark, is strongly veiled.</p>
+  <h3 style="margin-top:28px">In motion</h3>
+  <p>The studio scene's camera sequence, 22 seconds at 60 fps, rendered offscreen at 1280×720 with the plugin's defaults. Glare appears and fades as reflections of the studio lights move across the paint, with no popping, because nothing is tied to a light.</p>
+  <video src="studio-shots.mp4" controls loop muted playsinline style="width:100%;border-radius:6px;background:#000"></video>
+  <p class="cap">"[FREE] BMW M3 E30" by Martin Trafas, CC-BY 4.0, from Sketchfab. The paint is replaced with red metal under a thin clear coat, so the light it reflects is red.</p>
 </div></section>
 
 <section class="band" id="method"><div class="wrap">
-  <h2>One forward FFT, one inverse for glare, six small inverses for ghosts</h2>
-  <p>Everything runs in a single compute pass between Bevy's motion blur and tonemapping, plus a fullscreen composite draw.</p>
+  <h2>Method</h2>
+  <p>Everything runs in one compute pass between Bevy's motion blur and tonemapping, followed by a fullscreen composite draw. The FFT is radix-2, one workgroup per line, in workgroup memory. Neighbouring steps are fused into the transforms' load and store, so the pass is four FFT dispatches for the glare and two per ghost blur.</p>
   <div class="steps" id="steps"></div>
+  <p style="margin-top:20px">The glare's weight is physical by default. The drawn pattern is far larger than a real lens's, so its spikes read at screen resolution. Far from its core, a diffraction pattern's energy beyond a radius falls as 1/r, so the drawn pattern is weighted by the ratio of a real Airy disk (1.22 λ N over a 24 mm full-frame height) to the drawn one. At f/8 that is about 3% of each pixel's light. <code>intensity</code> scales it; 1.0 is the real lens.</p>
 </div></section>
 
 <section class="band" id="kernel"><div class="wrap two">
   <div>
-    <h2>The kernel comes from an aperture</h2>
-    <p>The point spread function is the squared magnitude of the pupil's Fourier transform. The pupil is an n-blade iris with rounded corners, plus a few dust specks and scratches. That gives the far-field diffraction at 550 nm.</p>
-    <p>Sixteen copies, from 410 to 710 nm, are each scaled by λ₀/λ and weighted by the CIE colour-matching functions. They sum to linear sRGB, so the spikes spread into colour. Each channel is normalised to unit energy, and a power-law halo, (1 + (r/r₀)²)<sup>−1.25</sup>, carries the scatter in the glass. The kernel is built on the CPU with rustfft only when settings change: about 0.3 s at 1024.</p>
-    <p>Ghosts come from paraxial ray-transfer matrices (Lee and Eisemann 2013). Every pair of reflecting surfaces in the lens gives a scaled, flipped, blurred copy of the image. Reflectance comes from a quarter-wave MgF₂ coating on each air-glass surface (Hullin et al. 2011), which is why ghosts lean magenta and blue. Each ghost's blur is the aperture's shape at its defocus. Ghosts sample one of six blurred copies of the image.</p>
+    <h2>Kernel and ghosts</h2>
+    <p>The point spread function is the squared magnitude of the pupil's Fourier transform. The pupil is an n-blade iris with rounded corners, or a circle, plus a few dust specks and scratches. Sixteen copies from 410 to 710 nm are each scaled by λ₀/λ and weighted by the CIE colour-matching functions, then summed to linear sRGB. Each channel is normalised to unit energy, and a power-law halo, (1 + (r/r₀)²)<sup>−1.25</sup>, models scatter in the glass. The kernel is built on the CPU with rustfft when settings change.</p>
+    <p>Ghosts use paraxial ray-transfer matrices (Lee and Eisemann 2013) through a double-Gauss 50 mm f/2 prescription. Each pair of reflecting surfaces gives a scaled, flipped, blurred copy of the image. Reflectance comes from a quarter-wave MgF₂ coating on each air-glass surface (Hullin et al. 2011). Each ghost's blur is the aperture's shape at its defocus, read from one of six blurred copies of the image.</p>
   </div>
   <div>
-    <img src="psf.png" alt="The glare point spread function on a log scale: fourteen coloured spikes, Airy rings, and a faint diagonal streak from a scratch">
-    <p class="cap">The PSF used in the accuracy check (halo 0.5) over 240 grid texels, log scale across 6.5 decades. The diagonal streak comes from a scratch on the front element.</p>
-    <img src="ghosts.jpg" alt="Sun scene with ghosts boosted thirty times, showing tinted rings and a heptagonal ghost opposite the sun" style="margin-top:20px">
+    <img src="psf.png" alt="A glare point spread function on a log scale: coloured spikes, Airy rings and a faint diagonal streak from a scratch">
+    <p class="cap">A 7-blade PSF (halo 0.5) on a log scale over 6.5 decades. The diagonal streak comes from a scratch on the front element.</p>
+    <img src="ghosts.jpg" alt="Sun scene with ghosts boosted thirty times, showing tinted rings and a polygonal ghost opposite the sun" style="margin-top:20px">
     <p class="cap">Ghosts at 30× their physical strength. At 1×, coated glass makes them faint, as on a real lens.</p>
   </div>
 </div></section>
 
 <section class="band" id="accuracy"><div class="wrap">
-  <h2>Within 3% of an exact full-resolution convolution</h2>
-  <p>The plugin's linear output was compared with <code>scipy.signal.fftconvolve</code> on the same input, using the same PSF dumped from the plugin (<code>tools/validate.py</code>). There are two references. The <b>full-resolution</b> reference is the exact convolution at 1920×1080 with the PSF scaled to screen pixels, so it includes everything the plugin loses by working on a 512×288 image region. The <b>grid</b> reference repeats the plugin's own steps in float64 on the CPU, which isolates the GPU arithmetic.</p>
+  <h2>Accuracy</h2>
+  <p>The plugin's linear output was compared with <code>scipy.signal.fftconvolve</code> on the same input and the same PSF (<code>tools/validate.py</code>). The <b>full-resolution</b> reference is the exact convolution at 1920×1080, so it includes what the plugin loses by working on a downsampled grid. The <b>grid</b> reference repeats the plugin's steps in float64 on the CPU, which isolates the GPU arithmetic. Fusing the passes changed no output value: renders before and after are bit-identical at both grid sizes.</p>
   <div class="scroll"><table class="stack">
     <thead><tr><th>Scene</th><th>Error against full resolution</th><th>Error against grid</th><th>Energy, out ÷ in</th></tr></thead>
     <tbody id="acc"></tbody>
   </table></div>
-  <p class="cap">Error is the L1 of the luminance difference divided by the L1 of the glare term. Ghosts are off, 4% of the light is in the glare, and the grid is 1024.</p>
-  <p>Shifting the reference by a quarter texel either way doubles the error, so the glare is not displaced. Half-float output accounts for about 0.4% of the error. The rest comes from the shader's 16-tap downsample, which only approximates an exact box filter at a 3.75× ratio, and from float32 FFT round-off across sources ten million times brighter than the grey card.</p>
+  <p class="cap">Error is the L1 of the luminance difference divided by the L1 of the glare term. Ghosts off, 4% of the light in the glare, 1024 grid, 7 blades.</p>
+  <p>Shifting the reference by a quarter texel either way doubles the error, so the glare is not displaced. Half-float output accounts for about 0.4% of the error; the rest comes from the 16-tap downsample, which approximates a box filter, and from float32 round-off across sources ten million times brighter than the scene's grey card.</p>
   <img src="val-points-crops.jpg" alt="Four crops around a bright point: input, plugin, full-resolution reference, grid reference">
   <div class="strip"><span>Input</span><span>Plugin</span><span>Exact, full resolution</span><span>Exact, grid resolution</span></div>
   <img src="val-sun-crops.jpg" alt="Four crops around the sun: input, plugin, full-resolution reference, grid reference" style="margin-top:14px">
@@ -188,86 +150,89 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
 
 <section class="band" id="cost"><div class="wrap two">
   <div>
-    <h2>Spikes need the 1024 grid; 512 is a cheaper soft glow</h2>
-    <p>The grid sets how many screen pixels one glare texel covers: 3.75 at 1024, 7.5 at 512 and 15 at 256, for 1080p. A starburst spike can't be narrower than a texel or two. At 512 the spikes blur into a glow much like bloom's. At 256 the core shows the square shape of a single texel, which a smoother upsample in the composite would hide.</p>
-    <img src="grids.jpg" alt="The same point source and car at the 1024, 512 and 256 grids: spikes at 1024, a soft glow at 512, a square core at 256">
-    <p class="cap">Left to right: 1024, 512 and 256 grids. Top: a 10 million nit point with 1% of the light in the glare. Bottom: the cars.</p>
-    <h3 style="margin-top:24px">Blurring ghosts on a half grid halved the cost</h3>
-    <p>Each ghost blur used to be a full-size inverse FFT whose result was then averaged down to half resolution. The disk blurs have almost nothing above the half grid's Nyquist frequency. So each one now takes the low-frequency quarter of the spectrum and transforms it back at N/2. With ghosts boosted 30×, the image changes by a mean of 0.08 on a 0–255 scale.</p>
-    <p>Timings use GPU timestamps at the start and end of the plugin's compute pass: the median of 120 frames at 1920×1080 on an Apple M5. The composite draw is not included. Metal has no timestamps inside encoders and none at a render pass's end, so Bevy's bloom can't be timed the same way here, and frame time isn't GPU-bound in this harness.</p>
+    <h2>Cost</h2>
+    <p>Times are GPU timestamps at the start and end of the plugin's compute pass, on an Apple M5 at 1920×1080: the median over the frames of a 600-frame run of the sun scene. The composite draw is not included.</p>
+    <p>The grid size sets the trade-off. At 1080p one glare texel covers 3.75 screen pixels at 1024, 7.5 at 512 and 15 at 256. Spikes stay sharp at 1024, soften slightly at 512, and at 256 the core shows a single texel's square shape.</p>
+    <img src="grids.jpg" alt="The same point source at the 1024, 512 and 256 grids">
+    <p class="cap">Left to right: 1024, 512 and 256 grids, the same 3-blade point source.</p>
+    <p><b>Against Bloom:</b> not measured. Metal has no timestamps at a render pass's end, so Bevy's bloom can't be timed the same way, and whole-frame time in this harness isn't GPU-bound. A Vulkan or DX12 run with <code>RenderDiagnosticsPlugin</code> would give both numbers. Bloom is a mip chain of small blurs and is expected to be cheaper than any of these grids.</p>
   </div>
   <div>
     <h3>GPU time of the compute pass</h3>
-    <div class="bars" id="bars"></div>
     <div class="scroll"><table>
-      <thead><tr><th>Grid</th><th>Ghosts on</th><th>Ghosts off</th></tr></thead>
-      <tbody><tr><td>1024</td><td class="n">3.86 ms</td><td class="n">3.55 ms</td></tr><tr><td>512</td><td class="n">1.26 ms</td><td class="n">1.25 ms</td></tr><tr><td>256</td><td class="n">0.43 ms</td><td class="n">0.26 ms</td></tr></tbody>
+      <thead><tr><th>Grid</th><th>Ghosts on</th><th>Ghosts off</th><th>Before fusing passes</th></tr></thead>
+      <tbody id="times"></tbody>
     </table></div>
-    <p class="cap">Median of 120 frames, one run each. Run to run, the 1024 grid with ghosts measured from 3.4 to 3.9 ms. In Chrome's WebGPU, the 1024 grid measured 3.7 ms.</p>
-    <p>Skipping the ghost blurs when ghosts are off saves little except at 256, so the full-size transforms dominate. Their column passes read the grid at a large power-of-two stride (8 to 16 KB between elements), which wastes memory bandwidth. Reading tiles of neighbouring columns, or transposing between passes, is the next thing to try, along with half-float spectra and radix-4 butterflies.</p>
+    <p class="cap">Ghosts on uses six blur bins. "Before fusing" is the same build without the fused passes, timed back to back with it in one session. The two "pending" cells are queued behind another job on this machine's GPU.</p>
+    <h3 style="margin-top:24px">What has reduced it</h3>
+    <ul>
+      <li>Ghost blurs are transformed back on a half grid: their disk kernels have almost nothing above its Nyquist frequency. This halved the pass at both grid sizes.</li>
+      <li>Downsample, spectrum multiplies and extraction are fused into the FFT dispatches, and rows that are known to be zero are skipped. Output is unchanged.</li>
+    </ul>
+    <p>Still to try, measured before keeping: half-float spectra, coalesced or transposed column passes (the column FFTs read at an 8–16 KB stride), and radix-4 butterflies.</p>
   </div>
 </div></section>
 
 <section class="band" id="limits"><div class="wrap">
-  <h2>Limits and next steps</h2>
+  <h2>Limits</h2>
   <ul id="limitsList"></ul>
 </div></section>
 
 <section class="band" id="run"><div class="wrap">
-  <h2>Run it</h2>
-  <p>The plugin is <code>~/code/bevy_lens_flare</code>, on Bevy 0.20.1 from crates.io. The example has a points scene, a sunlit colonnade, the colonnade with two red cars, a night street, and the cars in a dark garage. Keys 1–5 switch scenes (the fourth adds red cars to the sun scene, the fifth puts them in a dark garage under a shaft of sun), F toggles the flare, B switches to bloom, G toggles ghosts, . and , scale ghost strength, - and = change the intensity, H steps the halo, [ ] change the blade count, and R cycles the 1024, 512 and 256 grids.</p>
-  <pre><code>cd ~/code/bevy_lens_flare && LF_PLAY=1 LF_SCENE=sun cargo run --release --example lens_flare_eval --features timing</code></pre>
-  <p>The same example runs in the browser on WebGPU. Build it, serve it, then open http://127.0.0.1:8790/?scene=sun:</p>
-  <pre><code>cd ~/code/bevy_lens_flare && tools/build-web.sh && tools/.venv/bin/python tools/serve-web.py 8790 target-web/site</code></pre>
-  <p>To check accuracy, dump the PSF, render linear images with the flare off and on, then compare them:</p>
-  <pre><code>cd ~/code/bevy_lens_flare && cargo test --release dump_psf -- --ignored && LF_SCENE=points LF_HEADLESS=1 LF_HDR=1 LF_OFF=1 LF_TAG=val-points-off cargo run --release --example lens_flare_eval --features timing && LF_SCENE=points LF_HEADLESS=1 LF_HDR=1 LF_GHOSTS=0 LF_TAG=val-points-on cargo run --release --example lens_flare_eval --features timing && tools/.venv/bin/python tools/validate.py out/val-points-off-f030.hdr16 out/val-points-on-f030.hdr16 out/psf-1024.f32 points</code></pre>
+  <h2>Running it</h2>
+  <p>The crate is <code>bevy_lens_flare</code> (private repository, not yet on crates.io), on Bevy 0.20.1. The example <code>lens_flare_eval</code> has these scenes: <code>studio</code> (the BMW), <code>neon</code>, <code>arcade</code> and <code>city</code> (downloaded Sketchfab models, CC-BY 4.0: "HW 4 Cyberpunk Sci-fi Building" by Eh, "Medieval Arcade" by dark_igorek, "Postwar City - Exterior Scene" by Aurélien Martel), and three procedural test scenes: <code>sun</code>, <code>night</code> and <code>points</code>. The models are not in the repository.</p>
+  <pre><code>LF_PLAY=1 LF_SCENE=studio LF_ANIMATE=1 cargo run --release --example lens_flare_eval</code></pre>
+  <p>The same example runs in the browser on WebGPU, with all controls in the page: effect (lens flare, Bevy bloom or none), intensity, halo, ghosts, f-number, aperture (round or 3–16 blades) and grid size. Build and serve it, then open http://127.0.0.1:8790/?scene=studio. With <code>--lan</code> the server uses HTTPS on every interface, so other machines can use WebGPU; it uses a self-signed certificate.</p>
+  <pre><code>tools/build-web.sh && tools/.venv/bin/python tools/serve-web.py 8790 target-web/site</code></pre>
+  <p>To check accuracy, dump the PSF, render linear images with the flare off and on, then compare:</p>
+  <pre><code>cargo test --release dump_psf -- --ignored && LF_SCENE=points LF_HEADLESS=1 LF_HDR=1 LF_OFF=1 LF_TAG=val-points-off cargo run --release --example lens_flare_eval --features timing && LF_SCENE=points LF_HEADLESS=1 LF_HDR=1 LF_GHOSTS=0 LF_TAG=val-points-on cargo run --release --example lens_flare_eval --features timing && tools/.venv/bin/python tools/validate.py out/val-points-off-f030.hdr16 out/val-points-on-f030.hdr16 out/psf-1024.f32 points</code></pre>
 </div></section>
 
 <script>
 {
 const scenes=[
-  {id:'sun',name:'Sunlit colonnade',cap:'The sun just off centre at noon, metal sphere at right, Bevy atmosphere. Exposure EV 14.'},
-  {id:'night',name:'Night street',cap:'Sixteen 200,000-nit street lamps and a pair of 3,000,000-nit headlights. Exposure EV 5.'},
-  {id:'car',name:'Red cars',cap:'The sun behind the camera, out of view: the only flare comes from glints off the cars. Exposure EV 14.'},
-  {id:'points',name:'Point sources',cap:'Five emitters from 100,000 to 10,000,000 nits, with a 400-nit grey card. Exposure EV 9.7.'}
+  {id:'studio',name:'Studio car',cap:'A BMW M3 under three small studio lights, exposure EV 14. The red glare is a light reflected in the red rear wing.'},
+  {id:'sun',name:'Sun behind pillars',cap:'A low sun just off centre, Bevy\'s atmosphere, exposure EV 14. Procedural test scene.'},
+  {id:'night',name:'Night street',cap:'Sixteen 200,000-nit street lamps exposed for the dark at EV 5. At the physical f/8 strength the halo veils the frame, as a real lens shooting into such lamps would. Procedural test scene.'},
+  {id:'points',name:'Point sources',cap:'Five emitters from 100,000 to 10,000,000 nits and a 400-nit card, exposure EV 9.7. Used for the accuracy check.'}
 ];
 const steps=[
-  ['Downsample','The HDR image is area-averaged into the top-left of an N×N grid (512 or 1024). The image spans N/2 along its long side, and the zeros around it keep the circular convolution from wrapping.'],
-  ['Forward FFT','Radix-2 FFT, one workgroup per line in shared memory. Red and green share one complex transform and blue takes another, so three channels cost two transforms.'],
-  ['Glare','Multiply by the PSF spectrum, inverse FFT, and keep the image region. The PSF is symmetric, so its spectrum is real and the packed channels separate exactly.'],
-  ['Ghost blurs','For each of six blur radii, multiply the low-frequency quarter of the spectrum by the aperture disk and inverse FFT at N/2. This keeps light that spills past the frame edge.'],
-  ['Composite','Output = (1 − w) × image + w × glare, where w is the physical glare weight times intensity, plus each ghost: a scaled copy that reads the blur matching its defocus, per channel.']
+  ['Downsample and forward rows','The HDR image is area-averaged into the top-left of an N×N grid as it is loaded for the row FFTs. The image spans N/2 along its long side; the zeros around it stop the circular convolution from wrapping. Red and green share one complex transform and blue takes another.'],
+  ['Forward columns','Column FFTs. Rows below the image are zero, so they are not read.'],
+  ['Glare','The inverse column FFT multiplies by the PSF spectrum as it loads. The PSF is symmetric, so its spectrum is real and the packed channels separate exactly. The inverse row FFT writes the image region straight to a texture.'],
+  ['Ghost blurs','For each of six blur radii, the low-frequency quarter of the spectrum is multiplied by the aperture disk and transformed back at N/2.'],
+  ['Composite','Output = (1 − w) × image + w × glare, where w is the physical glare weight times intensity, plus each ghost: a scaled, flipped copy that reads the blur matching its defocus.']
 ];
-const acc=[['Point sources','3.3%','3.0%','0.999'],['Sunlit colonnade','3.2%','3.6%','0.999']];
-const bars=[['512 grid, full-size blurs',2.42,0],['512 grid, half-grid blurs',1.25,1],['1024 grid, full-size blurs',7.13,0],['1024 grid, half-grid blurs',3.4,1]];
+const acc=[['Point sources','3.3%','3.0%','0.999'],['Sun','3.2%','3.6%','0.999']];
+const times=[["1024","2.81 ms","pending","3.30 ms"],["512 (default)","0.93 ms","pending","1.01 ms"],["256","0.37 ms","0.19 ms","–"]];
 const limits=[
-  'Glare is computed at grid resolution: at 1080p with a 1024 grid, one grid texel is 3.75 screen pixels. The sharp source itself comes from the original image, so this softens only the first few pixels of the spikes.',
-  'The kernel is rebuilt on the CPU, synchronously, when the aperture, starburst size, halo, f-number, lens or resolution changes. That takes 0.3 to 0.9 s. Intensity and ghost brightness are per-frame uniforms and change freely.',
-  'Ghosts use paraxial optics, so their size and position are first-order. Aperture clipping by other elements (vignetting of ghosts) and aberrations are not modelled. An exact trace with rayoptics would show how far the positions drift.',
-  'Physical ghost strength from a coated lens is faint. ghost_intensity scales it for artistic use.',
-  'Bevy\'s bloom could not be timed on Metal, so the cost against bloom is still open. A Vulkan or DX12 run with RenderDiagnosticsPlugin would give both numbers.',
-  'With very bright sources, the power-law halo veils the whole frame. The night street, with 200,000-nit lamps at EV 5, is hazy even with 0.5% of the light in the glare. At the physical strength it is strongly veiled, as a real lens shooting into such lamps would be.'
+  'Glare is computed at grid resolution. The source itself comes from the original image, so this softens only the first few pixels of each spike.',
+  'The kernel is rebuilt on the CPU, synchronously, when the aperture, halo, f-number, lens or grid changes: 0.1 to 0.9 s depending on the grid. Intensity and ghost brightness change freely per frame.',
+  'Ghosts use paraxial optics, so their size and position are first-order. Vignetting of ghosts by other elements and aberrations are not modelled.',
+  'Physical ghost strength from a coated lens is faint; ghost_intensity scales it.',
+  'Very bright sources veil the whole frame through the halo, as a real lens does. Scenes with lamps far brighter than their exposure may want a lower halo or intensity.',
+  'The cost against Bevy\'s bloom is not yet measured (see Cost).'
 ];
-document.getElementById('steps').innerHTML=steps.map(([h,p])=>`<div><h3>${h}</h3><p>${p}</p></div>`).join('');
-document.getElementById('acc').innerHTML=acc.map(r=>`<tr>${r.map((c,i)=>`<td${i?' class="n"':''}>${c}</td>`).join('')}</tr>`).join('');
-const max=Math.max(...bars.map(b=>b[1]));
-document.getElementById('bars').innerHTML=bars.map(([l,v,now])=>`<div class="bar${now?' now':''}"><span>${l}</span><i style="width:${(v/max*100).toFixed(1)}%"></i><em>${v.toFixed(2)} ms</em></div>`).join('');
-document.getElementById('limitsList').innerHTML=limits.map(t=>`<li>${t}</li>`).join('');
+const $=id=>document.getElementById(id);
+$('steps').innerHTML=steps.map(([h,p])=>`<div><h3>${h}</h3><p>${p}</p></div>`).join('');
+$('acc').innerHTML=acc.map(r=>`<tr>${r.map((c,i)=>`<td${i?' class="n"':''}>${c}</td>`).join('')}</tr>`).join('');
+$('times').innerHTML=times.map(r=>`<tr>${r.map((c,i)=>`<td${i?' class="n"':''}>${c}</td>`).join('')}</tr>`).join('');
+$('limitsList').innerHTML=limits.map(t=>`<li>${t}</li>`).join('');
 for(const cmp of document.querySelectorAll('.cmp')){
   const r=cmp.querySelector('input');
   r.addEventListener('input',()=>cmp.style.setProperty('--x',r.value+'%'));
 }
-const seg=document.getElementById('scenes');
+const seg=$('scenes');
 const show=id=>{
   const s=scenes.find(x=>x.id===id);
-  document.getElementById('cmpA').src=`${id}-bloom.jpg`;document.getElementById('cmpA').alt=`${s.name} with bloom`;
-  document.getElementById('cmpB').src=`${id}-flare.jpg`;document.getElementById('cmpB').alt=`${s.name} with lens flare`;
-  document.getElementById('cmpCap').textContent=s.cap;
+  $('cmpA').src=`${id}-bloom.jpg`;$('cmpA').alt=`${s.name} with bloom`;
+  $('cmpB').src=`${id}-flare.jpg`;$('cmpB').alt=`${s.name} with lens flare`;
+  $('cmpCap').textContent=s.cap;
   for(const b of seg.children)b.setAttribute('aria-pressed',b.dataset.id===id);
 };
-seg.innerHTML=scenes.map(s=>`<button type="button" id="scene-${s.id}" data-id="${s.id}" aria-pressed="false">${s.name}</button>`).join('');
+seg.innerHTML=scenes.map(s=>`<button type="button" data-id="${s.id}" aria-pressed="false">${s.name}</button>`).join('');
 seg.addEventListener('click',e=>{const b=e.target.closest('button');if(b)show(b.dataset.id)});
-show('car');
+show('sun');
 }
 </script>
 </body>
