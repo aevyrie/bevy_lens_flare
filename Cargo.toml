@@ -16,6 +16,8 @@ wgpu = { version = "30", default-features = false, optional = true }
 # The demo's downloaded models have JPEG textures.
 [dev-dependencies]
 bevy = { version = "0.20.1", features = ["jpeg"] }
+# For the studio scene's half-float environment maps.
+half = "2"
 
 # The web demo reads its scene from the page's URL. Same version as Bevy's.
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]

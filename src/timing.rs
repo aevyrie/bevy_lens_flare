@@ -1,8 +1,9 @@
 //! GPU timing of the lens flare, for measuring: with the `timing` feature, the compute pass (the
-//! downsample, transforms and blurs: everything but the composite draw) writes timestamps at its
-//! start and end, and its time is logged as percentiles every 120 frames. Pass-level timestamps
-//! are used because Metal has none inside encoders, writes zero for a render pass's end, and
-//! timestamps from separate systems' encoders do not bracket the work between them.
+//! downsample, transforms and blurs) writes timestamps at its start and end, and the composite
+//! draw writes one at its end. Every 120 frames the compute pass's time, and the time from its
+//! start to the composite's end, are logged as percentiles. Pass-level timestamps are used
+//! because Metal has none inside encoders, and timestamps from separate systems' encoders do not
+//! bracket the work between them.
 //!
 //! Needs the device feature `TIMESTAMP_QUERY`; without it, nothing is measured.
 
@@ -22,10 +23,14 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU8, Ordering},
 };
-use wgpu::{ComputePassTimestampWrites, QuerySet, QuerySetDescriptor, QueryType};
+use wgpu::{
+    ComputePassTimestampWrites, QuerySet, QuerySetDescriptor, QueryType, RenderPassTimestampWrites,
+};
 const RING: usize = 8;
 /// Query resolves must start at multiples of 256 bytes.
 const STRIDE: u64 = 256;
+/// Timestamps per frame: the compute pass's start and end, and the composite's end.
+const STAMPS: u32 = 3;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Slot {
@@ -38,7 +43,8 @@ struct State {
     slots: [Slot; RING],
     mapped: [Arc<AtomicU8>; RING],
     frame: usize,
-    samples: Vec<f64>,
+    /// Per frame: the compute pass's time, and the time to the composite's end, in ms.
+    samples: Vec<(f64, f64)>,
 }
 
 #[derive(Resource)]
@@ -71,12 +77,12 @@ fn init(
     let queries = device.wgpu_device().create_query_set(&QuerySetDescriptor {
         label: Some("lens_flare_timing"),
         ty: QueryType::Timestamp,
-        count: (RING * 2) as u32,
+        count: RING as u32 * STAMPS,
     });
     let buffer = |label, usage| {
         device.create_buffer(&BufferDescriptor {
             label: Some(label),
-            size: 16,
+            size: STAMPS as u64 * 8,
             usage,
             mapped_at_creation: false,
         })
@@ -124,16 +130,32 @@ impl Timing {
     pub(crate) fn writes(&self, slot: u32) -> ComputePassTimestampWrites<'_> {
         ComputePassTimestampWrites {
             query_set: &self.queries,
-            beginning_of_pass_write_index: Some(slot * 2),
-            end_of_pass_write_index: Some(slot * 2 + 1),
+            beginning_of_pass_write_index: Some(slot * STAMPS),
+            end_of_pass_write_index: Some(slot * STAMPS + 1),
+        }
+    }
+
+    pub(crate) fn composite_writes(&self, slot: u32) -> RenderPassTimestampWrites<'_> {
+        RenderPassTimestampWrites {
+            query_set: &self.queries,
+            beginning_of_pass_write_index: None,
+            end_of_pass_write_index: Some(slot * STAMPS + 2),
         }
     }
 
     /// Copies the slot's timestamps to its readback buffer, after both passes.
     pub(crate) fn resolve(&self, encoder: &mut CommandEncoder, slot: u32) {
         let offset = slot as u64 * STRIDE;
-        encoder.resolve_query_set(&self.queries, slot * 2..slot * 2 + 2, &self.resolve, offset);
-        encoder.copy_buffer_to_buffer(&self.resolve, offset, &self.readback[slot as usize], 0, 16);
+        let stamps = slot * STAMPS..(slot + 1) * STAMPS;
+        encoder.resolve_query_set(&self.queries, stamps, &self.resolve, offset);
+        let size = STAMPS as u64 * 8;
+        encoder.copy_buffer_to_buffer(
+            &self.resolve,
+            offset,
+            &self.readback[slot as usize],
+            0,
+            size,
+        );
     }
 }
 
@@ -161,27 +183,39 @@ fn read_back(timing: Option<Res<Timing>>) {
                         state.slots[slot] = Slot::Free;
                         continue;
                     };
-                    let stamps: [u64; 2] = bytemuck::pod_read_unaligned(&range[..16]);
+                    let stamps: [u64; STAMPS as usize] =
+                        bytemuck::pod_read_unaligned(&range[..STAMPS as usize * 8]);
                     drop(range);
                     timing.readback[slot].unmap();
                     state.slots[slot] = Slot::Free;
-                    let ms =
-                        stamps[1].wrapping_sub(stamps[0]) as f64 * timing.period_ns as f64 * 1e-6;
-                    if ms > 0.0 && ms < 1000.0 {
-                        state.samples.push(ms);
+                    let ms = |end: usize| {
+                        stamps[end].wrapping_sub(stamps[0]) as f64 * timing.period_ns as f64 * 1e-6
+                    };
+                    let (compute, total) = (ms(1), ms(2));
+                    let valid = |ms: f64| ms > 0.0 && ms < 1000.0;
+                    if valid(compute) && valid(total) {
+                        state.samples.push((compute, total));
                     }
                     if state.samples.len() == 120 {
-                        let mut sorted = state.samples.clone();
-                        sorted.sort_by(f64::total_cmp);
-                        let pct = |p: usize| sorted[(sorted.len() - 1) * p / 100];
-                        info!(
-                            "lens flare timing: GPU ms over {} frames: p10 {:.3}, median {:.3}, p90 {:.3}, max {:.3}",
-                            sorted.len(),
-                            pct(10),
-                            pct(50),
-                            pct(90),
-                            pct(100)
-                        );
+                        for (name, pick) in [
+                            (
+                                "compute pass",
+                                (|s: &(f64, f64)| s.0) as fn(&(f64, f64)) -> f64,
+                            ),
+                            ("with composite", |s| s.1),
+                        ] {
+                            let mut sorted: Vec<f64> = state.samples.iter().map(pick).collect();
+                            sorted.sort_by(f64::total_cmp);
+                            let pct = |p: usize| sorted[(sorted.len() - 1) * p / 100];
+                            info!(
+                                "lens flare timing, {name}: GPU ms over {} frames: p10 {:.3}, median {:.3}, p90 {:.3}, max {:.3}",
+                                sorted.len(),
+                                pct(10),
+                                pct(50),
+                                pct(90),
+                                pct(100)
+                            );
+                        }
                         state.samples.clear();
                     }
                 }
