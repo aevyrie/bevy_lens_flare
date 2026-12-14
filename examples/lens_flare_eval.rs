@@ -3,7 +3,7 @@
 //! Scenes (`LF_SCENE`): `points` (HDR point sources on black, for measuring the convolution),
 //! `sun` (a low sun through an earth atmosphere, behind pillars), `night` (a street of lamps),
 //! `car` (the sun scene with two red cars: one lacquered, one bare metal). `LF_ANIMATE=1` moves
-//! the point sources, or dollies the camera past the cars.
+//! the point sources, or moves the camera past the pillars or the cars.
 //!
 //! - `LF_PLAY=1`: interactive, in a window. The web build is always interactive, and takes its
 //!   scene from the page's `?scene=`. Keys: 1-4 scenes, F lens flare on/off, B Bevy's bloom
@@ -269,7 +269,7 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
         }
         Scene::Sun => {
             camera.insert((
-                Transform::from_xyz(0.0, 1.7, 9.0).looking_to(Vec3::new(0.15, 0.1, -1.0), Vec3::Y),
+                sun_camera(0.0),
                 Exposure { ev100: 14.0 },
                 AtmosphereSettings::default(),
                 AtmosphereEnvironmentMapLight::default(),
@@ -387,8 +387,16 @@ fn setup_scene(
                     shadow_maps_enabled: true,
                     ..default()
                 },
-                // A low sun, to the right of the view's centre.
-                Transform::default().looking_to(Vec3::new(-0.42, -0.09, 1.0), Vec3::Y),
+                // Sun: low, to the right of the view's centre. Car: to the right and behind the
+                // camera, out of view, so the only flare is from the glints off the cars.
+                Transform::default().looking_to(
+                    if *scene == Scene::Car {
+                        Vec3::new(-0.8, -0.45, -0.35)
+                    } else {
+                        Vec3::new(-0.42, -0.09, 1.0)
+                    },
+                    Vec3::Y,
+                ),
                 SunDisk::EARTH,
             ));
             let ground = materials.add(StandardMaterial {
@@ -489,7 +497,7 @@ fn setup_scene(
     }
 }
 
-/// With `LF_ANIMATE=1`, moves the point sources slowly, or dollies the camera past the cars, so
+/// With `LF_ANIMATE=1`, moves the point sources slowly, or moves the camera through the scene, so
 /// clips show how glare and ghosts follow a light.
 fn animate(
     frame: Res<Frame>,
@@ -513,8 +521,19 @@ fn animate(
                 *transform = car_camera(t);
             }
         }
-        _ => {}
+        Scene::Sun => {
+            for mut transform in &mut cameras {
+                *transform = sun_camera(t);
+            }
+        }
+        Scene::Night => {}
     }
+}
+
+/// The sun scene's camera at `t` seconds: it walks left past the colonnade, so the sun passes
+/// behind the pillars.
+fn sun_camera(t: f32) -> Transform {
+    Transform::from_xyz(-0.8 * t, 1.7, 9.0).looking_to(Vec3::new(0.15, 0.1, -1.0), Vec3::Y)
 }
 
 /// The car scene's camera at `t` seconds: it dollies to the right at 1 m/s, looking at the cars.

@@ -128,10 +128,10 @@ pub struct LensFlare {
 impl Default for LensFlare {
     fn default() -> Self {
         Self {
-            intensity: 0.04,
+            intensity: 0.01,
             aperture: Aperture::default(),
             starburst_size: 0.004,
-            halo: 0.5,
+            halo: 0.15,
             f_number: 8.0,
             lens: LensDesign::default(),
             ghost_intensity: 1.0,
