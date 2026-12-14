@@ -18,7 +18,6 @@ use bevy::{
     core_pipeline::{
         FullscreenShader,
         schedule::{Core3d, Core3dSystems},
-        tonemapping::tonemapping,
     },
     ecs::{
         component::Component,
@@ -31,7 +30,6 @@ use bevy::{
     },
     log::info,
     math::UVec2,
-    post_process::bloom::bloom,
     reflect::{Reflect, std_traits::ReflectDefault},
     render::{
         Render, RenderApp, RenderStartup, RenderSystems,
@@ -92,6 +90,11 @@ const GHOST_SCALE: u32 = 2;
 /// units and exposure.
 ///
 /// This replaces [`Bloom`](bevy::post_process::bloom::Bloom); don't use both on one camera.
+///
+/// It runs before temporal antialiasing, which suits it: TAA averages frames after compressing
+/// them (`x / (1 + x)`), which takes most of the light from small bright things that move, such
+/// as lamps seen from a moving camera. Run after TAA, the glare from them would be about a third
+/// as bright. Run before, the glare already holds that light, and TAA smooths it with the rest.
 ///
 /// Limitations:
 /// - Only what is on screen flares: a light just outside the view casts no ghosts.
@@ -211,9 +214,8 @@ impl Plugin for LensFlarePlugin {
             .add_systems(
                 Core3d,
                 lens_flare
-                    .after(bloom)
-                    .before(tonemapping)
-                    .in_set(Core3dSystems::PostProcess),
+                    .before(bevy::anti_alias::taa::temporal_anti_alias)
+                    .in_set(Core3dSystems::EarlyPostProcess),
             );
         #[cfg(feature = "timing")]
         timing::install(app);

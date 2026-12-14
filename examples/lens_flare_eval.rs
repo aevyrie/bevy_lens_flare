@@ -267,12 +267,15 @@ fn count_frames(
 #[derive(Component)]
 struct Loading;
 
-/// The plugin's defaults, but for the showroom's six aperture blades, whose six-point stars
-/// suit the lamps; then any settings from the environment.
+/// The plugin's defaults, but for the showroom's: six aperture blades, whose six-point stars
+/// suit the lamps, and half the glare and less ghosting, so the lamps, which fill much of the
+/// frame, don't haze it over. Then any settings from the environment.
 fn lens_flare_from_env(scene: Scene) -> LensFlare {
     let mut flare = LensFlare::default();
     if scene == Scene::Studio {
         flare.aperture.blades = 6;
+        flare.intensity = 0.5;
+        flare.ghost_intensity = 0.8;
     }
     if let Some(v) = env("LF_INTENSITY") {
         flare.intensity = v;
@@ -340,11 +343,11 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
         }),
         Msaa::Off,
     ));
-    // SMAA, after tonemapping. Not Bevy's TAA: it averages frames in a compressed space
-    // (x / (1 + x)), which squashes a glint far above white to about 1, so the glints would lose
-    // the light that flares. The point sources are measured, so they are left exact.
+    // Temporal antialiasing, which smooths the sparkle of thin chrome and highlights. The lens
+    // flare runs before it, so its glare keeps the light (see `LensFlare`). The point sources
+    // are measured, so they are left exact.
     if *scene != Scene::Points {
-        camera.insert(bevy::anti_alias::smaa::Smaa::default());
+        camera.insert(bevy::anti_alias::taa::TemporalAntiAliasing::default());
     }
     if flag("LF_BLOOM") {
         camera.insert(Bloom::NATURAL);
@@ -607,17 +610,19 @@ fn setup_scene(
                 ),
                 Loading,
             ));
-            // A dark, polished showroom floor, which mirrors the lamps and the car.
+            // A dark matte floor. Any gloss would mirror the environment's softboxes, which
+            // the room's walls hide.
             commands.spawn((
                 Mesh3d(meshes.add(Plane3d::default().mesh().size(60.0, 60.0))),
                 MeshMaterial3d(materials.add(StandardMaterial {
-                    base_color: Color::srgb(0.006, 0.006, 0.007),
-                    perceptual_roughness: 0.3,
-                    reflectance: 0.3,
+                    base_color: Color::srgb(0.03, 0.03, 0.032),
+                    perceptual_roughness: 0.8,
+                    reflectance: 0.0,
                     ..default()
                 })),
             ));
             spawn_showroom_rig(&mut commands, &mut meshes, &mut materials);
+            spawn_showroom_room(&mut commands, &mut meshes, &mut materials);
         }
         Scene::City | Scene::Neon | Scene::Arcade => {
             let model = model_scene(*scene);
@@ -890,6 +895,78 @@ fn spawn_showroom_rig(
     }
 }
 
+/// The showroom's walls and ceiling: dark, matte and close enough to frame the car, with a row
+/// of hidden uplights grazing each wall from the floor. Their scallops of light give the room
+/// depth behind the car without putting more bright sources in view.
+fn spawn_showroom_room(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    const HALF_X: f32 = 6.5;
+    const HALF_Z: f32 = 8.5;
+    const HEIGHT: f32 = 6.0;
+    let wall = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.12, 0.12, 0.125),
+        perceptual_roughness: 0.85,
+        reflectance: 0.2,
+        ..default()
+    });
+    let ceiling = materials.add(StandardMaterial {
+        base_color: Color::BLACK,
+        perceptual_roughness: 0.9,
+        reflectance: 0.0,
+        ..default()
+    });
+    let mut slab = |size: Vec3| meshes.add(Cuboid::from_size(size));
+    for side in [-1.0, 1.0] {
+        commands.spawn((
+            Mesh3d(slab(Vec3::new(0.2, HEIGHT, 2.0 * HALF_Z))),
+            MeshMaterial3d(wall.clone()),
+            Transform::from_xyz(side * (HALF_X + 0.1), HEIGHT / 2.0, 0.0),
+        ));
+        commands.spawn((
+            Mesh3d(slab(Vec3::new(2.0 * HALF_X, HEIGHT, 0.2))),
+            MeshMaterial3d(wall.clone()),
+            Transform::from_xyz(0.0, HEIGHT / 2.0, side * (HALF_Z + 0.1)),
+        ));
+    }
+    commands.spawn((
+        Mesh3d(slab(Vec3::new(2.0 * HALF_X, 0.2, 2.0 * HALF_Z))),
+        MeshMaterial3d(ceiling),
+        Transform::from_xyz(0.0, HEIGHT + 0.1, 0.0),
+    ));
+    // Uplights a little out from each wall, aimed up it.
+    let uplight = |commands: &mut Commands, at: Vec3, inward: Vec3| {
+        commands.spawn((
+            SpotLight {
+                intensity: UPLIGHT_LUMENS,
+                color: Color::srgb(1.0, 0.85, 0.7),
+                range: 20.0,
+                outer_angle: 0.5,
+                inner_angle: 0.2,
+                ..default()
+            },
+            Transform::from_translation(at + inward * 0.35)
+                .looking_at(at + Vec3::Y * HEIGHT - inward * 0.1, inward),
+        ));
+    };
+    for i in 0..6 {
+        let z = -HALF_Z + (i as f32 + 0.5) * 2.0 * HALF_Z / 6.0;
+        uplight(commands, Vec3::new(-HALF_X, 0.05, z), Vec3::X);
+        uplight(commands, Vec3::new(HALF_X, 0.05, z), -Vec3::X);
+    }
+    for i in 0..5 {
+        let x = -HALF_X + (i as f32 + 0.5) * 2.0 * HALF_X / 5.0;
+        uplight(commands, Vec3::new(x, 0.05, -HALF_Z), Vec3::Z);
+        uplight(commands, Vec3::new(x, 0.05, HALF_Z), -Vec3::Z);
+    }
+}
+
+/// An uplight's luminous power, in lumens, as Bevy gives a spotlight's: that of a point light of
+/// the same intensity.
+const UPLIGHT_LUMENS: f32 = 6.0e7;
+
 /// Readies the studio's car for a beauty shot: glossy red metallic paint under a thin clear
 /// coat. The metal's glints are red and reflect about half the light, against the clear coat's
 /// 4%, so when they are sharp they outshine the coat's white ones and the stars are red.
@@ -1133,6 +1210,9 @@ fn studio_environment() -> (Image, Image) {
 /// The studio's camera at `t` seconds: a sequence of shots, each with its own slow move, cut
 /// together.
 fn studio_camera(t: f32) -> Transform {
+    if let (Some(from), Some(at)) = (vec3_env("LF_CAM"), vec3_env("LF_LOOK")) {
+        return Transform::from_translation(from).looking_at(at, Vec3::Y);
+    }
     const SHOT: f32 = 4.5;
     let shot = (t / SHOT) as u32 % 5;
     let s = (t % SHOT) / SHOT;
@@ -1140,34 +1220,32 @@ fn studio_camera(t: f32) -> Transform {
     let e = s * s * (3.0 - 2.0 * s);
     let look = |from: Vec3, at: Vec3| Transform::from_translation(from).looking_at(at, Vec3::Y);
     match shot {
-        // Low along the flank, tracking from the nose to the tail.
-        0 => {
+        // Low at the front three-quarter, close, pushing in slowly. The far lamps hang at the
+        // top of the frame.
+        0 => look(
+            Vec3::new(3.3, 0.5, 4.6).lerp(Vec3::new(2.8, 0.5, 4.0), e),
+            Vec3::new(0.2, 1.3, 0.0),
+        ),
+        // Low along the flank, tracking from the nose to the tail, with the lit wall behind.
+        1 => {
             let z = 2.4 - 4.6 * e;
             look(Vec3::new(3.4, 0.4, z), Vec3::new(0.0, 0.5, z - 0.8))
         }
-        // Low at the front three-quarter, looking up past the car into the lamps, drifting
-        // sideways so they sweep across the frame.
-        1 => look(
-            Vec3::new(3.6, 0.45, 5.0).lerp(Vec3::new(1.5, 0.45, 5.6), e),
-            Vec3::new(0.0, 2.0, 0.0),
+        // Low at the rear three-quarter, drifting sideways, so the lamps sweep across the top of
+        // the frame.
+        2 => look(
+            Vec3::new(4.4, 0.45, -3.4).lerp(Vec3::new(3.2, 0.45, -4.4), e),
+            Vec3::new(0.0, 1.3, 0.0),
         ),
         // Crane up over the roof from the left side.
-        2 => look(
+        3 => look(
             Vec3::new(-4.2, 0.6 + 2.6 * e, 0.8),
             Vec3::new(0.0, 0.7, 0.1),
         ),
-        // Orbit low around the rear three-quarter, looking up into the rig.
-        3 => {
-            let a = (200.0 + 40.0 * e).to_radians();
-            look(
-                Vec3::new(5.2 * a.sin(), 0.45, 5.2 * a.cos()),
-                Vec3::new(0.0, 1.9, -0.5),
-            )
-        }
-        // Low and wide in front, pulling back, with the rig above the car.
+        // Head on and low, pulling back, the rig above the car.
         _ => look(
-            Vec3::new(0.6, 0.35, 4.6).lerp(Vec3::new(0.9, 0.4, 7.5), e),
-            Vec3::new(0.0, 1.8, 0.0),
+            Vec3::new(0.4, 0.4, 4.2).lerp(Vec3::new(0.6, 0.45, 5.4), e),
+            Vec3::new(0.0, 1.4, 0.0),
         ),
     }
 }
