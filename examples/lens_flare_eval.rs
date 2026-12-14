@@ -3,11 +3,14 @@
 //! Scenes (`LF_SCENE`): `points` (HDR point sources on black, for measuring the convolution),
 //! `sun` (a low sun through an earth atmosphere, behind pillars), `night` (a street of lamps),
 //! `car` (the sun scene with two red cars: one lacquered, one bare metal), `garage` (the cars in
-//! a dark building, lit by a shaft of sun through the roof, exposed for the dark). `LF_ANIMATE=1` moves
+//! a dark building, lit by a shaft of sun through the roof, exposed for the dark), `studio` (a
+//! Porsche 911 under studio strip lights; `LF_ANIMATE=1` plays a sequence of camera shots). The
+//! studio needs `assets/scenes/free_1975_porsche_911_930_turbo.glb`, "FREE 1975 Porsche 911 (930)
+//! Turbo" by Lionsharp Studios (CC-BY 4.0), from Sketchfab. `LF_ANIMATE=1` moves
 //! the point sources, or moves the camera past the pillars or the cars.
 //!
 //! - `LF_PLAY=1`: interactive, in a window. The web build is always interactive, and takes its
-//!   scene from the page's `?scene=`. Keys: 1-5 scenes, F lens flare on/off, B Bevy's bloom
+//!   scene from the page's `?scene=`. Keys: 1-6 scenes, F lens flare on/off, B Bevy's bloom
 //!   instead, G ghosts on/off, . , ghost strength x3 / ÷3, - = intensity, H halo, [ ] blade count,
 //!   R cycle the 1024/512/256 grid, mouse + WASD to fly
 //!   (hold the left button to look).
@@ -27,8 +30,8 @@ use bevy::{
     camera_controller::free_camera::{FreeCamera, FreeCameraPlugin},
     core_pipeline::tonemapping::Tonemapping,
     light::{
-        Atmosphere, AtmosphereEnvironmentMapLight, SunDisk, atmosphere::ScatteringMedium,
-        light_consts::lux,
+        Atmosphere, AtmosphereEnvironmentMapLight, GeneratedEnvironmentMapLight, SunDisk,
+        atmosphere::ScatteringMedium, light_consts::lux,
     },
     pbr::AtmosphereSettings,
     post_process::bloom::Bloom,
@@ -47,6 +50,7 @@ enum Scene {
     Night,
     Car,
     Garage,
+    Studio,
 }
 
 impl Scene {
@@ -56,6 +60,7 @@ impl Scene {
             "night" => Scene::Night,
             "car" => Scene::Car,
             "garage" => Scene::Garage,
+            "studio" => Scene::Studio,
             _ => Scene::Sun,
         }
     }
@@ -66,6 +71,7 @@ impl Scene {
             Scene::Night => "night",
             Scene::Car => "car",
             Scene::Garage => "garage",
+            Scene::Studio => "studio",
         }
     }
 }
@@ -175,6 +181,7 @@ fn main() {
 #[derive(Resource, Default)]
 struct Frame {
     count: u32,
+    loaded: Option<u32>,
     started: Option<u32>,
 }
 
@@ -187,15 +194,28 @@ impl Frame {
 fn count_frames(
     mut frame: ResMut<Frame>,
     asset_server: Res<AssetServer>,
-    pipelines: Option<Res<bevy::render::render_resource::PipelineCache>>,
+    loading: Query<&WorldAssetRoot, With<Loading>>,
 ) {
     frame.count += 1;
-    let _ = (asset_server, pipelines);
-    // Pipelines compile in the render world, so give them a fixed number of frames.
-    if frame.started.is_none() && frame.count >= 120 {
+    let loaded = loading
+        .iter()
+        .all(|root| asset_server.is_loaded_with_dependencies(&root.0));
+    if !loaded {
+        frame.loaded = None;
+        return;
+    }
+    let count = frame.count;
+    let loaded_at = *frame.loaded.get_or_insert(count);
+    // Pipelines compile in the render world, so give them a fixed number of frames after the
+    // assets load.
+    if frame.started.is_none() && frame.count >= 120 && frame.count >= loaded_at + 90 {
         frame.started = Some(frame.count);
     }
 }
+
+/// Marks a scene whose frames don't count until it has loaded.
+#[derive(Component)]
+struct Loading;
 
 fn lens_flare_from_env() -> LensFlare {
     let mut flare = LensFlare::default();
@@ -293,6 +313,18 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
         Scene::Garage => {
             camera.insert((car_camera(0.0), Exposure { ev100: 11.0 }));
         }
+        Scene::Studio => {
+            let cubemap = images.add(studio_cubemap(256));
+            camera.insert((
+                studio_camera(0.0),
+                Exposure { ev100: 11.0 },
+                GeneratedEnvironmentMapLight {
+                    environment_map: cubemap,
+                    intensity: STUDIO_RADIANCE,
+                    ..default()
+                },
+            ));
+        }
         Scene::Night => {
             camera.insert((
                 Transform::from_xyz(-1.5, 1.6, 6.0)
@@ -301,7 +333,8 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
             ));
         }
     }
-    if flag("LF_PLAY") {
+    // Interactive (and always on the web): render to the window and fly.
+    if cfg!(target_arch = "wasm32") || flag("LF_PLAY") {
         camera.insert(FreeCamera::default());
         return;
     }
@@ -335,6 +368,7 @@ struct Swing(f32);
 fn setup_scene(
     mut commands: Commands,
     scene: Res<Scene>,
+    asset_server: Res<AssetServer>,
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut media: ResMut<Assets<ScatteringMedium>>,
@@ -453,6 +487,42 @@ fn setup_scene(
                 spawn_cars(&mut commands, &mut meshes, &mut materials);
             }
         }
+        Scene::Studio => {
+            commands.spawn((
+                WorldAssetRoot(
+                    asset_server.load(
+                        GltfAssetLabel::Scene(0)
+                            .from_asset("scenes/free_1975_porsche_911_930_turbo.glb"),
+                    ),
+                ),
+                // The model is about 1.4 times a real 911's length.
+                Transform::from_scale(Vec3::splat(0.7)),
+                Loading,
+            ));
+            // A dark, glossy floor, which mirrors the car and the strip lights.
+            commands.spawn((
+                Mesh3d(meshes.add(Plane3d::default().mesh().size(60.0, 60.0))),
+                MeshMaterial3d(materials.add(StandardMaterial {
+                    base_color: Color::srgb(0.02, 0.02, 0.022),
+                    perceptual_roughness: 0.45,
+                    ..default()
+                })),
+            ));
+            // A small, hard spot high to the front left, aimed at the car, for sharp glints on
+            // the chrome and paint.
+            commands.spawn((
+                SpotLight {
+                    intensity: 2.0e6,
+                    radius: 0.02,
+                    range: 60.0,
+                    outer_angle: 0.35,
+                    inner_angle: 0.25,
+                    shadow_maps_enabled: true,
+                    ..default()
+                },
+                Transform::from_xyz(-5.0, 6.0, 7.0).looking_at(Vec3::new(0.0, 0.6, 0.0), Vec3::Y),
+            ));
+        }
         Scene::Garage => {
             commands.spawn((
                 DirectionalLight {
@@ -548,6 +618,11 @@ fn animate(
                 *transform = car_camera(t);
             }
         }
+        Scene::Studio => {
+            for mut transform in &mut cameras {
+                *transform = studio_camera(t);
+            }
+        }
         // Slower, and through the spot the flat panels reflect the sun to, at 2.5 s.
         Scene::Garage => {
             for mut transform in &mut cameras {
@@ -616,6 +691,121 @@ fn spawn_garage(
         (Vec3::new(hx1, top, hz0), Vec3::new(x1, top + 0.3, hz1)),
     ] {
         commands.spawn((slab(min, max), MeshMaterial3d(concrete.clone())));
+    }
+}
+
+/// The studio environment's radiance scale, in cd/m², for a cubemap value of 1: the strip
+/// lights' brightness.
+const STUDIO_RADIANCE: f32 = 20_000.0;
+
+/// A black studio with softboxes, as a cubemap of `size` texels a side: two long strips overhead
+/// along the car, a tall strip to its right, and a wide, dimmer box to its left. Their
+/// reflections are the bands of light that run over the car's curves.
+fn studio_cubemap(size: u32) -> Image {
+    use bevy::render::render_resource::{
+        Extent3d, TextureDimension, TextureViewDescriptor, TextureViewDimension,
+    };
+    let radiance = |d: Vec3| -> f32 {
+        let mut value = if d.y < 0.0 { 0.0008 } else { 0.0003 };
+        if d.y > 0.05 {
+            let p = Vec2::new(d.x, d.z) / d.y;
+            if ((p.x - 0.45).abs() < 0.07 || (p.x + 0.45).abs() < 0.07) && p.y.abs() < 1.6 {
+                value = 1.0;
+            }
+        }
+        if d.x > 0.05 {
+            let q = Vec2::new(d.z, d.y) / d.x;
+            if (q.x + 0.3).abs() < 0.05 && q.y > -0.1 && q.y < 1.2 {
+                value = 1.0;
+            }
+        }
+        if d.x < -0.05 {
+            let q = Vec2::new(d.z, d.y) / -d.x;
+            if q.x.abs() < 0.5 && q.y > 0.35 && q.y < 0.8 {
+                value = 0.25;
+            }
+        }
+        value
+    };
+    let mut data = Vec::with_capacity((size * size * 6 * 16) as usize);
+    for face in 0..6 {
+        for y in 0..size {
+            for x in 0..size {
+                let u = 2.0 * (x as f32 + 0.5) / size as f32 - 1.0;
+                let v = 2.0 * (y as f32 + 0.5) / size as f32 - 1.0;
+                // Face order and orientation as WebGPU samples a cube texture.
+                let d = match face {
+                    0 => Vec3::new(1.0, -v, -u),
+                    1 => Vec3::new(-1.0, -v, u),
+                    2 => Vec3::new(u, 1.0, v),
+                    3 => Vec3::new(u, -1.0, -v),
+                    4 => Vec3::new(u, -v, 1.0),
+                    _ => Vec3::new(-u, -v, -1.0),
+                }
+                .normalize();
+                let r = radiance(d);
+                for c in [r, r, r, 1.0] {
+                    data.extend_from_slice(&c.to_le_bytes());
+                }
+            }
+        }
+    }
+    let mut image = Image::new(
+        Extent3d {
+            width: size,
+            height: size,
+            depth_or_array_layers: 6,
+        },
+        TextureDimension::D2,
+        data,
+        TextureFormat::Rgba32Float,
+        default(),
+    );
+    image.texture_view_descriptor = Some(TextureViewDescriptor {
+        dimension: Some(TextureViewDimension::Cube),
+        ..default()
+    });
+    image
+}
+
+/// The studio's camera at `t` seconds: a sequence of shots, each with its own slow move, cut
+/// together.
+fn studio_camera(t: f32) -> Transform {
+    const SHOT: f32 = 4.5;
+    let shot = (t / SHOT) as u32 % 5;
+    let s = (t % SHOT) / SHOT;
+    // Ease in and out, so moves start and stop gently.
+    let e = s * s * (3.0 - 2.0 * s);
+    let look = |from: Vec3, at: Vec3| Transform::from_translation(from).looking_at(at, Vec3::Y);
+    match shot {
+        // Low along the flank, tracking from the nose to the tail.
+        0 => {
+            let z = 2.4 - 4.6 * e;
+            look(Vec3::new(3.4, 0.4, z), Vec3::new(0.0, 0.5, z - 0.8))
+        }
+        // Push in on the front three-quarter.
+        1 => look(
+            Vec3::new(3.6, 1.0, 5.6).lerp(Vec3::new(2.4, 0.7, 4.0), e),
+            Vec3::new(0.2, 0.5, 1.6),
+        ),
+        // Crane up over the roof from the left side.
+        2 => look(
+            Vec3::new(-4.2, 0.6 + 2.6 * e, 0.8),
+            Vec3::new(0.0, 0.7, 0.1),
+        ),
+        // Orbit around the rear three-quarter.
+        3 => {
+            let a = (200.0 + 40.0 * e).to_radians();
+            look(
+                Vec3::new(5.0 * a.sin(), 0.6, 5.0 * a.cos()),
+                Vec3::new(0.0, 0.55, -0.8),
+            )
+        }
+        // Low and wide in front, pulling back.
+        _ => look(
+            Vec3::new(0.6, 0.3, 5.0).lerp(Vec3::new(0.9, 0.45, 8.5), e),
+            Vec3::new(0.0, 0.55, 0.0),
+        ),
     }
 }
 
@@ -767,6 +957,7 @@ fn controls(
         (KeyCode::Digit3, Scene::Night),
         (KeyCode::Digit4, Scene::Car),
         (KeyCode::Digit5, Scene::Garage),
+        (KeyCode::Digit6, Scene::Studio),
     ] {
         if keys.just_pressed(key) && next != *scene {
             // Relaunch with the other scene: scenes set up lights and the atmosphere globally.
@@ -900,6 +1091,6 @@ fn update_hud(
         .and_then(|d| d.smoothed())
         .unwrap_or(0.0);
     hud.0 = format!(
-        "{mode}\n{ms:.1} ms per frame\n1-4 scene  F flare  B bloom  G ghosts  . , ghost strength  - = intensity  H halo  [ ] blades  R grid size"
+        "{mode}\n{ms:.1} ms per frame\n1-6 scene  F flare  B bloom  G ghosts  . , ghost strength  - = intensity  H halo  [ ] blades  R grid size"
     );
 }

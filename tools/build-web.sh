@@ -10,3 +10,8 @@ wasm-bindgen --target web --no-typescript --out-dir target-web/site \
 wasm-opt -O2 --strip-debug --enable-bulk-memory --enable-nontrapping-float-to-int \
     target-web/site/lens_flare_eval_bg.wasm -o target-web/site/lens_flare_eval_bg.wasm
 cp web/index.html target-web/site/
+# The studio scene's car, when it has been downloaded (see the example's docs).
+if [ -f assets/scenes/free_1975_porsche_911_930_turbo.glb ]; then
+    mkdir -p target-web/site/assets/scenes
+    cp assets/scenes/free_1975_porsche_911_930_turbo.glb target-web/site/assets/scenes/
+fi
