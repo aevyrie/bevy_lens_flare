@@ -2,8 +2,7 @@
 //!
 //! Scenes (`LF_SCENE`): `points` (HDR point sources on black, for measuring the convolution),
 //! `sun` (a low sun through an earth atmosphere, behind pillars), `night` (a street of lamps),
-//! `car` (the sun scene with two red cars: one lacquered, one bare metal), `garage` (the cars in
-//! a dark building, lit by a shaft of sun through the roof), `studio` (a BMW M3 under studio
+//! `studio` (a BMW M3 under studio
 //! lights; `LF_ANIMATE=1` plays a sequence of camera shots), `city` (a ruined street with a low
 //! sun), `neon` (a neon-signed building at night), `arcade` (a tavern lit by fire and lamps).
 //! `LF_ANIMATE=1` moves the point sources, or moves the camera.
@@ -52,8 +51,6 @@ enum Scene {
     Points,
     Sun,
     Night,
-    Car,
-    Garage,
     Studio,
     City,
     Neon,
@@ -65,8 +62,6 @@ impl Scene {
         match name {
             "points" => Scene::Points,
             "night" => Scene::Night,
-            "car" => Scene::Car,
-            "garage" => Scene::Garage,
             "studio" => Scene::Studio,
             "city" => Scene::City,
             "neon" => Scene::Neon,
@@ -80,8 +75,6 @@ impl Scene {
             Scene::Points => "points",
             Scene::Sun => "sun",
             Scene::Night => "night",
-            Scene::Car => "car",
-            Scene::Garage => "garage",
             Scene::Studio => "studio",
             Scene::City => "city",
             Scene::Neon => "neon",
@@ -365,17 +358,6 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
                 AtmosphereEnvironmentMapLight::default(),
             ));
         }
-        Scene::Car => {
-            camera.insert((
-                car_camera(0.0),
-                Exposure { ev100: 14.0 },
-                AtmosphereSettings::default(),
-                AtmosphereEnvironmentMapLight::default(),
-            ));
-        }
-        Scene::Garage => {
-            camera.insert((car_camera(0.0), Exposure { ev100: 11.0 }));
-        }
         Scene::City | Scene::Neon | Scene::Arcade => {
             let model = model_scene(*scene);
             camera.insert((model_camera(&model, 0.0), Exposure { ev100: model.ev100 }));
@@ -568,7 +550,7 @@ fn setup_scene(
                 Transform::from_xyz(0.0, 0.2, -0.5),
             ));
         }
-        Scene::Sun | Scene::Car => {
+        Scene::Sun => {
             commands.spawn(Atmosphere::earth(
                 media.add(ScatteringMedium::earth(256, 256)),
             ));
@@ -578,16 +560,8 @@ fn setup_scene(
                     shadow_maps_enabled: true,
                     ..default()
                 },
-                // Sun: low, to the right of the view's centre. Car: to the right and behind the
-                // camera, out of view, so the only flare is from the glints off the cars.
-                Transform::default().looking_to(
-                    if *scene == Scene::Car {
-                        CAR_SUN
-                    } else {
-                        Vec3::new(-0.42, -0.09, 1.0)
-                    },
-                    Vec3::Y,
-                ),
+                // Low, to the right of the view's centre.
+                Transform::default().looking_to(Vec3::new(-0.42, -0.09, 1.0), Vec3::Y),
                 SunDisk::EARTH,
             ));
             let ground = materials.add(StandardMaterial {
@@ -618,21 +592,6 @@ fn setup_scene(
                 MeshMaterial3d(stone.clone()),
                 Transform::from_xyz(2.8, 6.4, -12.0),
             ));
-            let metal = materials.add(StandardMaterial {
-                base_color: Color::srgb(0.9, 0.9, 0.92),
-                metallic: 1.0,
-                perceptual_roughness: 0.15,
-                ..default()
-            });
-            if *scene == Scene::Sun {
-                commands.spawn((
-                    Mesh3d(meshes.add(Sphere::new(0.8).mesh().uv(64, 32))),
-                    MeshMaterial3d(metal),
-                    Transform::from_xyz(-2.0, 0.8, 2.0),
-                ));
-            } else {
-                spawn_cars(&mut commands, &mut meshes, &mut materials);
-            }
         }
         Scene::Studio => {
             commands.spawn((
@@ -709,23 +668,6 @@ fn setup_scene(
                 Loading,
             ));
         }
-        Scene::Garage => {
-            commands.spawn((
-                DirectionalLight {
-                    illuminance: lux::RAW_SUNLIGHT,
-                    shadow_maps_enabled: true,
-                    ..default()
-                },
-                Transform::default().looking_to(CAR_SUN, Vec3::Y),
-            ));
-            // Dim light from the building's dark interior, standing in for bounced light.
-            commands.insert_resource(GlobalAmbientLight {
-                brightness: 300.0,
-                ..default()
-            });
-            spawn_garage(&mut commands, &mut meshes, &mut materials);
-            spawn_cars(&mut commands, &mut meshes, &mut materials);
-        }
         Scene::Night => {
             let ground = materials.add(StandardMaterial {
                 base_color: Color::srgb(0.12, 0.12, 0.13),
@@ -799,20 +741,9 @@ fn animate(
                 transform.translation.x += 0.01 * (t * 0.7 + swing.0).sin();
             }
         }
-        Scene::Car => {
-            for mut transform in &mut cameras {
-                *transform = car_camera(t);
-            }
-        }
         Scene::Studio => {
             for mut transform in &mut cameras {
                 *transform = studio_camera(t);
-            }
-        }
-        // Slower, and through the spot the flat panels reflect the sun to, at 2.5 s.
-        Scene::Garage => {
-            for mut transform in &mut cameras {
-                *transform = car_camera(0.4 * (t - 2.5));
             }
         }
         Scene::City | Scene::Neon | Scene::Arcade => {
@@ -830,60 +761,10 @@ fn animate(
     }
 }
 
-/// The direction of the car scene's sunlight: from behind the camera and to its right, so the sun
-/// is out of view.
-const CAR_SUN: Vec3 = Vec3::new(-0.8, -0.45, -0.35);
-
 /// The sun scene's camera at `t` seconds: it walks left past the colonnade, so the sun passes
 /// behind the pillars.
 fn sun_camera(t: f32) -> Transform {
     Transform::from_xyz(-0.8 * t, 1.7, 9.0).looking_to(Vec3::new(0.15, 0.1, -1.0), Vec3::Y)
-}
-
-/// A closed concrete building around the cars, with a hole in its roof placed so the sun shines
-/// through onto both cars and their flat panels.
-fn spawn_garage(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-) {
-    let concrete = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.35, 0.34, 0.32),
-        perceptual_roughness: 0.9,
-        ..default()
-    });
-    let asphalt = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.08, 0.08, 0.08),
-        perceptual_roughness: 0.9,
-        ..default()
-    });
-    // (min, max) corners of each slab.
-    let (x0, x1, z0, z1, top) = (-12.0, 12.0, -6.0, 15.0, 4.0);
-    let (hx0, hx1, hz0, hz1) = (5.0, 10.5, 3.0, 7.0);
-    let mut slab = |min: Vec3, max: Vec3| {
-        (
-            Mesh3d(meshes.add(Cuboid::from_size(max - min))),
-            Transform::from_translation((min + max) * 0.5),
-        )
-    };
-    commands.spawn((
-        slab(Vec3::new(x0, -0.1, z0), Vec3::new(x1, 0.0, z1)),
-        MeshMaterial3d(asphalt),
-    ));
-    for (min, max) in [
-        // Walls.
-        (Vec3::new(x0 - 0.3, 0.0, z0), Vec3::new(x0, top, z1)),
-        (Vec3::new(x1, 0.0, z0), Vec3::new(x1 + 0.3, top, z1)),
-        (Vec3::new(x0, 0.0, z0 - 0.3), Vec3::new(x1, top, z0)),
-        (Vec3::new(x0, 0.0, z1), Vec3::new(x1, top, z1 + 0.3)),
-        // The roof, in four pieces around the hole.
-        (Vec3::new(x0, top, z0), Vec3::new(x1, top + 0.3, hz0)),
-        (Vec3::new(x0, top, hz1), Vec3::new(x1, top + 0.3, z1)),
-        (Vec3::new(x0, top, hz0), Vec3::new(hx0, top + 0.3, hz1)),
-        (Vec3::new(hx1, top, hz0), Vec3::new(x1, top + 0.3, hz1)),
-    ] {
-        commands.spawn((slab(min, max), MeshMaterial3d(concrete.clone())));
-    }
 }
 
 /// A scene built around a downloaded model (see the crate docs for sources and credits).
@@ -1139,94 +1020,6 @@ fn studio_camera(t: f32) -> Transform {
             Vec3::new(0.6, 0.3, 5.0).lerp(Vec3::new(0.9, 0.45, 8.5), e),
             Vec3::new(0.0, 0.55, 0.0),
         ),
-    }
-}
-
-/// The car scene's camera at `t` seconds: it dollies to the right at 1 m/s, looking at the cars.
-fn car_camera(t: f32) -> Transform {
-    Transform::from_xyz(-2.5 + t, 1.25, 10.0).looking_at(Vec3::new(1.5, 0.9, 0.0), Vec3::Y)
-}
-
-/// Two red cars in the sun: one with clear lacquer over red metallic paint, as real car paint is,
-/// whose glint is white; one bare red metal, whose glint is red.
-fn spawn_cars(
-    commands: &mut Commands,
-    meshes: &mut Assets<Mesh>,
-    materials: &mut Assets<StandardMaterial>,
-) {
-    let lacquered = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.75, 0.04, 0.03),
-        metallic: 1.0,
-        perceptual_roughness: 0.35,
-        clearcoat: 1.0,
-        clearcoat_perceptual_roughness: 0.03,
-        ..default()
-    });
-    let bare = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.75, 0.04, 0.03),
-        metallic: 1.0,
-        perceptual_roughness: 0.08,
-        ..default()
-    });
-    let bare_panel = bare.clone();
-    let tyre = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.03, 0.03, 0.03),
-        perceptual_roughness: 0.8,
-        ..default()
-    });
-    let ball = meshes.add(Sphere::new(1.0).mesh().uv(96, 48));
-    let wheel = meshes.add(Cylinder::new(0.33, 0.25));
-    for (paint, position, yaw) in [
-        (lacquered, Vec3::new(0.0, 0.0, 3.5), 0.15),
-        (bare, Vec3::new(3.4, 0.0, 1.0), -0.25),
-    ] {
-        commands
-            .spawn((
-                Transform::from_translation(position).with_rotation(Quat::from_rotation_y(yaw)),
-                Visibility::default(),
-            ))
-            .with_children(|car| {
-                car.spawn((
-                    Mesh3d(ball.clone()),
-                    MeshMaterial3d(paint.clone()),
-                    Transform::from_xyz(0.0, 0.65, 0.0).with_scale(Vec3::new(2.2, 0.5, 0.9)),
-                ));
-                car.spawn((
-                    Mesh3d(ball.clone()),
-                    MeshMaterial3d(paint.clone()),
-                    Transform::from_xyz(-0.15, 1.05, 0.0).with_scale(Vec3::new(1.1, 0.42, 0.75)),
-                ));
-                for (x, z) in [(-1.3, -0.8), (-1.3, 0.8), (1.3, -0.8), (1.3, 0.8)] {
-                    car.spawn((
-                        Mesh3d(wheel.clone()),
-                        MeshMaterial3d(tyre.clone()),
-                        Transform::from_xyz(x, 0.33, z)
-                            .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
-                    ));
-                }
-            });
-    }
-    // Flat panels reflect the whole sun disk, unlike the curved bodies, which reflect a sliver of
-    // it. Each is turned to send the sun to the camera's starting point: a windshield, whose
-    // glass reflects about 4% of every colour, and a bare red metal door panel.
-    let glass = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.02, 0.02, 0.025),
-        perceptual_roughness: 0.0,
-        ..default()
-    });
-    let to_camera = |at: Vec3| (car_camera(0.0).translation - at).normalize();
-    let to_sun = -CAR_SUN.normalize();
-    let slab = meshes.add(Cuboid::new(0.7, 0.45, 0.02));
-    for (paint, at) in [
-        (glass, Vec3::new(0.85, 1.15, 3.75)),
-        (bare_panel, Vec3::new(3.6, 0.7, 1.85)),
-    ] {
-        let normal = (to_sun + to_camera(at)).normalize();
-        commands.spawn((
-            Mesh3d(slab.clone()),
-            MeshMaterial3d(paint),
-            Transform::from_translation(at).with_rotation(Quat::from_rotation_arc(Vec3::Z, normal)),
-        ));
     }
 }
 
