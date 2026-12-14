@@ -65,6 +65,9 @@ use std::num::NonZeroU64;
 const MAX_GHOSTS: usize = 32;
 /// The format of the glare and ghost blur layers.
 const LAYER_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+/// The ghosts are drawn at this multiple of the image region's size. At 1, the sharp edges of
+/// lightly blurred ghosts step visibly once upsampled to the screen.
+const GHOST_SCALE: u32 = 2;
 
 /// Lens glare and lens flare: the light a camera lens spreads around bright sources.
 ///
@@ -274,6 +277,8 @@ pub struct KernelCache(EntityHashMap<ViewKernels>);
 pub struct LensFlareTextures {
     glare: CachedTexture,
     blurs: CachedTexture,
+    /// Every ghost, drawn at [`GHOST_SCALE`] times the size of the image region.
+    ghosts: CachedTexture,
 }
 
 /// The image region's size in an `n` grid: half the grid along the image's longer side.
@@ -430,7 +435,9 @@ fn prepare_textures(
                     sample_count: 1,
                     dimension: TextureDimension::D2,
                     format: LAYER_FORMAT,
-                    usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+                    usage: TextureUsages::STORAGE_BINDING
+                        | TextureUsages::TEXTURE_BINDING
+                        | TextureUsages::RENDER_ATTACHMENT,
                     view_formats: &[],
                 },
             )
@@ -442,6 +449,12 @@ fn prepare_textures(
         commands.entity(entity).insert(LensFlareTextures {
             glare: texture("lens_flare_glare", region.x, region.y, 1),
             blurs: texture("lens_flare_blurs", half, half, blur_layers),
+            ghosts: texture(
+                "lens_flare_ghosts",
+                region.x * GHOST_SCALE,
+                region.y * GHOST_SCALE,
+                1,
+            ),
         });
     }
 }
@@ -460,6 +473,8 @@ pub struct LensFlarePipeline {
     compute: Vec<(u32, ComputePipelines)>,
     /// The composite pipeline for each main texture format.
     composite: Vec<(TextureFormat, CachedRenderPipelineId)>,
+    /// Draws the ghosts.
+    ghosts: Option<CachedRenderPipelineId>,
 }
 
 #[derive(Clone, Copy)]
@@ -513,6 +528,7 @@ fn init_pipeline(
                 texture_2d(TextureSampleType::Float { filterable: true }),
                 texture_2d_array(TextureSampleType::Float { filterable: true }),
                 sampler(SamplerBindingType::Filtering),
+                texture_2d(TextureSampleType::Float { filterable: true }),
             ),
         ),
     );
@@ -544,6 +560,7 @@ fn init_pipeline(
         fullscreen_shader: fullscreen_shader.clone(),
         compute: Vec::new(),
         composite: Vec::new(),
+        ghosts: None,
     });
 }
 
@@ -589,19 +606,15 @@ fn prepare_pipelines(
         };
         pipeline.compute.push((n, pipelines));
     }
-    for (view, _) in &views {
-        let format = view.target_format;
-        if pipeline.composite.iter().any(|(f, _)| *f == format) {
-            continue;
-        }
-        let id = pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
-            label: Some("lens_flare_composite".into()),
+    let queue = |entry: &'static str, format| {
+        pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
+            label: Some(format!("lens_flare_{entry}").into()),
             layout: vec![pipeline.composite_layout.clone()],
             vertex: pipeline.fullscreen_shader.to_vertex_state(),
             fragment: Some(FragmentState {
                 shader: pipeline.shader.clone(),
                 shader_defs: vec!["COMPOSITE".into()],
-                entry_point: Some("composite".into()),
+                entry_point: Some(entry.into()),
                 targets: vec![Some(ColorTargetState {
                     format,
                     blend: None,
@@ -610,9 +623,23 @@ fn prepare_pipelines(
                 ..default()
             }),
             ..default()
-        });
-        pipeline.composite.push((format, id));
+        })
+    };
+    let mut queued = Vec::new();
+    for (view, _) in &views {
+        let format = view.target_format;
+        if !pipeline.composite.iter().any(|(f, _)| *f == format)
+            && !queued.iter().any(|(f, _)| *f == format)
+        {
+            queued.push((format, queue("composite", format)));
+        }
     }
+    let ghosts = match pipeline.ghosts {
+        None if !views.is_empty() => Some(queue("ghosts", LAYER_FORMAT)),
+        ghosts => ghosts,
+    };
+    pipeline.composite.extend(queued);
+    pipeline.ghosts = ghosts;
 }
 
 /// Runs the lens flare passes: see the top of `lens_flare.wesl`.
@@ -626,7 +653,9 @@ pub fn lens_flare(
     mut ctx: RenderContext,
 ) {
     #[cfg(feature = "timing")]
-    let timing = timing.as_deref().and_then(|t| Some((t, t.claim()?)));
+    let timer = timing.as_deref();
+    #[cfg(feature = "timing")]
+    let timing = timer.and_then(|t| Some((t, t.claim()?)));
     #[cfg(not(feature = "timing"))]
     let timing: Option<(&(), u32)> = None;
     let (entity, view_target, extracted, textures) = view.into_inner();
@@ -648,6 +677,7 @@ pub fn lens_flare(
         Some(columns_inverse_disk_b),
         Some(rows_inverse_blur),
         Some(composite),
+        Some(ghosts),
     ) = (
         get(ids.rows_forward),
         get(ids.columns_forward),
@@ -661,6 +691,9 @@ pub fn lens_flare(
             .iter()
             .find(|(format, _)| *format == view_target.main_texture_format())
             .and_then(|&(_, id)| pipeline_cache.get_render_pipeline(id)),
+        pipeline
+            .ghosts
+            .and_then(|id| pipeline_cache.get_render_pipeline(id)),
     )
     else {
         return;
@@ -749,17 +782,27 @@ pub fn lens_flare(
         dimension: Some(TextureViewDimension::D2Array),
         ..default()
     });
-    let composite_group = render_device.create_bind_group(
-        Some("lens_flare_composite_bind_group"),
-        &pipeline_cache.get_bind_group_layout(&pipeline.composite_layout),
-        &BindGroupEntries::sequential((
-            uniform.clone(),
-            post_process.source,
-            &pipeline.sampler,
-            &textures.glare.default_view,
-            &blurs_view,
-            &pipeline.repeat_sampler,
-        )),
+    // The ghosts pass draws into the ghost texture, so it binds the glare in its place.
+    let composite_group = |label, ghosts| {
+        render_device.create_bind_group(
+            Some(label),
+            &pipeline_cache.get_bind_group_layout(&pipeline.composite_layout),
+            &BindGroupEntries::sequential((
+                uniform.clone(),
+                post_process.source,
+                &pipeline.sampler,
+                &textures.glare.default_view,
+                &blurs_view,
+                &pipeline.repeat_sampler,
+                ghosts,
+            )),
+        )
+    };
+    let ghosts_group =
+        composite_group("lens_flare_ghosts_bind_group", &textures.glare.default_view);
+    let composite_group = composite_group(
+        "lens_flare_composite_bind_group",
+        &textures.ghosts.default_view,
     );
 
     let region = kernels.key.region;
@@ -810,33 +853,59 @@ pub fn lens_flare(
             pass.dispatch_workgroups(half, 1, 1);
         }
     }
+    if bin_count > 0 {
+        let mut pass = ctx
+            .command_encoder()
+            .begin_render_pass(&RenderPassDescriptor {
+                label: Some("lens_flare_ghosts"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: &textures.ghosts.default_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Default::default()),
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        pass.set_pipeline(ghosts);
+        pass.set_bind_group(0, &*ghosts_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
     {
-        let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
-            label: Some("lens_flare_composite"),
-            color_attachments: &[Some(RenderPassColorAttachment {
-                view: post_process.destination,
-                depth_slice: None,
-                resolve_target: None,
-                ops: Operations {
-                    load: LoadOp::Clear(Default::default()),
-                    store: StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            #[cfg(feature = "timing")]
-            timestamp_writes: timing.map(|(t, slot)| t.composite_writes(slot)),
-            #[cfg(not(feature = "timing"))]
-            timestamp_writes: None,
-            occlusion_query_set: None,
-            multiview_mask: None,
-        });
-        pass.set_render_pipeline(composite);
-        pass.set_bind_group(0, &composite_group, &[]);
+        // In the same encoder as the compute pass, so the two are submitted together.
+        let mut pass = ctx
+            .command_encoder()
+            .begin_render_pass(&RenderPassDescriptor {
+                label: Some("lens_flare_composite"),
+                color_attachments: &[Some(RenderPassColorAttachment {
+                    view: post_process.destination,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: Operations {
+                        load: LoadOp::Clear(Default::default()),
+                        store: StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                #[cfg(feature = "timing")]
+                timestamp_writes: timing.map(|(t, slot)| t.composite_writes(slot)),
+                #[cfg(not(feature = "timing"))]
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        pass.set_pipeline(composite);
+        pass.set_bind_group(0, &*composite_group, &[]);
         pass.draw(0..3, 0..1);
     }
     #[cfg(feature = "timing")]
-    if let Some((t, slot)) = timing {
-        t.resolve(ctx.command_encoder(), slot);
+    if let Some(t) = timer {
+        t.resolve_old(ctx.command_encoder());
     }
     #[cfg(not(feature = "timing"))]
     let _ = timing;

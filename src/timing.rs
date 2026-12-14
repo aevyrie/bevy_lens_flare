@@ -53,9 +53,17 @@ const STAMPS: u32 = 4;
 #[derive(Clone, Copy, PartialEq)]
 enum Slot {
     Free,
+    /// Timestamps encoded in the given frame, not yet resolved.
+    Stamped(usize),
+    /// Resolved into its readback buffer.
     Written,
     Mapping,
 }
+
+/// Frames to wait before resolving a slot. The composite's pass can be submitted in a later
+/// command buffer than the one the compute pass and resolve are encoded into, so resolving in
+/// the same frame reads its stamp before it is written.
+const RESOLVE_AGE: usize = 2;
 
 struct State {
     slots: [Slot; RING],
@@ -189,7 +197,7 @@ impl Timing {
         if state.slots[slot] != Slot::Free {
             return None;
         }
-        state.slots[slot] = Slot::Written;
+        state.slots[slot] = Slot::Stamped(state.frame - 1);
         Some(slot as u32)
     }
 
@@ -249,8 +257,22 @@ impl Timing {
         pass.draw(0..3, 0..1);
     }
 
-    /// Copies the slot's timestamps to its readback buffer, after both passes.
-    pub(crate) fn resolve(&self, encoder: &mut CommandEncoder, slot: u32) {
+    /// Resolves the slots stamped at least [`RESOLVE_AGE`] frames ago.
+    pub(crate) fn resolve_old(&self, encoder: &mut CommandEncoder) {
+        let mut state = self.state.lock().unwrap();
+        let frame = state.frame;
+        for slot in 0..RING {
+            if let Slot::Stamped(stamped) = state.slots[slot]
+                && stamped + RESOLVE_AGE <= frame
+            {
+                self.resolve(encoder, slot as u32);
+                state.slots[slot] = Slot::Written;
+            }
+        }
+    }
+
+    /// Copies the slot's timestamps to its readback buffer.
+    fn resolve(&self, encoder: &mut CommandEncoder, slot: u32) {
         let offset = slot as u64 * STRIDE;
         let stamps = slot * STAMPS..(slot + 1) * STAMPS;
         encoder.resolve_query_set(&self.queries, stamps, &self.resolve, offset);

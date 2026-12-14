@@ -17,8 +17,11 @@
 //    it. The inverse of that half is the blurred grid at half resolution: the disk has next to
 //    nothing above the half grid's Nyquist frequency. `fft_rows_inverse_blur` writes it into one
 //    layer of a texture array.
-// 5. `composite` (fragment): the full resolution image keeps `1 - intensity` of its light and
-//    gets the glare and every ghost added. `intensity` here is the glare's share of the light,
+// 5. `ghosts` (fragment): every ghost is drawn into a texture twice the size of the image
+//    region, far smaller than the screen. Each ghost reads the blurs, which are no sharper than
+//    that, so drawing them at full resolution costs several times more for no detail.
+// 6. `composite` (fragment): the full resolution image keeps `1 - intensity` of its light and
+//    gets the glare and the ghosts added. `intensity` here is the glare's share of the light,
 //    set from the lens's diffraction.
 //
 // Each FFT is one workgroup per line, held in workgroup memory, transformed with radix-2
@@ -273,6 +276,9 @@ fn fft_rows_inverse_blur(@builtin(workgroup_id) group: vec3<u32>, @builtin(local
 @group(0) @binding(4) var blurs: texture_2d_array<f32>;
 @if(COMPOSITE)
 @group(0) @binding(5) var repeat_sampler: sampler;
+// The ghosts, at twice the size of the image region. Not read by `ghosts`, which draws into it.
+@if(COMPOSITE)
+@group(0) @binding(6) var ghost_texture: texture_2d<f32>;
 
 // Reads the blurred image at `uv` (0 to 1 across the image), which may be outside the image:
 // the grid's border holds the light the blur spread past the image's edges.
@@ -297,21 +303,28 @@ fn ghost_sample(uv: vec2<f32>, bin: f32, channel: u32) -> f32 {
 
 @if(COMPOSITE)
 @fragment
+fn ghosts(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
+    var color = vec3(0.0);
+    for (var g = 0u; g < params.ghost_count; g++) {
+        let ghost = params.ghosts[g];
+        for (var c = 0u; c < 3u; c++) {
+            // A ghost's image is the image scaled about the centre by `scale`.
+            let ghost_uv = 0.5 + (in.uv - 0.5) / ghost.scale[c];
+            color[c] += ghost.gain[c] * ghost_sample(ghost_uv, ghost.bin[c], c);
+        }
+    }
+    return vec4(color, 1.0);
+}
+
+@if(COMPOSITE)
+@fragment
 fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let uv = in.uv;
     let original = textureSampleLevel(source, linear_sampler, uv, 0.0);
     let glare = textureSampleLevel(glare_texture, linear_sampler, uv, 0.0).rgb;
     var color = original.rgb * (1.0 - params.intensity) + glare * params.intensity;
-
     if params.bin_count > 0u {
-        for (var g = 0u; g < params.ghost_count; g++) {
-            let ghost = params.ghosts[g];
-            for (var c = 0u; c < 3u; c++) {
-                // A ghost's image is the image scaled about the centre by `scale`.
-                let ghost_uv = 0.5 + (uv - 0.5) / ghost.scale[c];
-                color[c] += ghost.gain[c] * ghost_sample(ghost_uv, ghost.bin[c], c);
-            }
-        }
+        color += textureSampleLevel(ghost_texture, linear_sampler, uv, 0.0).rgb;
     }
     return vec4(color, original.a);
 }
