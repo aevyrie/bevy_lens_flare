@@ -1,9 +1,14 @@
-//! GPU timing of the lens flare, for measuring: with the `timing` feature, the compute pass (the
-//! downsample, transforms and blurs) writes timestamps at its start and end, and the composite
-//! draw writes one at its end. Every 120 frames the compute pass's time, and the time from its
-//! start to the composite's end, are logged as percentiles. Pass-level timestamps are used
-//! because Metal has none inside encoders, and timestamps from separate systems' encoders do not
-//! bracket the work between them.
+//! GPU timing of the lens flare, for measuring: with the `timing` feature, every 120 frames two
+//! times are logged as percentiles.
+//!
+//! - The compute pass (the downsample, transforms and blurs), from timestamps at its start and
+//!   end.
+//! - The whole effect, including the composite draw: from the end of a 1×1 marker render pass,
+//!   which reads the input image and so runs after the scene, to the end of the composite. This is
+//!   how Bevy's bloom was timed for comparison (end-of-pass stamps on render passes only), since
+//!   on Metal a compute pass's stamps and a render pass's do not share a timeline.
+//!
+//! Pass-level timestamps are used because Metal has none inside encoders.
 //!
 //! Needs the device feature `TIMESTAMP_QUERY`; without it, nothing is measured.
 
@@ -26,11 +31,24 @@ use std::sync::{
 use wgpu::{
     ComputePassTimestampWrites, QuerySet, QuerySetDescriptor, QueryType, RenderPassTimestampWrites,
 };
+
+/// The marker pass: one texel that reads the input image.
+const MARKER: &str = r#"
+@group(0) @binding(0) var input: texture_2d<f32>;
+@vertex fn vertex(@builtin(vertex_index) i: u32) -> @builtin(position) vec4<f32> {
+    let p = vec2<f32>(f32((i << 1u) & 2u), f32(i & 2u));
+    return vec4<f32>(p * 2.0 - 1.0, 0.0, 1.0);
+}
+@fragment fn fragment() -> @location(0) vec4<f32> {
+    return textureLoad(input, vec2<i32>(0, 0), 0);
+}
+"#;
 const RING: usize = 8;
 /// Query resolves must start at multiples of 256 bytes.
 const STRIDE: u64 = 256;
-/// Timestamps per frame: the compute pass's start and end, and the composite's end.
-const STAMPS: u32 = 3;
+/// Timestamps per frame: the marker's end, the compute pass's start and end, and the composite's
+/// end.
+const STAMPS: u32 = 4;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Slot {
@@ -53,6 +71,9 @@ pub struct Timing {
     resolve: Buffer,
     readback: Vec<Buffer>,
     period_ns: f32,
+    device: wgpu::Device,
+    marker: wgpu::RenderPipeline,
+    marker_target: wgpu::TextureView,
     state: Mutex<State>,
 }
 
@@ -93,7 +114,52 @@ fn init(
         usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
+    let wgpu_device = device.wgpu_device();
+    let module = wgpu_device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some("lens_flare_timing_marker"),
+        source: wgpu::ShaderSource::Wgsl(MARKER.into()),
+    });
+    let marker = wgpu_device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some("lens_flare_timing_marker"),
+        layout: None,
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vertex"),
+            compilation_options: Default::default(),
+            buffers: &[],
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fragment"),
+            compilation_options: Default::default(),
+            targets: &[Some(wgpu::TextureFormat::Rgba16Float.into())],
+        }),
+        primitive: Default::default(),
+        depth_stencil: None,
+        multisample: Default::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+    let marker_target = wgpu_device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("lens_flare_timing_marker"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba16Float,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&Default::default());
     commands.insert_resource(Timing {
+        device: wgpu_device.clone(),
+        marker,
+        marker_target,
         queries,
         resolve,
         readback: (0..RING)
@@ -130,8 +196,8 @@ impl Timing {
     pub(crate) fn writes(&self, slot: u32) -> ComputePassTimestampWrites<'_> {
         ComputePassTimestampWrites {
             query_set: &self.queries,
-            beginning_of_pass_write_index: Some(slot * STAMPS),
-            end_of_pass_write_index: Some(slot * STAMPS + 1),
+            beginning_of_pass_write_index: Some(slot * STAMPS + 1),
+            end_of_pass_write_index: Some(slot * STAMPS + 2),
         }
     }
 
@@ -139,8 +205,48 @@ impl Timing {
         RenderPassTimestampWrites {
             query_set: &self.queries,
             beginning_of_pass_write_index: None,
-            end_of_pass_write_index: Some(slot * STAMPS + 2),
+            end_of_pass_write_index: Some(slot * STAMPS + 3),
         }
+    }
+
+    /// Encodes the marker pass, which stamps the start of the whole effect.
+    pub(crate) fn marker(
+        &self,
+        encoder: &mut CommandEncoder,
+        input: &wgpu::TextureView,
+        slot: u32,
+    ) {
+        let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("lens_flare_timing_marker"),
+            layout: &self.marker.get_bind_group_layout(0),
+            entries: &[wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(input),
+            }],
+        });
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("lens_flare_timing_marker"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &self.marker_target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: Some(RenderPassTimestampWrites {
+                query_set: &self.queries,
+                beginning_of_pass_write_index: None,
+                end_of_pass_write_index: Some(slot * STAMPS),
+            }),
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&self.marker);
+        pass.set_bind_group(0, &bind_group, &[]);
+        pass.draw(0..3, 0..1);
     }
 
     /// Copies the slot's timestamps to its readback buffer, after both passes.
@@ -188,10 +294,12 @@ fn read_back(timing: Option<Res<Timing>>) {
                     drop(range);
                     timing.readback[slot].unmap();
                     state.slots[slot] = Slot::Free;
-                    let ms = |end: usize| {
-                        stamps[end].wrapping_sub(stamps[0]) as f64 * timing.period_ns as f64 * 1e-6
+                    let ms = |start: usize, end: usize| {
+                        stamps[end].wrapping_sub(stamps[start]) as f64
+                            * timing.period_ns as f64
+                            * 1e-6
                     };
-                    let (compute, total) = (ms(1), ms(2));
+                    let (compute, total) = (ms(1, 2), ms(0, 3));
                     let valid = |ms: f64| ms > 0.0 && ms < 1000.0;
                     if valid(compute) && valid(total) {
                         state.samples.push((compute, total));
@@ -202,7 +310,7 @@ fn read_back(timing: Option<Res<Timing>>) {
                                 "compute pass",
                                 (|s: &(f64, f64)| s.0) as fn(&(f64, f64)) -> f64,
                             ),
-                            ("with composite", |s| s.1),
+                            ("whole effect", |s| s.1),
                         ] {
                             let mut sorted: Vec<f64> = state.samples.iter().map(pick).collect();
                             sorted.sort_by(f64::total_cmp);
