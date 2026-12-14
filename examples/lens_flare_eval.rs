@@ -757,7 +757,7 @@ fn controls(
         };
     }
     if keys.just_pressed(KeyCode::Equal) {
-        flare.intensity = (flare.intensity * 1.5).min(1.0);
+        flare.intensity *= 1.5;
     }
     if keys.just_pressed(KeyCode::Minus) {
         flare.intensity /= 1.5;
@@ -812,7 +812,7 @@ fn update_hud(
     let (flare, bloom) = camera.into_inner();
     let mode = match (flare, bloom) {
         (Some(f), _) => format!(
-            "lens flare: intensity {:.3}, halo {:.2}, ghosts x{:.0}, {} blades, {} grid",
+            "lens flare: intensity {:.2}, halo {:.2}, ghosts x{:.0}, {} blades, {} grid",
             f.intensity, f.halo, f.ghost_intensity, f.aperture.blades, f.resolution
         ),
         (None, true) => "Bevy bloom (NATURAL)".into(),
