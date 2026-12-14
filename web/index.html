@@ -23,7 +23,7 @@ canvas{width:100%;height:100%;display:block;outline:none}
 </header>
 <main><canvas id="bevy" tabindex="0"></canvas><div id="status">Loading…</div></main>
 <script type="module">
-const scenes=[['sun','Sunlit colonnade'],['car','Red cars'],['night','Night street'],['points','Point sources']];
+const scenes=[['sun','Sunlit colonnade'],['car','Red cars'],['garage','Sunbeam in a garage'],['night','Night street'],['points','Point sources']];
 const current=new URLSearchParams(location.search).get('scene')||'sun';
 document.getElementById('scenes').innerHTML=scenes.map(([id,name])=>`<a class="scene" href="?scene=${id}"${id===current?' aria-current="page"':''}>${name}</a>`).join(' ');
 if(!new URLSearchParams(location.search).get('scene'))history.replaceState(null,'','?scene=sun');

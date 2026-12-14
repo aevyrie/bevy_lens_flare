@@ -2,11 +2,12 @@
 //!
 //! Scenes (`LF_SCENE`): `points` (HDR point sources on black, for measuring the convolution),
 //! `sun` (a low sun through an earth atmosphere, behind pillars), `night` (a street of lamps),
-//! `car` (the sun scene with two red cars: one lacquered, one bare metal). `LF_ANIMATE=1` moves
+//! `car` (the sun scene with two red cars: one lacquered, one bare metal), `garage` (the cars in
+//! a dark building, lit by a shaft of sun through the roof, exposed for the dark). `LF_ANIMATE=1` moves
 //! the point sources, or moves the camera past the pillars or the cars.
 //!
 //! - `LF_PLAY=1`: interactive, in a window. The web build is always interactive, and takes its
-//!   scene from the page's `?scene=`. Keys: 1-4 scenes, F lens flare on/off, B Bevy's bloom
+//!   scene from the page's `?scene=`. Keys: 1-5 scenes, F lens flare on/off, B Bevy's bloom
 //!   instead, G ghosts on/off, . , ghost strength x3 / ÷3, - = intensity, H halo, [ ] blade count,
 //!   R cycle the 1024/512/256 grid, mouse + WASD to fly
 //!   (hold the left button to look).
@@ -45,6 +46,7 @@ enum Scene {
     Sun,
     Night,
     Car,
+    Garage,
 }
 
 impl Scene {
@@ -53,6 +55,7 @@ impl Scene {
             "points" => Scene::Points,
             "night" => Scene::Night,
             "car" => Scene::Car,
+            "garage" => Scene::Garage,
             _ => Scene::Sun,
         }
     }
@@ -62,6 +65,7 @@ impl Scene {
             Scene::Sun => "sun",
             Scene::Night => "night",
             Scene::Car => "car",
+            Scene::Garage => "garage",
         }
     }
 }
@@ -286,6 +290,9 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
                 AtmosphereEnvironmentMapLight::default(),
             ));
         }
+        Scene::Garage => {
+            camera.insert((car_camera(0.0), Exposure { ev100: 11.0 }));
+        }
         Scene::Night => {
             camera.insert((
                 Transform::from_xyz(-1.5, 1.6, 6.0)
@@ -446,6 +453,23 @@ fn setup_scene(
                 spawn_cars(&mut commands, &mut meshes, &mut materials);
             }
         }
+        Scene::Garage => {
+            commands.spawn((
+                DirectionalLight {
+                    illuminance: lux::RAW_SUNLIGHT,
+                    shadow_maps_enabled: true,
+                    ..default()
+                },
+                Transform::default().looking_to(CAR_SUN, Vec3::Y),
+            ));
+            // Dim light from the building's dark interior, standing in for bounced light.
+            commands.insert_resource(GlobalAmbientLight {
+                brightness: 300.0,
+                ..default()
+            });
+            spawn_garage(&mut commands, &mut meshes, &mut materials);
+            spawn_cars(&mut commands, &mut meshes, &mut materials);
+        }
         Scene::Night => {
             let ground = materials.add(StandardMaterial {
                 base_color: Color::srgb(0.12, 0.12, 0.13),
@@ -524,6 +548,12 @@ fn animate(
                 *transform = car_camera(t);
             }
         }
+        // Slower, and through the spot the flat panels reflect the sun to, at 2.5 s.
+        Scene::Garage => {
+            for mut transform in &mut cameras {
+                *transform = car_camera(0.4 * (t - 2.5));
+            }
+        }
         Scene::Sun => {
             for mut transform in &mut cameras {
                 *transform = sun_camera(t);
@@ -541,6 +571,52 @@ const CAR_SUN: Vec3 = Vec3::new(-0.8, -0.45, -0.35);
 /// behind the pillars.
 fn sun_camera(t: f32) -> Transform {
     Transform::from_xyz(-0.8 * t, 1.7, 9.0).looking_to(Vec3::new(0.15, 0.1, -1.0), Vec3::Y)
+}
+
+/// A closed concrete building around the cars, with a hole in its roof placed so the sun shines
+/// through onto both cars and their flat panels.
+fn spawn_garage(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    let concrete = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.35, 0.34, 0.32),
+        perceptual_roughness: 0.9,
+        ..default()
+    });
+    let asphalt = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.08, 0.08, 0.08),
+        perceptual_roughness: 0.9,
+        ..default()
+    });
+    // (min, max) corners of each slab.
+    let (x0, x1, z0, z1, top) = (-12.0, 12.0, -6.0, 15.0, 4.0);
+    let (hx0, hx1, hz0, hz1) = (5.0, 10.5, 3.0, 7.0);
+    let mut slab = |min: Vec3, max: Vec3| {
+        (
+            Mesh3d(meshes.add(Cuboid::from_size(max - min))),
+            Transform::from_translation((min + max) * 0.5),
+        )
+    };
+    commands.spawn((
+        slab(Vec3::new(x0, -0.1, z0), Vec3::new(x1, 0.0, z1)),
+        MeshMaterial3d(asphalt),
+    ));
+    for (min, max) in [
+        // Walls.
+        (Vec3::new(x0 - 0.3, 0.0, z0), Vec3::new(x0, top, z1)),
+        (Vec3::new(x1, 0.0, z0), Vec3::new(x1 + 0.3, top, z1)),
+        (Vec3::new(x0, 0.0, z0 - 0.3), Vec3::new(x1, top, z0)),
+        (Vec3::new(x0, 0.0, z1), Vec3::new(x1, top, z1 + 0.3)),
+        // The roof, in four pieces around the hole.
+        (Vec3::new(x0, top, z0), Vec3::new(x1, top + 0.3, hz0)),
+        (Vec3::new(x0, top, hz1), Vec3::new(x1, top + 0.3, z1)),
+        (Vec3::new(x0, top, hz0), Vec3::new(hx0, top + 0.3, hz1)),
+        (Vec3::new(hx1, top, hz0), Vec3::new(x1, top + 0.3, hz1)),
+    ] {
+        commands.spawn((slab(min, max), MeshMaterial3d(concrete.clone())));
+    }
 }
 
 /// The car scene's camera at `t` seconds: it dollies to the right at 1 m/s, looking at the cars.
@@ -690,6 +766,7 @@ fn controls(
         (KeyCode::Digit2, Scene::Sun),
         (KeyCode::Digit3, Scene::Night),
         (KeyCode::Digit4, Scene::Car),
+        (KeyCode::Digit5, Scene::Garage),
     ] {
         if keys.just_pressed(key) && next != *scene {
             // Relaunch with the other scene: scenes set up lights and the atmosphere globally.
