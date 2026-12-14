@@ -13,12 +13,12 @@ pub use psf::Aperture;
 
 use bevy::{
     app::{App, Plugin},
-    asset::{embedded_asset, load_embedded_asset, AssetServer, Handle},
+    asset::{AssetServer, Handle, embedded_asset, load_embedded_asset},
     camera::{Camera, Hdr, Projection},
     core_pipeline::{
+        FullscreenShader,
         schedule::{Core3d, Core3dSystems},
         tonemapping::tonemapping,
-        FullscreenShader,
     },
     ecs::{
         component::Component,
@@ -32,30 +32,29 @@ use bevy::{
     log::info,
     math::UVec2,
     post_process::bloom::bloom,
-    reflect::{std_traits::ReflectDefault, Reflect},
+    reflect::{Reflect, std_traits::ReflectDefault},
     render::{
+        Render, RenderApp, RenderStartup, RenderSystems,
         diagnostic::RecordDiagnostics,
         extract_component::{ExtractComponent, ExtractComponentPlugin},
         render_resource::{
-            binding_types::{
-                sampler, storage_buffer_read_only_sized, storage_buffer_sized, texture_2d,
-                texture_2d_array, texture_storage_2d, uniform_buffer,
-            },
             BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer,
             BufferInitDescriptor, BufferUsages, CachedComputePipelineId, CachedRenderPipelineId,
             ColorTargetState, ColorWrites, ComputePassDescriptor, ComputePipelineDescriptor,
             Extent3d, FilterMode, FragmentState, LoadOp, Operations, PipelineCache,
             RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler,
-            SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType,
-            StorageTextureAccess, StoreOp, TextureDescriptor, TextureDimension, TextureFormat,
-            TextureSampleType, TextureUsages, TextureViewDescriptor, TextureViewDimension,
-            UniformBuffer,
+            SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType, StorageTextureAccess,
+            StoreOp, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
+            TextureUsages, TextureViewDescriptor, TextureViewDimension, UniformBuffer,
+            binding_types::{
+                sampler, storage_buffer_read_only_sized, storage_buffer_sized, texture_2d,
+                texture_2d_array, texture_storage_2d, uniform_buffer,
+            },
         },
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
         sync_component::SyncComponent,
         texture::{CachedTexture, TextureCache},
         view::{ExtractedView, ViewTarget},
-        Render, RenderApp, RenderStartup, RenderSystems,
     },
     shader::{Shader, ShaderDefVal},
     utils::default,
@@ -275,9 +274,15 @@ pub struct LensFlareTextures {
 fn image_region(n: u32, size: UVec2) -> UVec2 {
     let long = n / 2;
     if size.x >= size.y {
-        UVec2::new(long, ((long * size.y) as f32 / size.x as f32).round().max(1.0) as u32)
+        UVec2::new(
+            long,
+            ((long * size.y) as f32 / size.x as f32).round().max(1.0) as u32,
+        )
     } else {
-        UVec2::new(((long * size.x) as f32 / size.y as f32).round().max(1.0) as u32, long)
+        UVec2::new(
+            ((long * size.x) as f32 / size.y as f32).round().max(1.0) as u32,
+            long,
+        )
     }
 }
 
@@ -291,7 +296,11 @@ fn glare_settings(settings: &LensFlare, region: UVec2) -> psf::GlareSettings {
 }
 
 fn fft_size(settings: &LensFlare) -> u32 {
-    if settings.resolution >= 1024 { 1024 } else { 512 }
+    if settings.resolution >= 1024 {
+        1024
+    } else {
+        512
+    }
 }
 
 fn prepare_kernels(
@@ -299,9 +308,7 @@ fn prepare_kernels(
     render_device: Res<RenderDevice>,
     views: Query<(Entity, &ExtractedView, &ExtractedLensFlare)>,
 ) {
-    cache
-        .0
-        .retain(|entity, _| views.contains(*entity));
+    cache.0.retain(|entity, _| views.contains(*entity));
     for (entity, view, extracted) in &views {
         let settings = &extracted.settings;
         let n = fft_size(settings);
@@ -781,7 +788,11 @@ pub fn lens_flare(
         pass.dispatch_workgroups(region.x.div_ceil(8), region.y.div_ceil(8), 1);
         let half = n / 2;
         for bin in 0..kernels.bin_count as usize {
-            let multiply = if bin % 2 == 0 { multiply_disk_a } else { multiply_disk_b };
+            let multiply = if bin % 2 == 0 {
+                multiply_disk_a
+            } else {
+                multiply_disk_b
+            };
             pass.set_bind_group(0, &inverse_disks[bin / 2], &[]);
             pass.set_pipeline(multiply);
             pass.dispatch_workgroups((half * half).div_ceil(256), 1, 1);

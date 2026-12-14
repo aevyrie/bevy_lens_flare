@@ -11,20 +11,18 @@ use bevy::{
     ecs::{resource::Resource, schedule::IntoScheduleConfigs, system::Res},
     log::info,
     render::{
+        Render, RenderApp, RenderStartup, RenderSystems,
         render_resource::{
             Buffer, BufferDescriptor, BufferUsages, CommandEncoder, MapMode, WgpuFeatures,
         },
         renderer::{RenderDevice, RenderQueue},
-        Render, RenderApp, RenderStartup, RenderSystems,
     },
 };
 use std::sync::{
-    atomic::{AtomicU8, Ordering},
     Arc, Mutex,
+    atomic::{AtomicU8, Ordering},
 };
-use wgpu::{
-    ComputePassTimestampWrites, QuerySet, QuerySetDescriptor, QueryType,
-};
+use wgpu::{ComputePassTimestampWrites, QuerySet, QuerySetDescriptor, QueryType};
 const RING: usize = 8;
 /// Query resolves must start at multiples of 256 bytes.
 const STRIDE: u64 = 256;
@@ -61,7 +59,11 @@ pub(crate) fn install(app: &mut App) {
         .add_systems(Render, read_back.in_set(RenderSystems::Cleanup));
 }
 
-fn init(mut commands: bevy::ecs::system::Commands, device: Res<RenderDevice>, queue: Res<RenderQueue>) {
+fn init(
+    mut commands: bevy::ecs::system::Commands,
+    device: Res<RenderDevice>,
+    queue: Res<RenderQueue>,
+) {
     if !device.features().contains(WgpuFeatures::TIMESTAMP_QUERY) {
         info!("lens flare timing: the device has no timestamp queries");
         return;
@@ -89,7 +91,12 @@ fn init(mut commands: bevy::ecs::system::Commands, device: Res<RenderDevice>, qu
         queries,
         resolve,
         readback: (0..RING)
-            .map(|_| buffer("lens_flare_timing_readback", BufferUsages::MAP_READ | BufferUsages::COPY_DST))
+            .map(|_| {
+                buffer(
+                    "lens_flare_timing_readback",
+                    BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                )
+            })
             .collect(),
         period_ns: queue.get_timestamp_period(),
         state: Mutex::new(State {
@@ -140,9 +147,11 @@ fn read_back(timing: Option<Res<Timing>>) {
                 state.slots[slot] = Slot::Mapping;
                 let flag = state.mapped[slot].clone();
                 flag.store(0, Ordering::Release);
-                timing.readback[slot].slice(..).map_async(MapMode::Read, move |result| {
-                    flag.store(if result.is_ok() { 1 } else { 2 }, Ordering::Release);
-                });
+                timing.readback[slot]
+                    .slice(..)
+                    .map_async(MapMode::Read, move |result| {
+                        flag.store(if result.is_ok() { 1 } else { 2 }, Ordering::Release);
+                    });
             }
             Slot::Mapping => match state.mapped[slot].load(Ordering::Acquire) {
                 0 => {}
@@ -156,7 +165,8 @@ fn read_back(timing: Option<Res<Timing>>) {
                     drop(range);
                     timing.readback[slot].unmap();
                     state.slots[slot] = Slot::Free;
-                    let ms = stamps[1].wrapping_sub(stamps[0]) as f64 * timing.period_ns as f64 * 1e-6;
+                    let ms =
+                        stamps[1].wrapping_sub(stamps[0]) as f64 * timing.period_ns as f64 * 1e-6;
                     if ms > 0.0 && ms < 1000.0 {
                         state.samples.push(ms);
                     }

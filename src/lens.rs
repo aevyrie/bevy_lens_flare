@@ -59,17 +59,83 @@ impl LensDesign {
 
 /// US 2,673,491 (Tronnier), as tabulated in Smith, *Modern Lens Design*, scaled to 50 mm.
 const DOUBLE_GAUSS: [Surface; 11] = [
-    Surface { radius: 29.475, thickness: 3.76, n_d: 1.670, v_d: 47.1, diameter: 25.2 },
-    Surface { radius: 84.83, thickness: 0.12, n_d: 1.0, v_d: 0.0, diameter: 25.2 },
-    Surface { radius: 19.275, thickness: 4.025, n_d: 1.670, v_d: 47.1, diameter: 23.0 },
-    Surface { radius: 40.77, thickness: 3.275, n_d: 1.699, v_d: 30.1, diameter: 23.0 },
-    Surface { radius: 12.75, thickness: 5.705, n_d: 1.0, v_d: 0.0, diameter: 18.0 },
-    Surface { radius: 0.0, thickness: 4.5, n_d: 1.0, v_d: 0.0, diameter: 17.1 },
-    Surface { radius: -14.495, thickness: 1.18, n_d: 1.603, v_d: 38.0, diameter: 17.0 },
-    Surface { radius: 40.77, thickness: 6.065, n_d: 1.658, v_d: 57.3, diameter: 20.0 },
-    Surface { radius: -20.385, thickness: 0.19, n_d: 1.0, v_d: 0.0, diameter: 20.0 },
-    Surface { radius: 437.065, thickness: 3.22, n_d: 1.717, v_d: 48.0, diameter: 20.0 },
-    Surface { radius: -39.73, thickness: 0.0, n_d: 1.0, v_d: 0.0, diameter: 20.0 },
+    Surface {
+        radius: 29.475,
+        thickness: 3.76,
+        n_d: 1.670,
+        v_d: 47.1,
+        diameter: 25.2,
+    },
+    Surface {
+        radius: 84.83,
+        thickness: 0.12,
+        n_d: 1.0,
+        v_d: 0.0,
+        diameter: 25.2,
+    },
+    Surface {
+        radius: 19.275,
+        thickness: 4.025,
+        n_d: 1.670,
+        v_d: 47.1,
+        diameter: 23.0,
+    },
+    Surface {
+        radius: 40.77,
+        thickness: 3.275,
+        n_d: 1.699,
+        v_d: 30.1,
+        diameter: 23.0,
+    },
+    Surface {
+        radius: 12.75,
+        thickness: 5.705,
+        n_d: 1.0,
+        v_d: 0.0,
+        diameter: 18.0,
+    },
+    Surface {
+        radius: 0.0,
+        thickness: 4.5,
+        n_d: 1.0,
+        v_d: 0.0,
+        diameter: 17.1,
+    },
+    Surface {
+        radius: -14.495,
+        thickness: 1.18,
+        n_d: 1.603,
+        v_d: 38.0,
+        diameter: 17.0,
+    },
+    Surface {
+        radius: 40.77,
+        thickness: 6.065,
+        n_d: 1.658,
+        v_d: 57.3,
+        diameter: 20.0,
+    },
+    Surface {
+        radius: -20.385,
+        thickness: 0.19,
+        n_d: 1.0,
+        v_d: 0.0,
+        diameter: 20.0,
+    },
+    Surface {
+        radius: 437.065,
+        thickness: 3.22,
+        n_d: 1.717,
+        v_d: 48.0,
+        diameter: 20.0,
+    },
+    Surface {
+        radius: -39.73,
+        thickness: 0.0,
+        n_d: 1.0,
+        v_d: 0.0,
+        diameter: 20.0,
+    },
 ];
 
 /// Refractive index at `wavelength` (nm), from the d-line index and Abbe number with a Cauchy
@@ -172,7 +238,13 @@ impl Layout {
             .iter()
             .map(|s| if s.radius == 0.0 { 0.0 } else { 1.0 / s.radius })
             .collect();
-        Self { z, curvature, n_before, n_after, stop }
+        Self {
+            z,
+            curvature,
+            n_before,
+            n_after,
+            stop,
+        }
     }
 
     /// Traces the path that reflects off surface `first`, then off the earlier surface `second`
@@ -313,10 +385,17 @@ impl GhostSetup {
                 // The stop is not a surface: nothing reflects off it. Paths that reflect on both
                 // sides of the stop cross it three times and are left out, as in Lee and
                 // Eisemann.
-                if first == green.stop || second == green.stop || (second < green.stop) != (first < green.stop) {
+                if first == green.stop
+                    || second == green.stop
+                    || (second < green.stop) != (first < green.stop)
+                {
                     continue;
                 }
-                let mut candidate = Candidate { scale: [0.0; 3], radius: [0.0; 3], gain: [0.0; 3] };
+                let mut candidate = Candidate {
+                    scale: [0.0; 3],
+                    radius: [0.0; 3],
+                    gain: [0.0; 3],
+                };
                 for c in 0..3 {
                     let layout = &layouts[c];
                     let (stop, sensor) = layout.trace(Some((first, second)), z_sensor);
@@ -325,8 +404,13 @@ impl GhostSetup {
                     candidate.radius[c] = (a * stop_radius * texels_per_mm).abs();
                     let mut reflected = 0.0;
                     for wavelength in band(c) {
-                        let rf = reflectance(layout.n_before[first], layout.n_after[first], wavelength);
-                        let rs = reflectance(layout.n_before[second], layout.n_after[second], wavelength);
+                        let rf =
+                            reflectance(layout.n_before[first], layout.n_after[first], wavelength);
+                        let rs = reflectance(
+                            layout.n_before[second],
+                            layout.n_after[second],
+                            wavelength,
+                        );
                         reflected += rf * rs;
                     }
                     reflected /= 3.0;
@@ -335,8 +419,8 @@ impl GhostSetup {
                     // relative to the main image's. And the ghost of the image is the image
                     // scaled by `m`, which spreads its energy over m² times the area.
                     let bundle = (p / stop[0]).powi(2);
-                    candidate.gain[c] = reflected * bundle
-                        / (candidate.scale[c] * candidate.scale[c]).max(1e-6);
+                    candidate.gain[c] =
+                        reflected * bundle / (candidate.scale[c] * candidate.scale[c]).max(1e-6);
                 }
                 candidates.push(candidate);
             }
@@ -364,7 +448,10 @@ impl GhostSetup {
             }
         }
         if candidates.is_empty() {
-            return Ghosts { ghosts: Vec::new(), radii: Vec::new() };
+            return Ghosts {
+                ghosts: Vec::new(),
+                radii: Vec::new(),
+            };
         }
         let hi = hi.max(lo * 1.01);
         let radii: Vec<f32> = (0..BIN_COUNT)
@@ -376,7 +463,12 @@ impl GhostSetup {
             .iter()
             .map(|c| GpuGhost {
                 scale: Vec4::new(c.scale[0], c.scale[1], c.scale[2], 0.0),
-                bin: Vec4::new(bin_of(blur(c, 0)), bin_of(blur(c, 1)), bin_of(blur(c, 2)), 0.0),
+                bin: Vec4::new(
+                    bin_of(blur(c, 0)),
+                    bin_of(blur(c, 1)),
+                    bin_of(blur(c, 2)),
+                    0.0,
+                ),
                 gain: Vec4::new(c.gain[0], c.gain[1], c.gain[2], 0.0),
             })
             .collect();
@@ -426,7 +518,12 @@ mod print {
         let ghosts = setup.ghosts();
         println!("radii {:?}", ghosts.radii);
         for g in &ghosts.ghosts {
-            println!("scale {:?} bin {:?} gain {:?}", g.scale.truncate().to_array(), g.bin.truncate().to_array(), g.gain.truncate().to_array());
+            println!(
+                "scale {:?} bin {:?} gain {:?}",
+                g.scale.truncate().to_array(),
+                g.bin.truncate().to_array(),
+                g.gain.truncate().to_array()
+            );
         }
     }
 }
