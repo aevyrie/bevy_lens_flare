@@ -766,6 +766,10 @@ pub fn lens_flare(
     let diagnostics = ctx.diagnostic_recorder();
     let diagnostics = diagnostics.as_deref();
     let time_span = diagnostics.time_span(ctx.command_encoder(), "lens_flare");
+    #[cfg(feature = "timing")]
+    if let Some((t, slot)) = timing {
+        t.marker(ctx.command_encoder(), post_process.source, slot);
+    }
     {
         let mut pass = ctx
             .command_encoder()
