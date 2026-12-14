@@ -819,6 +819,9 @@ pub fn lens_flare(
                 },
             })],
             depth_stencil_attachment: None,
+            #[cfg(feature = "timing")]
+            timestamp_writes: timing.map(|(t, slot)| t.composite_writes(slot)),
+            #[cfg(not(feature = "timing"))]
             timestamp_writes: None,
             occlusion_query_set: None,
             multiview_mask: None,
