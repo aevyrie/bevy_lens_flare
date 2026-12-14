@@ -48,7 +48,7 @@ select{background:#0d0e12;color:#ecebe6;border:1px solid #2a2b33;border-radius:6
   <p class="hint">Click the view, then drag to look. WASD to fly, Q E down and up, Shift faster, scroll for speed. Needs WebGPU.</p>
 </aside>
 <script type="module">
-const scenes=[['studio','Studio car'],['neon','Neon'],['arcade','Arcade'],['city','City street'],['sun','Sunlit colonnade'],['night','Night street'],['points','Point sources']];
+const scenes=[['studio','Showroom'],['neon','Neon'],['arcade','Arcade'],['city','City street'],['sun','Sunlit colonnade'],['night','Night street'],['points','Point sources']];
 const params=new URLSearchParams(location.search);
 const current=params.get('scene')||'studio';
 if(!params.get('scene'))history.replaceState(null,'','?scene=studio');
