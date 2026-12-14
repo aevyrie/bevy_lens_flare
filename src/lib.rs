@@ -5,6 +5,8 @@
 
 mod lens;
 mod psf;
+#[cfg(feature = "timing")]
+pub mod timing;
 
 pub use lens::LensDesign;
 pub use psf::Aperture;
@@ -205,6 +207,8 @@ impl Plugin for LensFlarePlugin {
                     .before(tonemapping)
                     .in_set(Core3dSystems::PostProcess),
             );
+        #[cfg(feature = "timing")]
+        timing::install(app);
     }
 }
 
@@ -432,6 +436,8 @@ struct ComputePipelines {
     columns_forward: CachedComputePipelineId,
     rows_inverse: CachedComputePipelineId,
     columns_inverse: CachedComputePipelineId,
+    rows_inverse_half: CachedComputePipelineId,
+    columns_inverse_half: CachedComputePipelineId,
     multiply_glare: CachedComputePipelineId,
     multiply_disk_a: CachedComputePipelineId,
     multiply_disk_b: CachedComputePipelineId,
@@ -548,6 +554,8 @@ fn prepare_pipelines(
             columns_forward: queue("fft_columns_forward", false),
             rows_inverse: queue("fft_rows_inverse", false),
             columns_inverse: queue("fft_columns_inverse", false),
+            rows_inverse_half: queue("fft_rows_inverse_half", false),
+            columns_inverse_half: queue("fft_columns_inverse_half", false),
             multiply_glare: queue("multiply_glare", false),
             multiply_disk_a: queue("multiply_disk_a", false),
             multiply_disk_b: queue("multiply_disk_b", false),
@@ -589,8 +597,13 @@ pub fn lens_flare(
     pipeline_cache: Res<PipelineCache>,
     cache: Res<KernelCache>,
     render_queue: Res<RenderQueue>,
+    #[cfg(feature = "timing")] timing: Option<Res<timing::Timing>>,
     mut ctx: RenderContext,
 ) {
+    #[cfg(feature = "timing")]
+    let timing = timing.as_deref().and_then(|t| Some((t, t.claim()?)));
+    #[cfg(not(feature = "timing"))]
+    let timing: Option<(&(), u32)> = None;
     let (entity, view_target, extracted, textures) = view.into_inner();
     let settings = &extracted.settings;
     let Some(kernels) = cache.0.get(&entity) else {
@@ -607,6 +620,8 @@ pub fn lens_flare(
         Some(columns_forward),
         Some(rows_inverse),
         Some(columns_inverse),
+        Some(rows_inverse_half),
+        Some(columns_inverse_half),
         Some(multiply_glare),
         Some(multiply_disk_a),
         Some(multiply_disk_b),
@@ -619,6 +634,8 @@ pub fn lens_flare(
         get(ids.columns_forward),
         get(ids.rows_inverse),
         get(ids.columns_inverse),
+        get(ids.rows_inverse_half),
+        get(ids.columns_inverse_half),
         get(ids.multiply_glare),
         get(ids.multiply_disk_a),
         get(ids.multiply_disk_b),
@@ -733,6 +750,9 @@ pub fn lens_flare(
             .command_encoder()
             .begin_compute_pass(&ComputePassDescriptor {
                 label: Some("lens_flare"),
+                #[cfg(feature = "timing")]
+                timestamp_writes: timing.map(|(t, slot)| t.writes(slot)),
+                #[cfg(not(feature = "timing"))]
                 timestamp_writes: None,
             });
         // Forward: rows below the image region are zero, and stay zero.
@@ -744,9 +764,8 @@ pub fn lens_flare(
         pass.set_pipeline(columns_forward);
         pass.dispatch_workgroups(n, 1, 1);
 
-        // Inverse: only the image region's rows are needed after the column pass.
         // Inverse: the glare is only needed in the image region, so only its rows need the row
-        // pass. The blurs are kept for the whole grid.
+        // pass. The blurs are kept for the whole grid, at half resolution.
         pass.set_bind_group(0, &inverse_glare, &[]);
         pass.set_pipeline(multiply_glare);
         pass.dispatch_workgroups((n * n).div_ceil(256), 1, 1);
@@ -757,18 +776,19 @@ pub fn lens_flare(
         pass.set_pipeline(extract);
         pass.set_bind_group(1, &glare_output, &[]);
         pass.dispatch_workgroups(region.x.div_ceil(8), region.y.div_ceil(8), 1);
+        let half = n / 2;
         for bin in 0..kernels.bin_count as usize {
             let multiply = if bin % 2 == 0 { multiply_disk_a } else { multiply_disk_b };
             pass.set_bind_group(0, &inverse_disks[bin / 2], &[]);
             pass.set_pipeline(multiply);
-            pass.dispatch_workgroups((n * n).div_ceil(256), 1, 1);
-            pass.set_pipeline(columns_inverse);
-            pass.dispatch_workgroups(n, 1, 1);
-            pass.set_pipeline(rows_inverse);
-            pass.dispatch_workgroups(n, 1, 1);
+            pass.dispatch_workgroups((half * half).div_ceil(256), 1, 1);
+            pass.set_pipeline(columns_inverse_half);
+            pass.dispatch_workgroups(half, 1, 1);
+            pass.set_pipeline(rows_inverse_half);
+            pass.dispatch_workgroups(half, 1, 1);
             pass.set_pipeline(extract_blur);
             pass.set_bind_group(1, &blur_outputs[bin], &[]);
-            pass.dispatch_workgroups((n / 2).div_ceil(8), (n / 2).div_ceil(8), 1);
+            pass.dispatch_workgroups(half.div_ceil(8), half.div_ceil(8), 1);
         }
     }
     {
@@ -792,5 +812,11 @@ pub fn lens_flare(
         pass.set_bind_group(0, &composite_group, &[]);
         pass.draw(0..3, 0..1);
     }
+    #[cfg(feature = "timing")]
+    if let Some((t, slot)) = timing {
+        t.resolve(ctx.command_encoder(), slot);
+    }
+    #[cfg(not(feature = "timing"))]
+    let _ = timing;
     time_span.end(ctx.command_encoder());
 }

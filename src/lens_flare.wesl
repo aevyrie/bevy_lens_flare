@@ -6,11 +6,15 @@
 //    around the screen's edges. Red and green are packed into one complex number (R + iG), blue
 //    into another (B + 0i), so one complex FFT transforms all three channels.
 // 2. `fft_rows_forward` then `fft_columns_forward`: the grid becomes its spectrum.
-// 3. For the glare, and for each ghost blur radius: `multiply_glare` / `multiply_disk_a` / `multiply_disk_b`
-//    multiply the spectrum by a kernel's spectrum into a scratch grid, `fft_columns_inverse`
-//    then `fft_rows_inverse` bring it back, and `extract` copies the image region into one layer
-//    of a texture array.
-// 4. `composite` (fragment): the full resolution image keeps `1 - intensity` of its light and
+// 3. Glare: `multiply_glare` multiplies the spectrum by the glare kernel's spectrum into a
+//    scratch grid, `fft_columns_inverse` then `fft_rows_inverse` bring it back, and `extract`
+//    copies the image region into a texture.
+// 4. Ghost blurs, for each blur radius: `multiply_disk_a` / `multiply_disk_b` multiply the
+//    spectrum's low-frequency half (N/2 x N/2 of it) by an aperture disk's spectrum. The inverse
+//    of that half, `fft_columns_inverse_half` then `fft_rows_inverse_half`, is the blurred grid
+//    at half resolution: the disk has next to nothing above the half grid's Nyquist frequency.
+//    `extract_blur` copies it into one layer of a texture array.
+// 5. `composite` (fragment): the full resolution image keeps `1 - intensity` of its light and
 //    gets the glare and every ghost added.
 //
 // Each FFT is one workgroup per line, held in workgroup memory, transformed with radix-2
@@ -22,6 +26,8 @@ import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 @if(FFT_1024) const LOG2_N: u32 = 10u;
 @if(!FFT_1024) const N: u32 = 512u;
 @if(!FFT_1024) const LOG2_N: u32 = 9u;
+// The half grid the ghost blurs are transformed back at.
+const H: u32 = N / 2u;
 const THREADS: u32 = 256u;
 const PI: f32 = 3.141592653589793;
 const MAX_GHOSTS: u32 = 32u;
@@ -96,16 +102,17 @@ fn complex_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
     return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
 
-// Transforms the line of `N` elements starting at `base`, `stride` apart. `sign` is -1 for the
-// forward transform and 1 for the inverse, which is also scaled by 1 / N.
+// Transforms the line of `len` (`1 << log2`, at most `N`) elements starting at `base`, `stride`
+// apart. `sign` is -1 for the forward transform and 1 for the inverse, which is also scaled by
+// 1 / len.
 @if(COMPUTE)
-fn fft_line(base: u32, stride: u32, sign: f32, thread: u32) {
-    for (var i = thread; i < N; i += THREADS) {
-        line[reverseBits(i) >> (32u - LOG2_N)] = data[base + i * stride];
+fn fft_line(base: u32, stride: u32, sign: f32, thread: u32, len: u32, log2: u32) {
+    for (var i = thread; i < len; i += THREADS) {
+        line[reverseBits(i) >> (32u - log2)] = data[base + i * stride];
     }
     workgroupBarrier();
-    for (var half = 1u; half < N; half <<= 1u) {
-        for (var b = thread; b < N / 2u; b += THREADS) {
+    for (var half = 1u; half < len; half <<= 1u) {
+        for (var b = thread; b < len / 2u; b += THREADS) {
             let k = b & (half - 1u);
             let i0 = ((b - k) << 1u) + k;
             let i1 = i0 + half;
@@ -119,8 +126,8 @@ fn fft_line(base: u32, stride: u32, sign: f32, thread: u32) {
         }
         workgroupBarrier();
     }
-    let scale = select(1.0, 1.0 / f32(N), sign > 0.0);
-    for (var i = thread; i < N; i += THREADS) {
+    let scale = select(1.0, 1.0 / f32(len), sign > 0.0);
+    for (var i = thread; i < len; i += THREADS) {
         data[base + i * stride] = line[i] * scale;
     }
 }
@@ -128,25 +135,37 @@ fn fft_line(base: u32, stride: u32, sign: f32, thread: u32) {
 @if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn fft_rows_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
-    fft_line(group.x * N, 1u, -1.0, thread);
+    fft_line(group.x * N, 1u, -1.0, thread, N, LOG2_N);
 }
 
 @if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn fft_columns_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
-    fft_line(group.x, N, -1.0, thread);
+    fft_line(group.x, N, -1.0, thread, N, LOG2_N);
 }
 
 @if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn fft_rows_inverse(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
-    fft_line(group.x * N, 1u, 1.0, thread);
+    fft_line(group.x * N, 1u, 1.0, thread, N, LOG2_N);
 }
 
 @if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn fft_columns_inverse(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
-    fft_line(group.x, N, 1.0, thread);
+    fft_line(group.x, N, 1.0, thread, N, LOG2_N);
+}
+
+@if(COMPUTE)
+@compute @workgroup_size(256, 1, 1)
+fn fft_rows_inverse_half(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
+    fft_line(group.x * H, 1u, 1.0, thread, H, LOG2_N - 1u);
+}
+
+@if(COMPUTE)
+@compute @workgroup_size(256, 1, 1)
+fn fft_columns_inverse_half(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
+    fft_line(group.x, H, 1.0, thread, H, LOG2_N - 1u);
 }
 
 @if(COMPUTE)
@@ -175,27 +194,42 @@ fn multiply_glare(@builtin(global_invocation_id) id: vec3<u32>) {
     data[i] = vec4(rg, x.zw * k.b);
 }
 
-// Multiplies by one aperture-disk spectrum. It is the same kernel for every channel, so the
-// packed channels need no separating.
+// The full grid's index of the half grid's frequency `index`: the lowest H / 2 frequencies of
+// each sign, along each axis.
 @if(COMPUTE)
-fn multiply_disk(i: u32, k: vec2<f32>) {
+fn full_frequency(index: u32) -> u32 {
+    let x = index % H;
+    let y = index / H;
+    let fx = select(x, x + N - H, x >= H / 2u);
+    let fy = select(y, y + N - H, y >= H / 2u);
+    return fy * N + fx;
+}
+
+// Writes the low frequencies of the spectrum times one aperture-disk spectrum into the half grid.
+// The disk is the same for every channel, so the packed channels need no separating. The factor
+// of 1/4 makes the half grid's inverse, scaled by 1 / H per axis, match the full grid's.
+@if(COMPUTE)
+fn multiply_disk(index: u32, swap: bool) {
+    let i = full_frequency(index);
+    let kernels = disk_kernels[i];
+    let k = select(kernels.xy, kernels.zw, swap) * 0.25;
     let x = spectrum[i];
-    data[i] = vec4(complex_mul(x.xy, k), complex_mul(x.zw, k));
+    data[index] = vec4(complex_mul(x.xy, k), complex_mul(x.zw, k));
 }
 
 @if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn multiply_disk_a(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x < N * N {
-        multiply_disk(id.x, disk_kernels[id.x].xy);
+    if id.x < H * H {
+        multiply_disk(id.x, false);
     }
 }
 
 @if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn multiply_disk_b(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x < N * N {
-        multiply_disk(id.x, disk_kernels[id.x].zw);
+    if id.x < H * H {
+        multiply_disk(id.x, true);
     }
 }
 
@@ -213,11 +247,10 @@ fn extract(@builtin(global_invocation_id) id: vec3<u32>) {
 @if(COMPUTE)
 @compute @workgroup_size(8, 8, 1)
 fn extract_blur(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= N / 2u || id.y >= N / 2u {
+    if id.x >= H || id.y >= H {
         return;
     }
-    let i = 2u * id.y * N + 2u * id.x;
-    let value = (data[i] + data[i + 1u] + data[i + N] + data[i + N + 1u]) * 0.25;
+    let value = data[id.y * H + id.x];
     textureStore(output, id.xy, vec4(max(vec3(value.x, value.y, value.z), vec3(0.0)), 1.0));
 }
 

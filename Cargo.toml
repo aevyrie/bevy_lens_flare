@@ -10,10 +10,17 @@ bevy = { version = "0.20.1", features = ["webgpu", "hdr", "exr", "free_camera"] 
 bytemuck = "1"
 # CPU FFT for building the kernels when settings change.
 rustfft = "6.4"
+# Timestamp queries for the `timing` feature. Same version as Bevy's, so the types unify.
+wgpu = { version = "30", default-features = false, optional = true }
+
+[features]
+# Logs the GPU time of the passes between motion blur and tonemapping: lens flare, or Bevy's bloom.
+timing = ["dep:wgpu"]
 
 [[example]]
 name = "lens_flare_eval"
 path = "examples/lens_flare_eval.rs"
+required-features = ["timing"]
 
 [profile.release]
 debug = "line-tables-only"
