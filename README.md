@@ -1,0 +1,52 @@
+# bevy_lens_flare
+
+Lens glare and ghosts for Bevy 0.20, by convolution. The HDR image is convolved with the
+lens's point spread function by FFT, so every bright pixel (the sun, a lamp, a specular glint)
+gets a starburst, halo and ghosts, with no sprites or per-light setup. It replaces Bevy's `Bloom`.
+
+- **Glare**: the PSF is computed from an n-blade iris, with dust and scratches, summed over
+  wavelength, plus a power-law halo for scatter in the glass.
+- **Ghosts**: paraxial ray-transfer matrices through a double-Gauss 50 mm lens, with coated-glass
+  reflectance, give each ghost's position, size and colour. Each ghost is the image scaled
+  about its centre and blurred by the aperture's shape.
+- Energy is conserved: glare moves light and adds none. Use physical light units and exposure.
+
+```rust
+use bevy::prelude::*;
+use bevy_lens_flare::{LensFlare, LensFlarePlugin};
+
+App::new()
+    .add_plugins((DefaultPlugins, LensFlarePlugin::default()))
+    .add_systems(Startup, |mut commands: Commands| {
+        commands.spawn((Camera3d::default(), LensFlare::default()));
+    })
+    .run();
+```
+
+See `LensFlare` for the settings and limitations. It needs compute shaders, so WebGL2 is not
+supported.
+
+## Example
+
+`examples/lens_flare_eval.rs` renders three scenes: point sources, a sunlit colonnade and a night
+street. It can run interactively or capture frames headless. Its environment variables are listed
+at the top of the file.
+
+```sh
+LF_PLAY=1 LF_SCENE=sun cargo run --release --example lens_flare_eval --features timing
+```
+
+With `LF_TIMING=1`, the `timing` feature logs the GPU time of the plugin's compute pass.
+
+## Checking accuracy
+
+`tools/validate.py` compares the plugin's linear output with `scipy.signal.fftconvolve`, at full
+resolution and at the FFT grid's resolution, using the PSF that the `dump_psf` test writes. The
+Python environment is `tools/.venv` (numpy, scipy, pillow).
+
+```sh
+cargo test --release dump_psf -- --ignored
+LF_SCENE=points LF_HEADLESS=1 LF_HDR=1 LF_OFF=1 LF_TAG=val-points-off cargo run --release --example lens_flare_eval --features timing
+LF_SCENE=points LF_HEADLESS=1 LF_HDR=1 LF_GHOSTS=0 LF_TAG=val-points-on cargo run --release --example lens_flare_eval --features timing
+tools/.venv/bin/python tools/validate.py out/val-points-off-f030.hdr16 out/val-points-on-f030.hdr16 out/psf-1024.f32 points
+```
