@@ -15,6 +15,7 @@
 //! - `LF_INTENSITY`, `LF_BLADES`, `LF_GHOSTS` (ghost brightness), `LF_FNUMBER`, `LF_RES`,
 //!   `LF_STARBURST`, `LF_HALO`, `LF_DUST`: settings.
 //! - `LF_SIZE=WxH`: offscreen size, 1920x1080 by default.
+//! - `LF_TIMING=1`: log the GPU time of the lens flare's compute pass every 120 frames.
 
 use bevy::{
     camera::{Exposure, RenderTarget},
@@ -89,6 +90,16 @@ fn main() {
                 resolution: bevy::window::WindowResolution::new(1600, 900),
                 ..default()
             }),
+            ..default()
+        });
+    }
+    if flag("LF_TIMING") {
+        plugins = plugins.set(bevy::render::RenderPlugin {
+            render_creation: bevy::render::settings::WgpuSettings {
+                features: bevy::render::settings::WgpuFeatures::TIMESTAMP_QUERY,
+                ..default()
+            }
+            .into(),
             ..default()
         });
     }
@@ -521,3 +532,4 @@ fn controls(
         flare.resolution = if flare.resolution >= 1024 { 512 } else { 1024 };
     }
 }
+
