@@ -333,7 +333,7 @@ fn prepare_kernels(
             continue;
         }
 
-        let start = std::time::Instant::now();
+        let start = bevy::platform::time::Instant::now();
         let kernels = psf::glare_kernel(&glare_settings(settings, region), n as usize);
         let ghosts = ghost_setup.ghosts();
         let disks = psf::disk_kernels(&settings.aperture, &ghosts.radii, n as usize);
