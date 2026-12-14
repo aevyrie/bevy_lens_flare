@@ -120,7 +120,7 @@ pub struct LensFlare {
     /// Scales the ghosts' brightness. At `1.0` they are as bright as the lens's coatings make
     /// them.
     pub ghost_intensity: f32,
-    /// The side of the square FFT grid: `512` or `1024`. The image fills half of its width, and
+    /// The side of the square FFT grid: `256`, `512` or `1024`. The image fills half of its width, and
     /// the rest keeps the glare from wrapping around the screen. Larger is sharper and slower.
     pub resolution: u32,
 }
@@ -296,10 +296,10 @@ fn glare_settings(settings: &LensFlare, region: UVec2) -> psf::GlareSettings {
 }
 
 fn fft_size(settings: &LensFlare) -> u32 {
-    if settings.resolution >= 1024 {
-        1024
-    } else {
-        512
+    match settings.resolution {
+        1024.. => 1024,
+        512.. => 512,
+        _ => 256,
     }
 }
 
@@ -541,8 +541,10 @@ fn prepare_pipelines(
         }
         let queue = |entry: &'static str, with_output: bool| {
             let mut shader_defs: Vec<ShaderDefVal> = vec!["COMPUTE".into()];
-            if n == 1024 {
-                shader_defs.push("FFT_1024".into());
+            match n {
+                1024 => shader_defs.push("FFT_1024".into()),
+                256 => shader_defs.push("FFT_256".into()),
+                _ => {}
             }
             let mut layout = vec![pipeline.compute_layout.clone()];
             if with_output {
@@ -661,10 +663,16 @@ pub fn lens_flare(
         return;
     };
 
-    // Ghost brightness is applied here, so that changing it needs no new kernels.
+    // Ghost brightness is applied here, so that changing it needs no new kernels. With no ghosts,
+    // their blurs are skipped.
+    let bin_count = if settings.ghost_intensity > 0.0 {
+        kernels.bin_count
+    } else {
+        0
+    };
     let mut params = Params {
         region: kernels.key.region,
-        bin_count: kernels.bin_count,
+        bin_count,
         ghost_count: kernels.ghosts.len().min(MAX_GHOSTS) as u32,
         intensity: settings.intensity.clamp(0.0, 1.0),
         grid: n,
@@ -787,7 +795,7 @@ pub fn lens_flare(
         pass.set_bind_group(1, &glare_output, &[]);
         pass.dispatch_workgroups(region.x.div_ceil(8), region.y.div_ceil(8), 1);
         let half = n / 2;
-        for bin in 0..kernels.bin_count as usize {
+        for bin in 0..bin_count as usize {
             let multiply = if bin % 2 == 0 {
                 multiply_disk_a
             } else {

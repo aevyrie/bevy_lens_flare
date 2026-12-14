@@ -13,6 +13,10 @@ rustfft = "6.4"
 # Timestamp queries for the `timing` feature. Same version as Bevy's, so the types unify.
 wgpu = { version = "30", default-features = false, optional = true }
 
+# The web demo reads its scene from the page's URL. Same version as Bevy's.
+[target.'cfg(target_arch = "wasm32")'.dev-dependencies]
+wasm-bindgen = "0.2.130"
+
 [features]
 # Logs the GPU time of the passes between motion blur and tonemapping: lens flare, or Bevy's bloom.
 timing = ["dep:wgpu"]

@@ -5,8 +5,10 @@
 //! `car` (the sun scene with two red cars: one lacquered, one bare metal). `LF_ANIMATE=1` moves
 //! the point sources, or dollies the camera past the cars.
 //!
-//! - `LF_PLAY=1`: interactive, in a window. Keys: 1-4 scenes, F lens flare on/off, B Bevy's
-//!   bloom instead, G ghosts on/off, [ ] blade count, R toggle 512/1024 grid, mouse + WASD to fly
+//! - `LF_PLAY=1`: interactive, in a window. The web build is always interactive, and takes its
+//!   scene from the page's `?scene=`. Keys: 1-4 scenes, F lens flare on/off, B Bevy's bloom
+//!   instead, G ghosts on/off, . , ghost strength x3 / ÷3, - = intensity, H halo, [ ] blade count,
+//!   R cycle the 1024/512/256 grid, mouse + WASD to fly
 //!   (hold the left button to look).
 //! - Otherwise renders offscreen and saves `out/<tag>-fNNN.png` at the frames in `LF_SHOTS`
 //!   (comma separated, ranges like `60-90`), then exits. `LF_TAG` names the files.
@@ -72,10 +74,27 @@ fn flag(key: &str) -> bool {
     std::env::var(key).is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
+/// The web page picks the scene with `?scene=<name>`, and switching scenes reloads the page.
+#[cfg(target_arch = "wasm32")]
+#[wasm_bindgen::prelude::wasm_bindgen(inline_js = "
+export function scene_query() { return new URLSearchParams(location.search).get('scene') || ''; }
+export function load_scene(name) { location.search = '?scene=' + name; }
+")]
+extern "C" {
+    fn scene_query() -> String;
+    fn load_scene(name: &str);
+}
+
 fn main() {
-    let scene = Scene::from_name(&std::env::var("LF_SCENE").unwrap_or_default());
-    let play = flag("LF_PLAY");
-    let headless = flag("LF_HEADLESS");
+    #[cfg(target_arch = "wasm32")]
+    let scene_name = scene_query();
+    #[cfg(not(target_arch = "wasm32"))]
+    let scene_name = std::env::var("LF_SCENE").unwrap_or_default();
+    let scene = Scene::from_name(&scene_name);
+    // The web build is always interactive.
+    let web = cfg!(target_arch = "wasm32");
+    let play = web || flag("LF_PLAY");
+    let headless = !web && flag("LF_HEADLESS");
     let mut plugins = DefaultPlugins.build();
     if headless {
         plugins = plugins
@@ -88,6 +107,21 @@ fn main() {
             .add(bevy::app::ScheduleRunnerPlugin::run_loop(
                 std::time::Duration::from_secs_f64(1.0 / 60.0),
             ));
+    } else if web {
+        plugins = plugins
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    canvas: Some("#bevy".into()),
+                    fit_canvas_to_parent: true,
+                    prevent_default_event_handling: true,
+                    ..default()
+                }),
+                ..default()
+            })
+            .set(AssetPlugin {
+                meta_check: bevy::asset::AssetMetaCheck::Never,
+                ..default()
+            });
     } else {
         plugins = plugins.set(WindowPlugin {
             primary_window: Some(Window {
@@ -111,9 +145,9 @@ fn main() {
     let mut app = App::new();
     app.add_plugins((
         plugins,
-        // Read the shader from the source tree, so shader edits need only a restart.
+        // Natively, read the shader from the source tree, so shader edits need only a restart.
         LensFlarePlugin {
-            shader_path: Some("lens_flare.wesl".into()),
+            shader_path: (!web).then(|| "lens_flare.wesl".into()),
         },
         FreeCameraPlugin,
     ))
@@ -124,7 +158,9 @@ fn main() {
     .add_systems(Startup, (setup_camera, setup_scene).chain())
     .add_systems(Update, (count_frames, animate));
     if play {
-        app.add_systems(Update, controls);
+        app.add_plugins(bevy::diagnostic::FrameTimeDiagnosticsPlugin::default())
+            .add_systems(Startup, spawn_hud)
+            .add_systems(Update, (controls, update_hud));
     } else {
         app.add_systems(Update, capture);
     }
@@ -607,6 +643,11 @@ fn controls(
     ] {
         if keys.just_pressed(key) && next != *scene {
             // Relaunch with the other scene: scenes set up lights and the atmosphere globally.
+            #[cfg(target_arch = "wasm32")]
+            {
+                load_scene(next.name());
+                return;
+            }
             let exe = std::env::current_exe().unwrap();
             let _ = std::process::Command::new(exe)
                 .env("LF_SCENE", next.name())
@@ -658,6 +699,79 @@ fn controls(
         flare.aperture.blades = flare.aperture.blades.saturating_sub(1).max(3);
     }
     if keys.just_pressed(KeyCode::KeyR) {
-        flare.resolution = if flare.resolution >= 1024 { 512 } else { 1024 };
+        flare.resolution = match flare.resolution {
+            1024.. => 512,
+            512.. => 256,
+            _ => 1024,
+        };
     }
+    if keys.just_pressed(KeyCode::Equal) {
+        flare.intensity = (flare.intensity * 1.5).min(1.0);
+    }
+    if keys.just_pressed(KeyCode::Minus) {
+        flare.intensity /= 1.5;
+    }
+    if keys.just_pressed(KeyCode::KeyH) {
+        flare.halo = match flare.halo {
+            h if h < 0.2 => 0.3,
+            h if h < 0.4 => 0.5,
+            _ => 0.15,
+        };
+    }
+    if keys.just_pressed(KeyCode::Period) {
+        flare.ghost_intensity = (flare.ghost_intensity * 3.0).max(1.0);
+    }
+    if keys.just_pressed(KeyCode::Comma) {
+        flare.ghost_intensity = if flare.ghost_intensity > 1.0 {
+            flare.ghost_intensity / 3.0
+        } else {
+            0.0
+        };
+    }
+}
+
+/// Marks the settings readout.
+#[derive(Component)]
+struct Hud;
+
+fn spawn_hud(mut commands: Commands) {
+    commands.spawn((
+        Hud,
+        Text::default(),
+        TextFont {
+            font_size: bevy::text::FontSize::Px(15.0),
+            ..default()
+        },
+        TextColor(Color::srgb(0.9, 0.9, 0.9)),
+        TextShadow::default(),
+        Node {
+            position_type: PositionType::Absolute,
+            top: px(10),
+            left: px(12),
+            ..default()
+        },
+    ));
+}
+
+fn update_hud(
+    mut hud: Single<&mut Text, With<Hud>>,
+    camera: Single<(Option<&LensFlare>, Has<Bloom>), With<Camera3d>>,
+    diagnostics: Res<bevy::diagnostic::DiagnosticsStore>,
+) {
+    let (flare, bloom) = camera.into_inner();
+    let mode = match (flare, bloom) {
+        (Some(f), _) => format!(
+            "lens flare: intensity {:.3}, halo {:.2}, ghosts x{:.0}, {} blades, {} grid",
+            f.intensity, f.halo, f.ghost_intensity, f.aperture.blades, f.resolution
+        ),
+        (None, true) => "Bevy bloom (NATURAL)".into(),
+        (None, false) => "no glare".into(),
+    };
+    let ms = diagnostics
+        .get(&bevy::diagnostic::FrameTimeDiagnosticsPlugin::FRAME_TIME)
+        .and_then(|d| d.smoothed())
+        .unwrap_or(0.0);
+    hud.0 = format!(
+        "{mode}\n{ms:.1} ms per frame\n1-4 scene  F flare  B bloom  G ghosts  . , ghost strength  - = intensity  H halo  [ ] blades  R grid size"
+    );
 }
