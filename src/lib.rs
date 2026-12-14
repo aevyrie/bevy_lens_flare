@@ -847,13 +847,21 @@ pub fn lens_flare(
 mod tests {
     use super::*;
 
-    /// Writes the default glare PSF for a 1920 x 1080 view, for checking the convolution against a
+    /// Writes the default glare PSF (or with `LF_ROUNDNESS` and `LF_HALO` set) for a 1920 x 1080 view, for checking the convolution against a
     /// reference: `out/psf-<n>.f32` holds `n`, the image region's width and height as
     /// little-endian u32, then `n * n` RGB f32 texels with the PSF's centre at texel 0.
     #[test]
     #[ignore]
     fn dump_psf() {
-        let settings = LensFlare::default();
+        let mut settings = LensFlare::default();
+        // Overrides, for comparing settings.
+        let env = |key: &str| std::env::var(key).ok().and_then(|v| v.parse::<f32>().ok());
+        if let Some(v) = env("LF_ROUNDNESS") {
+            settings.aperture.roundness = v;
+        }
+        if let Some(v) = env("LF_HALO") {
+            settings.halo = v;
+        }
         let n = fft_size(&settings);
         let region = image_region(n, UVec2::new(1920, 1080));
         let kernels = psf::glare_kernel(&glare_settings(&settings, region), n as usize);

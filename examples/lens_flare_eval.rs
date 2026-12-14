@@ -17,7 +17,7 @@
 //! - `LF_OFF=1`: no lens flare. `LF_BLOOM=1`: Bevy's `Bloom::NATURAL` instead.
 //! - `LF_HEADLESS=1`: no window.
 //! - `LF_INTENSITY`, `LF_BLADES`, `LF_GHOSTS` (ghost brightness), `LF_FNUMBER`, `LF_RES`,
-//!   `LF_STARBURST`, `LF_HALO`, `LF_DUST`: settings.
+//!   `LF_STARBURST`, `LF_HALO`, `LF_ROUNDNESS`, `LF_DUST`: settings.
 //! - `LF_SIZE=WxH`: offscreen size, 1920x1080 by default.
 //! - `LF_TIMING=1`: log the GPU time of the lens flare's compute pass every 120 frames.
 
@@ -200,6 +200,9 @@ fn lens_flare_from_env() -> LensFlare {
     }
     if let Some(v) = env("LF_BLADES") {
         flare.aperture.blades = v;
+    }
+    if let Some(v) = env("LF_ROUNDNESS") {
+        flare.aperture.roundness = v;
     }
     if let Some(v) = env("LF_DUST") {
         flare.aperture.dust = v;
@@ -391,7 +394,7 @@ fn setup_scene(
                 // camera, out of view, so the only flare is from the glints off the cars.
                 Transform::default().looking_to(
                     if *scene == Scene::Car {
-                        Vec3::new(-0.8, -0.45, -0.35)
+                        CAR_SUN
                     } else {
                         Vec3::new(-0.42, -0.09, 1.0)
                     },
@@ -530,6 +533,10 @@ fn animate(
     }
 }
 
+/// The direction of the car scene's sunlight: from behind the camera and to its right, so the sun
+/// is out of view.
+const CAR_SUN: Vec3 = Vec3::new(-0.8, -0.45, -0.35);
+
 /// The sun scene's camera at `t` seconds: it walks left past the colonnade, so the sun passes
 /// behind the pillars.
 fn sun_camera(t: f32) -> Transform {
@@ -562,6 +569,7 @@ fn spawn_cars(
         perceptual_roughness: 0.08,
         ..default()
     });
+    let bare_panel = bare.clone();
     let tyre = materials.add(StandardMaterial {
         base_color: Color::srgb(0.03, 0.03, 0.03),
         perceptual_roughness: 0.8,
@@ -598,6 +606,28 @@ fn spawn_cars(
                     ));
                 }
             });
+    }
+    // Flat panels reflect the whole sun disk, unlike the curved bodies, which reflect a sliver of
+    // it. Each is turned to send the sun to the camera's starting point: a windshield, whose
+    // glass reflects about 4% of every colour, and a bare red metal door panel.
+    let glass = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.02, 0.02, 0.025),
+        perceptual_roughness: 0.0,
+        ..default()
+    });
+    let to_camera = |at: Vec3| (car_camera(0.0).translation - at).normalize();
+    let to_sun = -CAR_SUN.normalize();
+    let slab = meshes.add(Cuboid::new(0.7, 0.45, 0.02));
+    for (paint, at) in [
+        (glass, Vec3::new(0.85, 1.15, 3.75)),
+        (bare_panel, Vec3::new(3.6, 0.7, 1.85)),
+    ] {
+        let normal = (to_sun + to_camera(at)).normalize();
+        commands.spawn((
+            Mesh3d(slab.clone()),
+            MeshMaterial3d(paint),
+            Transform::from_translation(at).with_rotation(Quat::from_rotation_arc(Vec3::Z, normal)),
+        ));
     }
 }
 
