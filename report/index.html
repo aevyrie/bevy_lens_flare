@@ -215,12 +215,12 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
 
 <section class="band" id="run"><div class="wrap">
   <h2>Run it</h2>
-  <p>The plugin is <code>~/code/bevy_lens_flare_plugin</code>, on Bevy 0.20.1 from crates.io. The example has a points scene, a sunlit colonnade, the colonnade with two red cars, a night street, and the cars in a dark garage. Keys 1–5 switch scenes (the fourth adds red cars to the sun scene, the fifth puts them in a dark garage under a shaft of sun), F toggles the flare, B switches to bloom, G toggles ghosts, . and , scale ghost strength, - and = change the intensity, H steps the halo, [ ] change the blade count, and R cycles the 1024, 512 and 256 grids.</p>
-  <pre><code>cd ~/code/bevy_lens_flare_plugin && LF_PLAY=1 LF_SCENE=sun cargo run --release --example lens_flare_eval --features timing</code></pre>
+  <p>The plugin is <code>~/code/bevy_lens_flare</code>, on Bevy 0.20.1 from crates.io. The example has a points scene, a sunlit colonnade, the colonnade with two red cars, a night street, and the cars in a dark garage. Keys 1–5 switch scenes (the fourth adds red cars to the sun scene, the fifth puts them in a dark garage under a shaft of sun), F toggles the flare, B switches to bloom, G toggles ghosts, . and , scale ghost strength, - and = change the intensity, H steps the halo, [ ] change the blade count, and R cycles the 1024, 512 and 256 grids.</p>
+  <pre><code>cd ~/code/bevy_lens_flare && LF_PLAY=1 LF_SCENE=sun cargo run --release --example lens_flare_eval --features timing</code></pre>
   <p>The same example runs in the browser on WebGPU. Build it, serve it, then open http://127.0.0.1:8790/?scene=sun:</p>
-  <pre><code>cd ~/code/bevy_lens_flare_plugin && tools/build-web.sh && tools/.venv/bin/python tools/serve-web.py 8790 target-web/site</code></pre>
+  <pre><code>cd ~/code/bevy_lens_flare && tools/build-web.sh && tools/.venv/bin/python tools/serve-web.py 8790 target-web/site</code></pre>
   <p>To check accuracy, dump the PSF, render linear images with the flare off and on, then compare them:</p>
-  <pre><code>cd ~/code/bevy_lens_flare_plugin && cargo test --release dump_psf -- --ignored && LF_SCENE=points LF_HEADLESS=1 LF_HDR=1 LF_OFF=1 LF_TAG=val-points-off cargo run --release --example lens_flare_eval --features timing && LF_SCENE=points LF_HEADLESS=1 LF_HDR=1 LF_GHOSTS=0 LF_TAG=val-points-on cargo run --release --example lens_flare_eval --features timing && tools/.venv/bin/python tools/validate.py out/val-points-off-f030.hdr16 out/val-points-on-f030.hdr16 out/psf-1024.f32 points</code></pre>
+  <pre><code>cd ~/code/bevy_lens_flare && cargo test --release dump_psf -- --ignored && LF_SCENE=points LF_HEADLESS=1 LF_HDR=1 LF_OFF=1 LF_TAG=val-points-off cargo run --release --example lens_flare_eval --features timing && LF_SCENE=points LF_HEADLESS=1 LF_HDR=1 LF_GHOSTS=0 LF_TAG=val-points-on cargo run --release --example lens_flare_eval --features timing && tools/.venv/bin/python tools/validate.py out/val-points-off-f030.hdr16 out/val-points-on-f030.hdr16 out/psf-1024.f32 points</code></pre>
 </div></section>
 
 <script>
