@@ -1,0 +1,796 @@
+//! Physically based lens glare and lens flare for Bevy, as a standalone plugin.
+//!
+//! Add [`LensFlarePlugin`] to the app and [`LensFlare`] to an HDR camera. See [`LensFlare`] for
+//! how it works.
+
+mod lens;
+mod psf;
+
+pub use lens::LensDesign;
+pub use psf::Aperture;
+
+use bevy::{
+    app::{App, Plugin},
+    asset::{embedded_asset, load_embedded_asset, AssetServer, Handle},
+    camera::{Camera, Hdr, Projection},
+    core_pipeline::{
+        schedule::{Core3d, Core3dSystems},
+        tonemapping::tonemapping,
+        FullscreenShader,
+    },
+    ecs::{
+        component::Component,
+        entity::{Entity, EntityHashMap},
+        query::{QueryItem, With},
+        reflect::ReflectComponent,
+        resource::Resource,
+        schedule::IntoScheduleConfigs,
+        system::{Commands, Query, Res, ResMut},
+    },
+    log::info,
+    math::UVec2,
+    post_process::bloom::bloom,
+    reflect::{std_traits::ReflectDefault, Reflect},
+    render::{
+        diagnostic::RecordDiagnostics,
+        extract_component::{ExtractComponent, ExtractComponentPlugin},
+        render_resource::{
+            binding_types::{
+                sampler, storage_buffer_read_only_sized, storage_buffer_sized, texture_2d,
+                texture_2d_array, texture_storage_2d, uniform_buffer,
+            },
+            BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer,
+            BufferInitDescriptor, BufferUsages, CachedComputePipelineId, CachedRenderPipelineId,
+            ColorTargetState, ColorWrites, ComputePassDescriptor, ComputePipelineDescriptor,
+            Extent3d, FilterMode, FragmentState, LoadOp, Operations, PipelineCache,
+            RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler,
+            SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType,
+            StorageTextureAccess, StoreOp, TextureDescriptor, TextureDimension, TextureFormat,
+            TextureSampleType, TextureUsages, TextureViewDescriptor, TextureViewDimension,
+            UniformBuffer,
+        },
+        renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
+        sync_component::SyncComponent,
+        texture::{CachedTexture, TextureCache},
+        view::{ExtractedView, ViewTarget},
+        Render, RenderApp, RenderStartup, RenderSystems,
+    },
+    shader::{Shader, ShaderDefVal},
+    utils::default,
+};
+use std::num::NonZeroU64;
+
+/// The most ghosts the shader takes. Must match `MAX_GHOSTS` in `lens_flare.wesl`.
+const MAX_GHOSTS: usize = 32;
+/// The format of the glare and ghost blur layers.
+const LAYER_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
+
+/// Lens glare and lens flare: the light a camera lens spreads around bright sources.
+///
+/// Every bright pixel gets the same treatment, so the sun, a lamp, a specular glint or an
+/// explosion all flare, with no sprites or per-light setup.
+///
+/// - **Glare** (bloom and starburst) is the image convolved with the lens's point spread function
+///   (PSF): the pattern one point of light makes on the sensor. The PSF is computed from the
+///   [`aperture`](Self::aperture): diffraction at the iris blades gives the starburst's spikes,
+///   dust on the front element gives fine streaks, and a smooth [`halo`](Self::halo) stands in
+///   for scattering in the glass. Each wavelength diffracts to a different size, which gives the
+///   spikes their colour fringes. The convolution is done with an FFT, so its cost does not depend
+///   on how large the glare is.
+/// - **Ghosts** are light reflected back and forth between pairs of glass surfaces. Each one is an
+///   out-of-focus image of the aperture, at a position along the line through the image centre
+///   and a size set by the [`lens`](Self::lens) design. They are computed from the lens's optics
+///   and coating reflectance, per channel, then applied to the whole image: a ghost is the image
+///   scaled about its centre and blurred by the aperture's shape.
+///
+/// Both conserve energy: glare takes its light from the image rather than adding it. Like a real
+/// camera, they are only visible from sources far brighter than the exposure: use physical light
+/// units and exposure.
+///
+/// This replaces [`Bloom`](bevy::post_process::bloom::Bloom); don't use both on one camera.
+///
+/// Limitations:
+/// - Only what is on screen flares: a light just outside the view casts no ghosts.
+/// - Ghosts are not clipped by the lens barrel, so they keep their full aperture shape at the
+///   edges of the image.
+/// - Glare is computed at a reduced resolution ([`resolution`](Self::resolution)), so it is
+///   smooth, not pixel sharp, near the source.
+/// - Needs compute shaders: not supported on WebGL2.
+#[derive(Component, Reflect, Clone)]
+#[reflect(Component, Default, Clone)]
+#[require(Hdr)]
+pub struct LensFlare {
+    /// The fraction of each pixel's light spread into glare, from `0.0` to `1.0`.
+    pub intensity: f32,
+    /// The shape of the iris, which shapes the starburst and the ghosts.
+    pub aperture: Aperture,
+    /// The size of the diffraction starburst: the radius of its central disk as a fraction of
+    /// the image's height. For a real lens this is far smaller than a pixel; larger values make
+    /// the pattern read at screen resolution. It can't be smaller than about two texels of the
+    /// glare grid.
+    pub starburst_size: f32,
+    /// The fraction of the glare that is a smooth halo, from scattering in the glass, rather
+    /// than the diffraction starburst.
+    pub halo: f32,
+    /// The lens's f-number. A smaller f-number makes larger, dimmer ghosts.
+    pub f_number: f32,
+    /// The lens whose internal reflections make the ghosts.
+    pub lens: LensDesign,
+    /// Scales the ghosts' brightness. At `1.0` they are as bright as the lens's coatings make
+    /// them.
+    pub ghost_intensity: f32,
+    /// The side of the square FFT grid: `512` or `1024`. The image fills half of its width, and
+    /// the rest keeps the glare from wrapping around the screen. Larger is sharper and slower.
+    pub resolution: u32,
+}
+
+impl Default for LensFlare {
+    fn default() -> Self {
+        Self {
+            intensity: 0.04,
+            aperture: Aperture::default(),
+            starburst_size: 0.004,
+            halo: 0.5,
+            f_number: 8.0,
+            lens: LensDesign::default(),
+            ghost_intensity: 1.0,
+            resolution: 1024,
+        }
+    }
+}
+
+/// [`LensFlare`] and the camera's vertical field of view, in the render world.
+#[derive(Component, Clone)]
+pub struct ExtractedLensFlare {
+    settings: LensFlare,
+    vertical_fov: f32,
+}
+
+impl SyncComponent<RenderApp> for LensFlare {
+    type Target = (ExtractedLensFlare, LensFlareTextures);
+}
+
+impl ExtractComponent<RenderApp> for LensFlare {
+    type QueryData = (&'static Self, Option<&'static Projection>);
+    type QueryFilter = With<Camera>;
+    type Out = ExtractedLensFlare;
+
+    fn extract_component((settings, projection): QueryItem<Self::QueryData>) -> Option<Self::Out> {
+        let vertical_fov = match projection {
+            Some(Projection::Perspective(perspective)) => perspective.fov,
+            _ => 50f32.to_radians(),
+        };
+        Some(ExtractedLensFlare {
+            settings: settings.clone(),
+            vertical_fov,
+        })
+    }
+}
+
+/// Adds [`LensFlare`] support to the app.
+#[derive(Default)]
+pub struct LensFlarePlugin {
+    /// Load the shader from this asset path instead of the copy embedded in the binary, so that
+    /// shader changes need no recompile. For development.
+    pub shader_path: Option<String>,
+}
+
+#[derive(Resource)]
+struct ShaderPathOverride(Option<String>);
+
+impl Plugin for LensFlarePlugin {
+    fn build(&self, app: &mut App) {
+        embedded_asset!(app, "lens_flare.wesl");
+        app.add_plugins(ExtractComponentPlugin::<LensFlare>::default());
+
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        render_app
+            .insert_resource(ShaderPathOverride(self.shader_path.clone()))
+            .init_resource::<KernelCache>()
+            .add_systems(RenderStartup, init_pipeline)
+            .add_systems(
+                Render,
+                (
+                    prepare_pipelines.in_set(RenderSystems::Prepare),
+                    prepare_kernels.in_set(RenderSystems::PrepareResources),
+                    prepare_textures.in_set(RenderSystems::PrepareResources),
+                ),
+            )
+            .add_systems(
+                Core3d,
+                lens_flare
+                    .after(bloom)
+                    .before(tonemapping)
+                    .in_set(Core3dSystems::PostProcess),
+            );
+    }
+}
+
+/// One ghost, as the shader reads it.
+#[derive(ShaderType, Clone, Copy, Default)]
+struct GpuGhost {
+    scale: bevy::math::Vec4,
+    bin: bevy::math::Vec4,
+    gain: bevy::math::Vec4,
+}
+
+#[derive(ShaderType, Clone, Default)]
+struct Params {
+    region: UVec2,
+    bin_count: u32,
+    ghost_count: u32,
+    intensity: f32,
+    grid: u32,
+    ghosts: [GpuGhost; MAX_GHOSTS],
+}
+
+/// What the kernels depend on. When it changes, they are rebuilt.
+#[derive(Clone, PartialEq)]
+struct KernelKey {
+    n: u32,
+    region: UVec2,
+    aperture: Aperture,
+    starburst_size: f32,
+    halo: f32,
+    ghosts: lens::GhostKey,
+}
+
+/// A view's kernels and FFT grids.
+struct ViewKernels {
+    key: KernelKey,
+    /// The glare kernel's spectrum.
+    glare: Buffer,
+    /// Aperture-disk spectra, two per buffer.
+    disks: Vec<Buffer>,
+    /// The number of aperture-disk radii.
+    bin_count: u32,
+    /// Ghosts, with their blur radius as an index into the radii.
+    ghosts: Vec<GpuGhost>,
+    /// The grid the forward FFT runs on, which then holds the image's spectrum.
+    spectrum: Buffer,
+    /// The grid for each inverse FFT.
+    scratch: Buffer,
+}
+
+#[derive(Resource, Default)]
+pub struct KernelCache(EntityHashMap<ViewKernels>);
+
+/// The glare, at the size of the grid's image region, and the image blurred by each ghost blur
+/// radius. The blurs cover the whole grid at half resolution: light a blur spreads past the
+/// image's edges is kept, so a ghost of the edge of the image fades out instead of ending in a
+/// hard line.
+#[derive(Component)]
+pub struct LensFlareTextures {
+    glare: CachedTexture,
+    blurs: CachedTexture,
+}
+
+/// The image region's size in an `n` grid: half the grid along the image's longer side.
+fn image_region(n: u32, size: UVec2) -> UVec2 {
+    let long = n / 2;
+    if size.x >= size.y {
+        UVec2::new(long, ((long * size.y) as f32 / size.x as f32).round().max(1.0) as u32)
+    } else {
+        UVec2::new(((long * size.x) as f32 / size.y as f32).round().max(1.0) as u32, long)
+    }
+}
+
+fn fft_size(settings: &LensFlare) -> u32 {
+    if settings.resolution >= 1024 { 1024 } else { 512 }
+}
+
+fn prepare_kernels(
+    mut cache: ResMut<KernelCache>,
+    render_device: Res<RenderDevice>,
+    views: Query<(Entity, &ExtractedView, &ExtractedLensFlare)>,
+) {
+    cache
+        .0
+        .retain(|entity, _| views.contains(*entity));
+    for (entity, view, extracted) in &views {
+        let settings = &extracted.settings;
+        let n = fft_size(settings);
+        let size = UVec2::new(view.viewport.z, view.viewport.w).max(UVec2::ONE);
+        let region = image_region(n, size);
+        let ghost_setup = lens::GhostSetup {
+            lens: settings.lens,
+            f_number: settings.f_number,
+            vertical_fov: extracted.vertical_fov,
+            region,
+        };
+        let key = KernelKey {
+            n,
+            region,
+            aperture: settings.aperture,
+            starburst_size: settings.starburst_size,
+            halo: settings.halo,
+            ghosts: ghost_setup.key(),
+        };
+        if cache.0.get(&entity).is_some_and(|k| k.key == key) {
+            // The ghosts' brightness is applied per frame, so it can change freely.
+            continue;
+        }
+
+        let start = std::time::Instant::now();
+        let glare_settings = psf::GlareSettings {
+            aperture: settings.aperture,
+            airy_radius: settings.starburst_size * region.y as f32,
+            halo: settings.halo,
+            halo_falloff: 2.5,
+        };
+        let kernels = psf::glare_kernel(&glare_settings, n as usize);
+        let ghosts = ghost_setup.ghosts();
+        let disks = psf::disk_kernels(&settings.aperture, &ghosts.radii, n as usize);
+        info!(
+            "lens flare: built kernels for a {n}x{n} grid, {} ghosts, {} blur radii in {:.0?}",
+            ghosts.ghosts.len(),
+            ghosts.radii.len(),
+            start.elapsed()
+        );
+
+        let storage = |label: &'static str, data: &[[f32; 4]]| {
+            render_device.create_buffer_with_data(&BufferInitDescriptor {
+                label: Some(label),
+                contents: bytemuck::cast_slice(data),
+                usage: BufferUsages::STORAGE,
+            })
+        };
+        let grid = |label: &'static str| {
+            render_device.create_buffer(&bevy::render::render_resource::BufferDescriptor {
+                label: Some(label),
+                size: (n as u64) * (n as u64) * 16,
+                usage: BufferUsages::STORAGE,
+                mapped_at_creation: false,
+            })
+        };
+        // Reuse the grids when only the kernels change.
+        let (spectrum, scratch) = match cache.0.remove(&entity) {
+            Some(old) if old.key.n == n => (old.spectrum, old.scratch),
+            _ => (grid("lens_flare_spectrum"), grid("lens_flare_scratch")),
+        };
+        cache.0.insert(
+            entity,
+            ViewKernels {
+                key,
+                glare: storage("lens_flare_glare_kernel", &kernels.glare),
+                disks: disks
+                    .iter()
+                    .map(|pair| storage("lens_flare_disk_kernels", pair))
+                    .collect(),
+                bin_count: ghosts.radii.len() as u32,
+                ghosts: ghosts.ghosts,
+                spectrum,
+                scratch,
+            },
+        );
+    }
+}
+
+fn prepare_textures(
+    mut commands: Commands,
+    render_device: Res<RenderDevice>,
+    mut texture_cache: ResMut<TextureCache>,
+    cache: Res<KernelCache>,
+    views: Query<(Entity, &ExtractedLensFlare)>,
+) {
+    for (entity, _) in &views {
+        let Some(kernels) = cache.0.get(&entity) else {
+            continue;
+        };
+        let mut texture = |label, width, height, layers| {
+            texture_cache.get(
+                &render_device,
+                TextureDescriptor {
+                    label: Some(label),
+                    size: Extent3d {
+                        width,
+                        height,
+                        depth_or_array_layers: layers,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: TextureDimension::D2,
+                    format: LAYER_FORMAT,
+                    usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+            )
+        };
+        let region = kernels.key.region;
+        let half = kernels.key.n / 2;
+        // Two layers at least, so the view is always an array.
+        let blur_layers = kernels.bin_count.max(2);
+        commands.entity(entity).insert(LensFlareTextures {
+            glare: texture("lens_flare_glare", region.x, region.y, 1),
+            blurs: texture("lens_flare_blurs", half, half, blur_layers),
+        });
+    }
+}
+
+#[derive(Resource)]
+pub struct LensFlarePipeline {
+    compute_layout: BindGroupLayoutDescriptor,
+    output_layout: BindGroupLayoutDescriptor,
+    composite_layout: BindGroupLayoutDescriptor,
+    sampler: Sampler,
+    /// For the blurs, which wrap around the grid like the FFT does.
+    repeat_sampler: Sampler,
+    shader: Handle<Shader>,
+    fullscreen_shader: FullscreenShader,
+    /// Pipelines for each FFT grid size, queued on first use.
+    compute: Vec<(u32, ComputePipelines)>,
+    /// The composite pipeline for each main texture format.
+    composite: Vec<(TextureFormat, CachedRenderPipelineId)>,
+}
+
+#[derive(Clone, Copy)]
+struct ComputePipelines {
+    downsample: CachedComputePipelineId,
+    rows_forward: CachedComputePipelineId,
+    columns_forward: CachedComputePipelineId,
+    rows_inverse: CachedComputePipelineId,
+    columns_inverse: CachedComputePipelineId,
+    multiply_glare: CachedComputePipelineId,
+    multiply_disk_a: CachedComputePipelineId,
+    multiply_disk_b: CachedComputePipelineId,
+    extract: CachedComputePipelineId,
+    extract_blur: CachedComputePipelineId,
+}
+
+fn init_pipeline(
+    mut commands: Commands,
+    render_device: Res<RenderDevice>,
+    asset_server: Res<AssetServer>,
+    fullscreen_shader: Res<FullscreenShader>,
+    shader_path: Res<ShaderPathOverride>,
+) {
+    let compute_layout = BindGroupLayoutDescriptor::new(
+        "lens_flare_compute_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::COMPUTE,
+            (
+                uniform_buffer::<Params>(false),
+                texture_2d(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
+                storage_buffer_sized(false, None),
+                storage_buffer_read_only_sized(false, None),
+                storage_buffer_read_only_sized(false, None),
+                storage_buffer_read_only_sized(false, None),
+            ),
+        ),
+    );
+    let output_layout = BindGroupLayoutDescriptor::new(
+        "lens_flare_output_layout",
+        &BindGroupLayoutEntries::single(
+            ShaderStages::COMPUTE,
+            texture_storage_2d(LAYER_FORMAT, StorageTextureAccess::WriteOnly),
+        ),
+    );
+    let composite_layout = BindGroupLayoutDescriptor::new(
+        "lens_flare_composite_layout",
+        &BindGroupLayoutEntries::sequential(
+            ShaderStages::FRAGMENT,
+            (
+                uniform_buffer::<Params>(false),
+                texture_2d(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
+                texture_2d(TextureSampleType::Float { filterable: true }),
+                texture_2d_array(TextureSampleType::Float { filterable: true }),
+                sampler(SamplerBindingType::Filtering),
+            ),
+        ),
+    );
+    let sampler = render_device.create_sampler(&SamplerDescriptor {
+        label: Some("lens_flare_sampler"),
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        ..default()
+    });
+    let repeat_sampler = render_device.create_sampler(&SamplerDescriptor {
+        label: Some("lens_flare_repeat_sampler"),
+        mag_filter: FilterMode::Linear,
+        min_filter: FilterMode::Linear,
+        address_mode_u: bevy::render::render_resource::AddressMode::Repeat,
+        address_mode_v: bevy::render::render_resource::AddressMode::Repeat,
+        ..default()
+    });
+    let shader = match &shader_path.0 {
+        Some(path) => asset_server.load(path.clone()),
+        None => load_embedded_asset!(asset_server.as_ref(), "lens_flare.wesl"),
+    };
+    commands.insert_resource(LensFlarePipeline {
+        compute_layout,
+        output_layout,
+        composite_layout,
+        sampler,
+        repeat_sampler,
+        shader,
+        fullscreen_shader: fullscreen_shader.clone(),
+        compute: Vec::new(),
+        composite: Vec::new(),
+    });
+}
+
+fn prepare_pipelines(
+    mut pipeline: ResMut<LensFlarePipeline>,
+    pipeline_cache: Res<PipelineCache>,
+    views: Query<(&ExtractedView, &ExtractedLensFlare)>,
+) {
+    for (_, extracted) in &views {
+        let n = fft_size(&extracted.settings);
+        if pipeline.compute.iter().any(|(size, _)| *size == n) {
+            continue;
+        }
+        let queue = |entry: &'static str, with_output: bool| {
+            let mut shader_defs: Vec<ShaderDefVal> = vec!["COMPUTE".into()];
+            if n == 1024 {
+                shader_defs.push("FFT_1024".into());
+            }
+            let mut layout = vec![pipeline.compute_layout.clone()];
+            if with_output {
+                layout.push(pipeline.output_layout.clone());
+            }
+            pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+                label: Some(format!("lens_flare_{entry}").into()),
+                layout,
+                shader: pipeline.shader.clone(),
+                shader_defs,
+                entry_point: Some(entry.into()),
+                zero_initialize_workgroup_memory: false,
+                ..default()
+            })
+        };
+        let pipelines = ComputePipelines {
+            downsample: queue("downsample", false),
+            rows_forward: queue("fft_rows_forward", false),
+            columns_forward: queue("fft_columns_forward", false),
+            rows_inverse: queue("fft_rows_inverse", false),
+            columns_inverse: queue("fft_columns_inverse", false),
+            multiply_glare: queue("multiply_glare", false),
+            multiply_disk_a: queue("multiply_disk_a", false),
+            multiply_disk_b: queue("multiply_disk_b", false),
+            extract: queue("extract", true),
+            extract_blur: queue("extract_blur", true),
+        };
+        pipeline.compute.push((n, pipelines));
+    }
+    for (view, _) in &views {
+        let format = view.target_format;
+        if pipeline.composite.iter().any(|(f, _)| *f == format) {
+            continue;
+        }
+        let id = pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
+            label: Some("lens_flare_composite".into()),
+            layout: vec![pipeline.composite_layout.clone()],
+            vertex: pipeline.fullscreen_shader.to_vertex_state(),
+            fragment: Some(FragmentState {
+                shader: pipeline.shader.clone(),
+                shader_defs: vec!["COMPOSITE".into()],
+                entry_point: Some("composite".into()),
+                targets: vec![Some(ColorTargetState {
+                    format,
+                    blend: None,
+                    write_mask: ColorWrites::ALL,
+                })],
+                ..default()
+            }),
+            ..default()
+        });
+        pipeline.composite.push((format, id));
+    }
+}
+
+/// Runs the lens flare passes: see the top of `lens_flare.wesl`.
+pub fn lens_flare(
+    view: ViewQuery<(Entity, &ViewTarget, &ExtractedLensFlare, &LensFlareTextures)>,
+    pipeline: Res<LensFlarePipeline>,
+    pipeline_cache: Res<PipelineCache>,
+    cache: Res<KernelCache>,
+    render_queue: Res<RenderQueue>,
+    mut ctx: RenderContext,
+) {
+    let (entity, view_target, extracted, textures) = view.into_inner();
+    let settings = &extracted.settings;
+    let Some(kernels) = cache.0.get(&entity) else {
+        return;
+    };
+    let n = kernels.key.n;
+    let Some(&(_, ids)) = pipeline.compute.iter().find(|(size, _)| *size == n) else {
+        return;
+    };
+    let get = |id| pipeline_cache.get_compute_pipeline(id);
+    let (
+        Some(downsample),
+        Some(rows_forward),
+        Some(columns_forward),
+        Some(rows_inverse),
+        Some(columns_inverse),
+        Some(multiply_glare),
+        Some(multiply_disk_a),
+        Some(multiply_disk_b),
+        Some(extract),
+        Some(extract_blur),
+        Some(composite),
+    ) = (
+        get(ids.downsample),
+        get(ids.rows_forward),
+        get(ids.columns_forward),
+        get(ids.rows_inverse),
+        get(ids.columns_inverse),
+        get(ids.multiply_glare),
+        get(ids.multiply_disk_a),
+        get(ids.multiply_disk_b),
+        get(ids.extract),
+        get(ids.extract_blur),
+        pipeline
+            .composite
+            .iter()
+            .find(|(format, _)| *format == view_target.main_texture_format())
+            .and_then(|&(_, id)| pipeline_cache.get_render_pipeline(id)),
+    )
+    else {
+        return;
+    };
+
+    // Ghost brightness is applied here, so that changing it needs no new kernels.
+    let mut params = Params {
+        region: kernels.key.region,
+        bin_count: kernels.bin_count,
+        ghost_count: kernels.ghosts.len().min(MAX_GHOSTS) as u32,
+        intensity: settings.intensity.clamp(0.0, 1.0),
+        grid: n,
+        ..default()
+    };
+    for (slot, ghost) in params.ghosts.iter_mut().zip(&kernels.ghosts) {
+        *slot = GpuGhost {
+            gain: ghost.gain * settings.ghost_intensity.max(0.0),
+            ..*ghost
+        };
+    }
+    let render_device = ctx.render_device().clone();
+    let mut uniform = UniformBuffer::from(params);
+    uniform.write_buffer(&render_device, &render_queue);
+    let Some(uniform) = uniform.binding() else {
+        return;
+    };
+
+    let post_process = view_target.post_process_write();
+    let compute_layout = pipeline_cache.get_bind_group_layout(&pipeline.compute_layout);
+    let output_layout = pipeline_cache.get_bind_group_layout(&pipeline.output_layout);
+    let grid_size = NonZeroU64::new((n as u64) * (n as u64) * 16);
+    let compute_group = |data: &Buffer, spectrum: &Buffer, disks: &Buffer| {
+        render_device.create_bind_group(
+            Some("lens_flare_compute_bind_group"),
+            &compute_layout,
+            &BindGroupEntries::sequential((
+                uniform.clone(),
+                post_process.source,
+                &pipeline.sampler,
+                bevy::render::render_resource::BufferBinding {
+                    buffer: data,
+                    offset: 0,
+                    size: grid_size,
+                },
+                spectrum.as_entire_buffer_binding(),
+                kernels.glare.as_entire_buffer_binding(),
+                disks.as_entire_buffer_binding(),
+            )),
+        )
+    };
+    // The forward passes transform `spectrum` in place. `scratch` is bound in the read-only
+    // slots only because they can't be left empty.
+    let forward = compute_group(&kernels.spectrum, &kernels.scratch, &kernels.glare);
+    let inverse_glare = compute_group(&kernels.scratch, &kernels.spectrum, &kernels.glare);
+    let inverse_disks: Vec<_> = kernels
+        .disks
+        .iter()
+        .map(|disks| compute_group(&kernels.scratch, &kernels.spectrum, disks))
+        .collect();
+    let output = |texture: &CachedTexture, layer: u32| {
+        let view = texture.texture.create_view(&TextureViewDescriptor {
+            label: Some("lens_flare_layer"),
+            dimension: Some(TextureViewDimension::D2),
+            base_array_layer: layer,
+            array_layer_count: Some(1),
+            ..default()
+        });
+        render_device.create_bind_group(
+            Some("lens_flare_output_bind_group"),
+            &output_layout,
+            &BindGroupEntries::single(&view),
+        )
+    };
+    let glare_output = output(&textures.glare, 0);
+    let blur_outputs: Vec<_> = (0..kernels.bin_count)
+        .map(|layer| output(&textures.blurs, layer))
+        .collect();
+    let blurs_view = textures.blurs.texture.create_view(&TextureViewDescriptor {
+        label: Some("lens_flare_blurs"),
+        dimension: Some(TextureViewDimension::D2Array),
+        ..default()
+    });
+    let composite_group = render_device.create_bind_group(
+        Some("lens_flare_composite_bind_group"),
+        &pipeline_cache.get_bind_group_layout(&pipeline.composite_layout),
+        &BindGroupEntries::sequential((
+            uniform.clone(),
+            post_process.source,
+            &pipeline.sampler,
+            &textures.glare.default_view,
+            &blurs_view,
+            &pipeline.repeat_sampler,
+        )),
+    );
+
+    let region = kernels.key.region;
+    let diagnostics = ctx.diagnostic_recorder();
+    let diagnostics = diagnostics.as_deref();
+    let time_span = diagnostics.time_span(ctx.command_encoder(), "lens_flare");
+    {
+        let mut pass = ctx
+            .command_encoder()
+            .begin_compute_pass(&ComputePassDescriptor {
+                label: Some("lens_flare"),
+                timestamp_writes: None,
+            });
+        // Forward: rows below the image region are zero, and stay zero.
+        pass.set_bind_group(0, &forward, &[]);
+        pass.set_pipeline(downsample);
+        pass.dispatch_workgroups(n.div_ceil(8), n.div_ceil(8), 1);
+        pass.set_pipeline(rows_forward);
+        pass.dispatch_workgroups(region.y, 1, 1);
+        pass.set_pipeline(columns_forward);
+        pass.dispatch_workgroups(n, 1, 1);
+
+        // Inverse: only the image region's rows are needed after the column pass.
+        // Inverse: the glare is only needed in the image region, so only its rows need the row
+        // pass. The blurs are kept for the whole grid.
+        pass.set_bind_group(0, &inverse_glare, &[]);
+        pass.set_pipeline(multiply_glare);
+        pass.dispatch_workgroups((n * n).div_ceil(256), 1, 1);
+        pass.set_pipeline(columns_inverse);
+        pass.dispatch_workgroups(n, 1, 1);
+        pass.set_pipeline(rows_inverse);
+        pass.dispatch_workgroups(region.y, 1, 1);
+        pass.set_pipeline(extract);
+        pass.set_bind_group(1, &glare_output, &[]);
+        pass.dispatch_workgroups(region.x.div_ceil(8), region.y.div_ceil(8), 1);
+        for bin in 0..kernels.bin_count as usize {
+            let multiply = if bin % 2 == 0 { multiply_disk_a } else { multiply_disk_b };
+            pass.set_bind_group(0, &inverse_disks[bin / 2], &[]);
+            pass.set_pipeline(multiply);
+            pass.dispatch_workgroups((n * n).div_ceil(256), 1, 1);
+            pass.set_pipeline(columns_inverse);
+            pass.dispatch_workgroups(n, 1, 1);
+            pass.set_pipeline(rows_inverse);
+            pass.dispatch_workgroups(n, 1, 1);
+            pass.set_pipeline(extract_blur);
+            pass.set_bind_group(1, &blur_outputs[bin], &[]);
+            pass.dispatch_workgroups((n / 2).div_ceil(8), (n / 2).div_ceil(8), 1);
+        }
+    }
+    {
+        let mut pass = ctx.begin_tracked_render_pass(RenderPassDescriptor {
+            label: Some("lens_flare_composite"),
+            color_attachments: &[Some(RenderPassColorAttachment {
+                view: post_process.destination,
+                depth_slice: None,
+                resolve_target: None,
+                ops: Operations {
+                    load: LoadOp::Clear(Default::default()),
+                    store: StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_render_pipeline(composite);
+        pass.set_bind_group(0, &composite_group, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    time_span.end(ctx.command_encoder());
+}

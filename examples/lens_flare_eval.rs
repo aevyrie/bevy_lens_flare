@@ -1,0 +1,523 @@
+//! Evaluation scenes for the lens flare plugin.
+//!
+//! Scenes (`LF_SCENE`): `points` (HDR point sources on black, for measuring the convolution),
+//! `sun` (a low sun through an earth atmosphere, behind pillars), `night` (a street of lamps).
+//!
+//! - `LF_PLAY=1`: interactive, in a window. Keys: 1-3 scenes, F lens flare on/off, B Bevy's
+//!   bloom instead, G ghosts on/off, [ ] blade count, R toggle 512/1024 grid, mouse + WASD to fly
+//!   (hold the left button to look).
+//! - Otherwise renders offscreen and saves `out/<tag>-fNNN.png` at the frames in `LF_SHOTS`
+//!   (comma separated, ranges like `60-90`), then exits. `LF_TAG` names the files.
+//! - `LF_HDR=1`: saves the linear image before tonemapping as raw half floats
+//!   (`.hdr16`: width and height as little-endian u32, then RGBA f16 rows).
+//! - `LF_OFF=1`: no lens flare. `LF_BLOOM=1`: Bevy's `Bloom::NATURAL` instead.
+//! - `LF_HEADLESS=1`: no window.
+//! - `LF_INTENSITY`, `LF_BLADES`, `LF_GHOSTS` (ghost brightness), `LF_FNUMBER`, `LF_RES`,
+//!   `LF_STARBURST`, `LF_HALO`, `LF_DUST`: settings.
+//! - `LF_SIZE=WxH`: offscreen size, 1920x1080 by default.
+
+use bevy::{
+    camera::{Exposure, RenderTarget},
+    camera_controller::free_camera::{FreeCamera, FreeCameraPlugin},
+    core_pipeline::tonemapping::Tonemapping,
+    light::{
+        atmosphere::ScatteringMedium, light_consts::lux, Atmosphere,
+        AtmosphereEnvironmentMapLight, SunDisk,
+    },
+    pbr::AtmosphereSettings,
+    post_process::bloom::Bloom,
+    prelude::*,
+    render::{
+        render_resource::TextureFormat,
+        view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured},
+    },
+};
+use bevy_lens_flare::{LensFlare, LensFlarePlugin};
+
+#[derive(Resource, Clone, Copy, PartialEq, Eq, Debug)]
+enum Scene {
+    Points,
+    Sun,
+    Night,
+}
+
+impl Scene {
+    fn from_name(name: &str) -> Self {
+        match name {
+            "points" => Scene::Points,
+            "night" => Scene::Night,
+            _ => Scene::Sun,
+        }
+    }
+    fn name(self) -> &'static str {
+        match self {
+            Scene::Points => "points",
+            Scene::Sun => "sun",
+            Scene::Night => "night",
+        }
+    }
+}
+
+fn env<T: std::str::FromStr>(key: &str) -> Option<T> {
+    std::env::var(key).ok().and_then(|v| v.parse().ok())
+}
+
+fn flag(key: &str) -> bool {
+    std::env::var(key).is_ok_and(|v| !v.is_empty() && v != "0")
+}
+
+fn main() {
+    let scene = Scene::from_name(&std::env::var("LF_SCENE").unwrap_or_default());
+    let play = flag("LF_PLAY");
+    let headless = flag("LF_HEADLESS");
+    let mut plugins = DefaultPlugins.build();
+    if headless {
+        plugins = plugins
+            .set(WindowPlugin {
+                primary_window: None,
+                exit_condition: bevy::window::ExitCondition::DontExit,
+                ..default()
+            })
+            .disable::<bevy::winit::WinitPlugin>()
+            .add(bevy::app::ScheduleRunnerPlugin::run_loop(
+                std::time::Duration::from_secs_f64(1.0 / 60.0),
+            ));
+    } else {
+        plugins = plugins.set(WindowPlugin {
+            primary_window: Some(Window {
+                title: format!("lens flare: {}", scene.name()),
+                resolution: bevy::window::WindowResolution::new(1600, 900),
+                ..default()
+            }),
+            ..default()
+        });
+    }
+    let mut app = App::new();
+    app.add_plugins((
+        plugins,
+        // Read the shader from the source tree, so shader edits need only a restart.
+        LensFlarePlugin {
+            shader_path: Some("lens_flare.wesl".into()),
+        },
+        FreeCameraPlugin,
+    ))
+    .insert_resource(scene)
+    .insert_resource(ClearColor(Color::BLACK))
+    .insert_resource(GlobalAmbientLight::NONE)
+    .insert_resource(Frame::default())
+    .add_systems(Startup, (setup_camera, setup_scene).chain())
+    .add_systems(Update, (count_frames, animate));
+    if play {
+        app.add_systems(Update, controls);
+    } else {
+        app.add_systems(Update, capture);
+    }
+    app.run();
+}
+
+/// Frames since every asset loaded and pipelines compiled.
+#[derive(Resource, Default)]
+struct Frame {
+    count: u32,
+    started: Option<u32>,
+}
+
+impl Frame {
+    fn scene_frame(&self) -> Option<u32> {
+        self.started.map(|s| self.count - s)
+    }
+}
+
+fn count_frames(
+    mut frame: ResMut<Frame>,
+    asset_server: Res<AssetServer>,
+    pipelines: Option<Res<bevy::render::render_resource::PipelineCache>>,
+) {
+    frame.count += 1;
+    let _ = (asset_server, pipelines);
+    // Pipelines compile in the render world, so give them a fixed number of frames.
+    if frame.started.is_none() && frame.count >= 120 {
+        frame.started = Some(frame.count);
+    }
+}
+
+fn lens_flare_from_env() -> LensFlare {
+    let mut flare = LensFlare::default();
+    if let Some(v) = env("LF_INTENSITY") {
+        flare.intensity = v;
+    }
+    if let Some(v) = env("LF_BLADES") {
+        flare.aperture.blades = v;
+    }
+    if let Some(v) = env("LF_DUST") {
+        flare.aperture.dust = v;
+    }
+    if let Some(v) = env("LF_GHOSTS") {
+        flare.ghost_intensity = v;
+    }
+    if let Some(v) = env("LF_FNUMBER") {
+        flare.f_number = v;
+    }
+    if let Some(v) = env("LF_RES") {
+        flare.resolution = v;
+    }
+    if let Some(v) = env("LF_STARBURST") {
+        flare.starburst_size = v;
+    }
+    if let Some(v) = env("LF_HALO") {
+        flare.halo = v;
+    }
+    flare
+}
+
+/// The offscreen image and the frames to save.
+#[derive(Resource)]
+struct Offscreen(Handle<Image>, Vec<u32>);
+
+fn shot_list() -> Vec<u32> {
+    let mut shots = Vec::new();
+    for part in std::env::var("LF_SHOTS").unwrap_or_else(|_| "30".into()).split(',') {
+        if let Some((a, b)) = part.trim().split_once('-') {
+            if let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) {
+                shots.extend(a..=b);
+            }
+        } else if let Ok(f) = part.trim().parse() {
+            shots.push(f);
+        }
+    }
+    shots
+}
+
+fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<Assets<Image>>) {
+    let hdr = flag("LF_HDR");
+    let mut camera = commands.spawn((
+        Camera3d::default(),
+        if hdr { Tonemapping::None } else { Tonemapping::AgX },
+        Projection::Perspective(PerspectiveProjection {
+            fov: 40f32.to_radians(),
+            ..default()
+        }),
+        Msaa::Off,
+    ));
+    if flag("LF_BLOOM") {
+        camera.insert(Bloom::NATURAL);
+    } else if !flag("LF_OFF") {
+        camera.insert(lens_flare_from_env());
+    }
+    match *scene {
+        Scene::Points => {
+            camera.insert((Transform::from_xyz(0.0, 0.0, 10.0), Exposure { ev100: 9.7 }));
+        }
+        Scene::Sun => {
+            camera.insert((
+                Transform::from_xyz(0.0, 1.7, 9.0).looking_to(Vec3::new(0.15, 0.1, -1.0), Vec3::Y),
+                Exposure { ev100: 14.0 },
+                AtmosphereSettings::default(),
+                AtmosphereEnvironmentMapLight::default(),
+            ));
+        }
+        Scene::Night => {
+            camera.insert((
+                Transform::from_xyz(-1.5, 1.6, 6.0).looking_to(Vec3::new(0.15, -0.02, -1.0), Vec3::Y),
+                Exposure { ev100: 5.0 },
+            ));
+        }
+    }
+    if flag("LF_PLAY") {
+        camera.insert(FreeCamera::default());
+        return;
+    }
+    let (w, h) = std::env::var("LF_SIZE")
+        .ok()
+        .and_then(|s| {
+            let (w, h) = s.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        })
+        .unwrap_or((1920u32, 1080u32));
+    let format = if hdr {
+        TextureFormat::Rgba16Float
+    } else {
+        TextureFormat::Rgba8UnormSrgb
+    };
+    let target = images.add(Image::new_target_texture(w, h, format, None));
+    // Remove earlier captures, so a stale file can't count as this run's.
+    let tag = std::env::var("LF_TAG").unwrap_or_else(|_| scene.name().into());
+    let ext = if hdr { "hdr16" } else { "png" };
+    for f in shot_list() {
+        let _ = std::fs::remove_file(format!("out/{tag}-f{f:03}.{ext}"));
+    }
+    camera.insert(RenderTarget::Image(target.clone().into()));
+    commands.insert_resource(Offscreen(target, shot_list()));
+}
+
+/// Marks lights that move, with their phase.
+#[derive(Component)]
+struct Swing(f32);
+
+fn setup_scene(
+    mut commands: Commands,
+    scene: Res<Scene>,
+    mut meshes: ResMut<Assets<Mesh>>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut media: ResMut<Assets<ScatteringMedium>>,
+) {
+    let emissive = |materials: &mut Assets<StandardMaterial>, color: LinearRgba| {
+        materials.add(StandardMaterial {
+            base_color: Color::BLACK,
+            emissive: color,
+            ..default()
+        })
+    };
+    match *scene {
+        Scene::Points => {
+            // Small sources from about 100 to 10 000 times the exposure's white, in luminance.
+            let sphere = meshes.add(Sphere::new(0.03).mesh().uv(16, 8));
+            let sources = [
+                (Vec3::new(-3.0, 1.5, 0.0), LinearRgba::rgb(1.0, 1.0, 1.0) * 1.0e7),
+                (Vec3::new(2.5, 1.8, 0.0), LinearRgba::rgb(1.0, 0.55, 0.2) * 2.0e6),
+                (Vec3::new(1.0, -1.2, 0.0), LinearRgba::rgb(0.3, 0.6, 1.0) * 5.0e5),
+                (Vec3::new(-1.5, -1.6, 0.0), LinearRgba::rgb(1.0, 0.2, 0.2) * 2.0e5),
+                (Vec3::new(3.2, -0.6, 0.0), LinearRgba::rgb(0.3, 1.0, 0.4) * 1.0e5),
+            ];
+            for (i, (position, color)) in sources.into_iter().enumerate() {
+                commands.spawn((
+                    Mesh3d(sphere.clone()),
+                    MeshMaterial3d(emissive(&mut materials, color)),
+                    Transform::from_translation(position),
+                    Swing(i as f32),
+                ));
+            }
+            // A dim grey card, so the glare has something to spread over.
+            commands.spawn((
+                Mesh3d(meshes.add(Rectangle::new(3.0, 0.6))),
+                MeshMaterial3d(emissive(&mut materials, LinearRgba::gray(400.0))),
+                Transform::from_xyz(0.0, 0.2, -0.5),
+            ));
+        }
+        Scene::Sun => {
+            commands.spawn(Atmosphere::earth(media.add(ScatteringMedium::earth(256, 256))));
+            commands.spawn((
+                DirectionalLight {
+                    illuminance: lux::RAW_SUNLIGHT,
+                    shadow_maps_enabled: true,
+                    ..default()
+                },
+                // A low sun, to the right of the view's centre.
+                Transform::default().looking_to(Vec3::new(-0.42, -0.09, 1.0), Vec3::Y),
+                SunDisk::EARTH,
+            ));
+            let ground = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.32, 0.3, 0.27),
+                perceptual_roughness: 0.9,
+                ..default()
+            });
+            commands.spawn((
+                Mesh3d(meshes.add(Plane3d::default().mesh().size(400.0, 400.0))),
+                MeshMaterial3d(ground),
+            ));
+            let stone = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.75, 0.72, 0.66),
+                perceptual_roughness: 0.6,
+                ..default()
+            });
+            let pillar = meshes.add(Cuboid::new(0.6, 6.0, 0.6));
+            for i in 0..9 {
+                let x = -6.0 + i as f32 * 2.2;
+                commands.spawn((
+                    Mesh3d(pillar.clone()),
+                    MeshMaterial3d(stone.clone()),
+                    Transform::from_xyz(x, 3.0, -12.0),
+                ));
+            }
+            commands.spawn((
+                Mesh3d(meshes.add(Cuboid::new(22.0, 0.8, 1.2))),
+                MeshMaterial3d(stone.clone()),
+                Transform::from_xyz(2.8, 6.4, -12.0),
+            ));
+            let metal = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.9, 0.9, 0.92),
+                metallic: 1.0,
+                perceptual_roughness: 0.15,
+                ..default()
+            });
+            commands.spawn((
+                Mesh3d(meshes.add(Sphere::new(0.8).mesh().uv(64, 32))),
+                MeshMaterial3d(metal),
+                Transform::from_xyz(-2.0, 0.8, 2.0),
+            ));
+        }
+        Scene::Night => {
+            let ground = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.12, 0.12, 0.13),
+                perceptual_roughness: 0.35,
+                ..default()
+            });
+            commands.spawn((
+                Mesh3d(meshes.add(Plane3d::default().mesh().size(200.0, 200.0))),
+                MeshMaterial3d(ground),
+            ));
+            let post = meshes.add(Cylinder::new(0.06, 4.0));
+            let bulb = meshes.add(Sphere::new(0.12).mesh().uv(24, 12));
+            let metal = materials.add(StandardMaterial {
+                base_color: Color::srgb(0.2, 0.2, 0.22),
+                ..default()
+            });
+            for side in [-1.0f32, 1.0] {
+                for i in 0..8 {
+                    let z = -i as f32 * 7.0;
+                    let x = side * 3.5;
+                    commands.spawn((
+                        Mesh3d(post.clone()),
+                        MeshMaterial3d(metal.clone()),
+                        Transform::from_xyz(x, 2.0, z),
+                    ));
+                    // A warm sodium-like lamp: about 200 000 nits at the bulb.
+                    let color = LinearRgba::rgb(1.0, 0.62, 0.3);
+                    commands.spawn((
+                        Mesh3d(bulb.clone()),
+                        MeshMaterial3d(emissive(&mut materials, color * 2.0e5)),
+                        Transform::from_xyz(x, 4.1, z),
+                        children![PointLight {
+                            color: Color::LinearRgba(color),
+                            intensity: 40_000.0,
+                            range: 25.0,
+                            shadow_maps_enabled: false,
+                            ..default()
+                        }],
+                    ));
+                }
+            }
+            // An oncoming car's headlights.
+            let headlight = emissive(&mut materials, LinearRgba::rgb(0.9, 0.95, 1.0) * 3.0e6);
+            for x in [0.5f32, 1.9] {
+                commands.spawn((
+                    Mesh3d(meshes.add(Sphere::new(0.09).mesh().uv(16, 8))),
+                    MeshMaterial3d(headlight.clone()),
+                    Transform::from_xyz(x, 0.7, -20.0),
+                ));
+            }
+        }
+    }
+}
+
+/// Moves the point sources slowly, so clips show how glare and ghosts follow a light.
+fn animate(frame: Res<Frame>, scene: Res<Scene>, mut swings: Query<(&mut Transform, &Swing)>) {
+    let Some(f) = frame.scene_frame() else { return };
+    if *scene != Scene::Points || !flag("LF_ANIMATE") {
+        return;
+    }
+    let t = f as f32 / 60.0;
+    for (mut transform, swing) in &mut swings {
+        transform.translation.x += 0.01 * (t * 0.7 + swing.0).sin();
+    }
+}
+
+fn capture(
+    mut commands: Commands,
+    offscreen: Option<Res<Offscreen>>,
+    frame: Res<Frame>,
+    scene: Res<Scene>,
+    mut exit: MessageWriter<AppExit>,
+) {
+    let Some(offscreen) = offscreen else { return };
+    let Some(f) = frame.scene_frame() else { return };
+    let hdr = flag("LF_HDR");
+    let ext = if hdr { "hdr16" } else { "png" };
+    let tag = std::env::var("LF_TAG").unwrap_or_else(|_| scene.name().into());
+    std::fs::create_dir_all("out").ok();
+    let path_of = |f: u32| format!("out/{tag}-f{f:03}.{ext}");
+    if offscreen.1.contains(&f) {
+        let path = path_of(f);
+        let mut screenshot = commands.spawn(Screenshot::image(offscreen.0.clone()));
+        if hdr {
+            screenshot.observe(move |captured: On<ScreenshotCaptured>| {
+                let image = &captured.image;
+                let size = image.size();
+                let mut bytes = Vec::new();
+                bytes.extend_from_slice(&size.x.to_le_bytes());
+                bytes.extend_from_slice(&size.y.to_le_bytes());
+                bytes.extend_from_slice(image.data.as_deref().unwrap_or_default());
+                let tmp = format!("{path}.tmp");
+                std::fs::write(&tmp, bytes).unwrap();
+                std::fs::rename(tmp, &path).unwrap();
+            });
+        } else {
+            screenshot.observe(save_to_disk(path));
+        }
+    }
+    let last = offscreen.1.iter().max().copied().unwrap_or(0);
+    let written = offscreen
+        .1
+        .iter()
+        .all(|&f| std::path::Path::new(&path_of(f)).exists());
+    if f > last && (written || f > last + 600) {
+        exit.write(AppExit::Success);
+    }
+}
+
+fn controls(
+    keys: Res<ButtonInput<KeyCode>>,
+    mut commands: Commands,
+    camera: Single<(Entity, Option<&mut LensFlare>, Has<Bloom>), With<Camera3d>>,
+    mut stash: Local<Option<LensFlare>>,
+    mut ghost_stash: Local<Option<f32>>,
+    mut exit: MessageWriter<AppExit>,
+    scene: Res<Scene>,
+) {
+    let (entity, flare, has_bloom) = camera.into_inner();
+    for (key, next) in [
+        (KeyCode::Digit1, Scene::Points),
+        (KeyCode::Digit2, Scene::Sun),
+        (KeyCode::Digit3, Scene::Night),
+    ] {
+        if keys.just_pressed(key) && next != *scene {
+            // Relaunch with the other scene: scenes set up lights and the atmosphere globally.
+            let exe = std::env::current_exe().unwrap();
+            let _ = std::process::Command::new(exe).env("LF_SCENE", next.name()).spawn();
+            exit.write(AppExit::Success);
+        }
+    }
+    if keys.just_pressed(KeyCode::KeyF) {
+        match &flare {
+            Some(f) => {
+                *stash = Some(LensFlare::clone(f));
+                commands.entity(entity).remove::<LensFlare>();
+            }
+            None => {
+                commands
+                    .entity(entity)
+                    .remove::<Bloom>()
+                    .insert(stash.take().unwrap_or_else(lens_flare_from_env));
+            }
+        }
+    }
+    if keys.just_pressed(KeyCode::KeyB) {
+        if has_bloom {
+            commands.entity(entity).remove::<Bloom>();
+        } else {
+            if let Some(f) = &flare {
+                *stash = Some(LensFlare::clone(f));
+            }
+            commands.entity(entity).remove::<LensFlare>().insert(Bloom::NATURAL);
+        }
+    }
+    let Some(mut flare) = flare else { return };
+    if keys.just_pressed(KeyCode::KeyG) {
+        match ghost_stash.take() {
+            Some(g) => flare.ghost_intensity = g,
+            None => {
+                *ghost_stash = Some(flare.ghost_intensity);
+                flare.ghost_intensity = 0.0;
+            }
+        }
+    }
+    if keys.just_pressed(KeyCode::BracketRight) {
+        flare.aperture.blades = (flare.aperture.blades + 1).min(16);
+    }
+    if keys.just_pressed(KeyCode::BracketLeft) {
+        flare.aperture.blades = flare.aperture.blades.saturating_sub(1).max(3);
+    }
+    if keys.just_pressed(KeyCode::KeyR) {
+        flare.resolution = if flare.resolution >= 1024 { 512 } else { 1024 };
+    }
+}
