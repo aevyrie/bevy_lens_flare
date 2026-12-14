@@ -2,8 +2,8 @@
 //!
 //! Scenes (`LF_SCENE`): `points` (HDR point sources on black, for measuring the convolution),
 //! `sun` (a low sun through an earth atmosphere, behind pillars), `night` (a street of lamps),
-//! `studio` (a BMW M3 under studio
-//! lights; `LF_ANIMATE=1` plays a sequence of camera shots), `city` (a ruined street with a low
+//! `studio` (a BMW M3 in a showroom, under a rig of visible spotlights; `LF_ANIMATE=1` plays a
+//! sequence of camera shots, some looking up into the lamps), `city` (a ruined street with a low
 //! sun), `neon` (a neon-signed building at night), `arcade` (a tavern lit by fire and lamps).
 //! `LF_ANIMATE=1` moves the point sources, or moves the camera.
 //!
@@ -602,43 +602,17 @@ fn setup_scene(
                 ),
                 Loading,
             ));
-            // A near-black matte floor. Any gloss on it mirrors the strip lights, which washes it
-            // grey.
+            // A dark, polished showroom floor, which mirrors the lamps and the car.
             commands.spawn((
                 Mesh3d(meshes.add(Plane3d::default().mesh().size(60.0, 60.0))),
                 MeshMaterial3d(materials.add(StandardMaterial {
-                    base_color: Color::srgb(0.004, 0.004, 0.0045),
-                    perceptual_roughness: 0.8,
-                    reflectance: 0.0,
+                    base_color: Color::srgb(0.006, 0.006, 0.007),
+                    perceptual_roughness: 0.3,
+                    reflectance: 0.3,
                     ..default()
                 })),
             ));
-            // Small, hard lights, whose sharp highlights on the clear coat and chrome are the
-            // glints that flare. A spot high to the front left, aimed at the car, casts its
-            // shadow; three bare bulbs around it don't.
-            for (x, y, z) in [(-3.0, 3.5, -3.0), (3.5, 2.5, -4.5), (1.0, 4.5, 5.0)] {
-                commands.spawn((
-                    PointLight {
-                        intensity: 1.0e8,
-                        radius: 0.01,
-                        range: 60.0,
-                        ..default()
-                    },
-                    Transform::from_xyz(x, y, z),
-                ));
-            }
-            commands.spawn((
-                SpotLight {
-                    intensity: 1.0e7,
-                    radius: 0.01,
-                    range: 60.0,
-                    outer_angle: 0.35,
-                    inner_angle: 0.25,
-                    shadow_maps_enabled: true,
-                    ..default()
-                },
-                Transform::from_xyz(-5.0, 6.0, 7.0).looking_at(Vec3::new(0.0, 0.6, 0.0), Vec3::Y),
-            ));
+            spawn_showroom_rig(&mut commands, &mut meshes, &mut materials);
         }
         Scene::City | Scene::Neon | Scene::Arcade => {
             let model = model_scene(*scene);
@@ -832,6 +806,85 @@ fn model_scene(scene: Scene) -> ModelScene {
     }
 }
 
+/// The luminance of a showroom spotlight's lens, in cd/m²: about 150 times the exposure's
+/// white. Seen directly, the lamps throw the scene's strongest stars and ghosts.
+const LAMP_LUMINANCE: f32 = 3.0e6;
+
+/// Two rows of four spotlights on bars above the car, each aimed at the car's body. Each is a
+/// light and a visible fixture: a dark housing with a lens of [`LAMP_LUMINANCE`]. The light's
+/// strength follows from the lens's: its on-axis intensity is the luminance times the lens's
+/// area.
+fn spawn_showroom_rig(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    const LENS_RADIUS: f32 = 0.07;
+    const HEIGHT: f32 = 4.2;
+    let housing = meshes.add(Cylinder::new(LENS_RADIUS + 0.025, 0.24));
+    let lens = meshes.add(Circle::new(LENS_RADIUS));
+    let bar = meshes.add(Cuboid::new(0.06, 0.06, 7.0));
+    let dark_metal = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.02, 0.02, 0.022),
+        metallic: 1.0,
+        perceptual_roughness: 0.45,
+        ..default()
+    });
+    let glow = materials.add(StandardMaterial {
+        base_color: Color::BLACK,
+        emissive: LinearRgba::rgb(1.0, 0.93, 0.82) * LAMP_LUMINANCE,
+        ..default()
+    });
+    // Candela on axis, times 4π: Bevy gives a spotlight's intensity as the luminous power of a
+    // point light of the same intensity.
+    let lumens = LAMP_LUMINANCE
+        * std::f32::consts::PI
+        * LENS_RADIUS
+        * LENS_RADIUS
+        * 4.0
+        * std::f32::consts::PI;
+    for x in [-1.7, 1.7] {
+        commands.spawn((
+            Mesh3d(bar.clone()),
+            MeshMaterial3d(dark_metal.clone()),
+            Transform::from_xyz(x, HEIGHT + 0.2, 0.0),
+        ));
+        for (i, z) in [-2.4, -0.8, 0.8, 2.4].into_iter().enumerate() {
+            let at = Vec3::new(-0.25 * x, 0.6, 0.7 * z);
+            // Looking along the beam: -Z is the beam's direction.
+            let pose = Transform::from_xyz(x, HEIGHT, z).looking_at(at, Vec3::Y);
+            commands.spawn((
+                SpotLight {
+                    intensity: lumens,
+                    radius: LENS_RADIUS,
+                    range: 40.0,
+                    outer_angle: 0.42,
+                    inner_angle: 0.3,
+                    // Half of them cast shadows: enough to ground the car, at half the cost.
+                    shadow_maps_enabled: i % 2 == 0,
+                    ..default()
+                },
+                pose,
+            ));
+            // The housing's axis is its local Y; turn it onto the beam.
+            let axis = Quat::from_rotation_arc(Vec3::Y, pose.forward().into());
+            commands.spawn((
+                Mesh3d(housing.clone()),
+                MeshMaterial3d(dark_metal.clone()),
+                Transform::from_translation(pose.translation - pose.forward() * 0.13)
+                    .with_rotation(axis),
+            ));
+            // The lens faces along the beam, just inside the housing's mouth.
+            commands.spawn((
+                Mesh3d(lens.clone()),
+                MeshMaterial3d(glow.clone()),
+                Transform::from_translation(pose.translation - pose.forward() * 0.005)
+                    .with_rotation(Quat::from_rotation_arc(Vec3::Z, pose.forward().into())),
+            ));
+        }
+    }
+}
+
 /// Readies the studio's car for a beauty shot: glossy red metallic paint under a thin clear
 /// coat. The metal's glints are red and reflect about half the light, against the clear coat's
 /// 4%, so when they are sharp they outshine the coat's white ones and the stars are red.
@@ -902,11 +955,11 @@ fn model_camera(model: &ModelScene, t: f32) -> Transform {
     Transform::from_translation(from).looking_at(at, Vec3::Y)
 }
 
-/// The studio environment's radiance scale, in cd/m², for a cubemap value of 1: the strip
-/// lights' brightness, about 90 times the exposure's white. The car's metallic paint has no
-/// diffuse light, so it shows only these reflections: bright lines running over its curves,
-/// against a black studio.
-const STUDIO_RADIANCE: f32 = 600_000.0;
+/// The showroom environment's radiance scale, in cd/m², for a cubemap value of 1: the strip
+/// lights' brightness, about 15 times the exposure's white. The car's metallic paint has no
+/// diffuse light, so it shows mostly these reflections: bands of light running over its curves.
+/// Brighter, and the polished floor mirrors them grey.
+const STUDIO_RADIANCE: f32 = 300_000.0;
 
 /// The radiance of a black studio with softboxes, in the direction `d`: two long strips overhead
 /// along the car, a tall strip to its right, and a wide, dimmer box to its left. Their reflections
@@ -1087,28 +1140,29 @@ fn studio_camera(t: f32) -> Transform {
             let z = 2.4 - 4.6 * e;
             look(Vec3::new(3.4, 0.4, z), Vec3::new(0.0, 0.5, z - 0.8))
         }
-        // Push in on the front three-quarter.
+        // Low at the front three-quarter, looking up past the car into the lamps, drifting
+        // sideways so they sweep across the frame.
         1 => look(
-            Vec3::new(3.6, 1.0, 5.6).lerp(Vec3::new(2.4, 0.7, 4.0), e),
-            Vec3::new(0.2, 0.5, 1.6),
+            Vec3::new(3.6, 0.45, 5.0).lerp(Vec3::new(1.5, 0.45, 5.6), e),
+            Vec3::new(0.0, 2.0, 0.0),
         ),
         // Crane up over the roof from the left side.
         2 => look(
             Vec3::new(-4.2, 0.6 + 2.6 * e, 0.8),
             Vec3::new(0.0, 0.7, 0.1),
         ),
-        // Orbit around the rear three-quarter.
+        // Orbit low around the rear three-quarter, looking up into the rig.
         3 => {
             let a = (200.0 + 40.0 * e).to_radians();
             look(
-                Vec3::new(5.0 * a.sin(), 0.6, 5.0 * a.cos()),
-                Vec3::new(0.0, 0.55, -0.8),
+                Vec3::new(5.2 * a.sin(), 0.45, 5.2 * a.cos()),
+                Vec3::new(0.0, 1.9, -0.5),
             )
         }
-        // Low and wide in front, pulling back.
+        // Low and wide in front, pulling back, with the rig above the car.
         _ => look(
-            Vec3::new(0.6, 0.3, 5.0).lerp(Vec3::new(0.9, 0.45, 8.5), e),
-            Vec3::new(0.0, 0.55, 0.0),
+            Vec3::new(0.6, 0.35, 4.6).lerp(Vec3::new(0.9, 0.4, 7.5), e),
+            Vec3::new(0.0, 1.8, 0.0),
         ),
     }
 }
