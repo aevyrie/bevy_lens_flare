@@ -281,6 +281,15 @@ fn image_region(n: u32, size: UVec2) -> UVec2 {
     }
 }
 
+fn glare_settings(settings: &LensFlare, region: UVec2) -> psf::GlareSettings {
+    psf::GlareSettings {
+        aperture: settings.aperture,
+        airy_radius: settings.starburst_size * region.y as f32,
+        halo: settings.halo,
+        halo_falloff: 2.5,
+    }
+}
+
 fn fft_size(settings: &LensFlare) -> u32 {
     if settings.resolution >= 1024 { 1024 } else { 512 }
 }
@@ -318,13 +327,7 @@ fn prepare_kernels(
         }
 
         let start = std::time::Instant::now();
-        let glare_settings = psf::GlareSettings {
-            aperture: settings.aperture,
-            airy_radius: settings.starburst_size * region.y as f32,
-            halo: settings.halo,
-            halo_falloff: 2.5,
-        };
-        let kernels = psf::glare_kernel(&glare_settings, n as usize);
+        let kernels = psf::glare_kernel(&glare_settings(settings, region), n as usize);
         let ghosts = ghost_setup.ghosts();
         let disks = psf::disk_kernels(&settings.aperture, &ghosts.radii, n as usize);
         info!(
@@ -819,4 +822,28 @@ pub fn lens_flare(
     #[cfg(not(feature = "timing"))]
     let _ = timing;
     time_span.end(ctx.command_encoder());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Writes the default glare PSF for a 1920 x 1080 view, for checking the convolution against a
+    /// reference: `out/psf-<n>.f32` holds `n`, the image region's width and height as
+    /// little-endian u32, then `n * n` RGB f32 texels with the PSF's centre at texel 0.
+    #[test]
+    #[ignore]
+    fn dump_psf() {
+        let settings = LensFlare::default();
+        let n = fft_size(&settings);
+        let region = image_region(n, UVec2::new(1920, 1080));
+        let kernels = psf::glare_kernel(&glare_settings(&settings, region), n as usize);
+        let mut bytes = Vec::new();
+        for v in [n, region.x, region.y] {
+            bytes.extend_from_slice(&v.to_le_bytes());
+        }
+        bytes.extend_from_slice(bytemuck::cast_slice(&kernels.psf));
+        std::fs::create_dir_all("out").unwrap();
+        std::fs::write(format!("out/psf-{n}.f32"), bytes).unwrap();
+    }
 }
