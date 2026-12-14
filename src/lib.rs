@@ -125,8 +125,9 @@ pub struct LensFlare {
     /// Scales the ghosts' brightness. At `1.0` they are as bright as the lens's coatings make
     /// them.
     pub ghost_intensity: f32,
-    /// The side of the square FFT grid: `256`, `512` or `1024`. The image fills half of its width, and
-    /// the rest keeps the glare from wrapping around the screen. Larger is sharper and slower.
+    /// The side of the square FFT grid: `256`, `512` (the default) or `1024`. The image fills half
+    /// of its width, and the rest keeps the glare from wrapping around the screen. Larger is
+    /// sharper and slower.
     pub resolution: u32,
 }
 
@@ -140,7 +141,7 @@ impl Default for LensFlare {
             f_number: 8.0,
             lens: LensDesign::default(),
             ghost_intensity: 1.0,
-            resolution: 1024,
+            resolution: 512,
         }
     }
 }
@@ -463,18 +464,13 @@ pub struct LensFlarePipeline {
 
 #[derive(Clone, Copy)]
 struct ComputePipelines {
-    downsample: CachedComputePipelineId,
     rows_forward: CachedComputePipelineId,
     columns_forward: CachedComputePipelineId,
-    rows_inverse: CachedComputePipelineId,
-    columns_inverse: CachedComputePipelineId,
-    rows_inverse_half: CachedComputePipelineId,
-    columns_inverse_half: CachedComputePipelineId,
-    multiply_glare: CachedComputePipelineId,
-    multiply_disk_a: CachedComputePipelineId,
-    multiply_disk_b: CachedComputePipelineId,
-    extract: CachedComputePipelineId,
-    extract_blur: CachedComputePipelineId,
+    columns_inverse_glare: CachedComputePipelineId,
+    rows_inverse_glare: CachedComputePipelineId,
+    columns_inverse_disk_a: CachedComputePipelineId,
+    columns_inverse_disk_b: CachedComputePipelineId,
+    rows_inverse_blur: CachedComputePipelineId,
 }
 
 fn init_pipeline(
@@ -583,18 +579,13 @@ fn prepare_pipelines(
             })
         };
         let pipelines = ComputePipelines {
-            downsample: queue("downsample", false),
             rows_forward: queue("fft_rows_forward", false),
             columns_forward: queue("fft_columns_forward", false),
-            rows_inverse: queue("fft_rows_inverse", false),
-            columns_inverse: queue("fft_columns_inverse", false),
-            rows_inverse_half: queue("fft_rows_inverse_half", false),
-            columns_inverse_half: queue("fft_columns_inverse_half", false),
-            multiply_glare: queue("multiply_glare", false),
-            multiply_disk_a: queue("multiply_disk_a", false),
-            multiply_disk_b: queue("multiply_disk_b", false),
-            extract: queue("extract", true),
-            extract_blur: queue("extract_blur", true),
+            columns_inverse_glare: queue("fft_columns_inverse_glare", false),
+            rows_inverse_glare: queue("fft_rows_inverse_glare", true),
+            columns_inverse_disk_a: queue("fft_columns_inverse_disk_a", false),
+            columns_inverse_disk_b: queue("fft_columns_inverse_disk_b", false),
+            rows_inverse_blur: queue("fft_rows_inverse_blur", true),
         };
         pipeline.compute.push((n, pipelines));
     }
@@ -649,32 +640,22 @@ pub fn lens_flare(
     };
     let get = |id| pipeline_cache.get_compute_pipeline(id);
     let (
-        Some(downsample),
         Some(rows_forward),
         Some(columns_forward),
-        Some(rows_inverse),
-        Some(columns_inverse),
-        Some(rows_inverse_half),
-        Some(columns_inverse_half),
-        Some(multiply_glare),
-        Some(multiply_disk_a),
-        Some(multiply_disk_b),
-        Some(extract),
-        Some(extract_blur),
+        Some(columns_inverse_glare),
+        Some(rows_inverse_glare),
+        Some(columns_inverse_disk_a),
+        Some(columns_inverse_disk_b),
+        Some(rows_inverse_blur),
         Some(composite),
     ) = (
-        get(ids.downsample),
         get(ids.rows_forward),
         get(ids.columns_forward),
-        get(ids.rows_inverse),
-        get(ids.columns_inverse),
-        get(ids.rows_inverse_half),
-        get(ids.columns_inverse_half),
-        get(ids.multiply_glare),
-        get(ids.multiply_disk_a),
-        get(ids.multiply_disk_b),
-        get(ids.extract),
-        get(ids.extract_blur),
+        get(ids.columns_inverse_glare),
+        get(ids.rows_inverse_glare),
+        get(ids.columns_inverse_disk_a),
+        get(ids.columns_inverse_disk_b),
+        get(ids.rows_inverse_blur),
         pipeline
             .composite
             .iter()
@@ -795,44 +776,34 @@ pub fn lens_flare(
                 #[cfg(not(feature = "timing"))]
                 timestamp_writes: None,
             });
-        // Forward: rows below the image region are zero, and stay zero.
+        // Forward: rows below the image region are zero, so they are skipped.
         pass.set_bind_group(0, &forward, &[]);
-        pass.set_pipeline(downsample);
-        pass.dispatch_workgroups(n.div_ceil(8), n.div_ceil(8), 1);
         pass.set_pipeline(rows_forward);
         pass.dispatch_workgroups(region.y, 1, 1);
         pass.set_pipeline(columns_forward);
         pass.dispatch_workgroups(n, 1, 1);
 
-        // Inverse: the glare is only needed in the image region, so only its rows need the row
-        // pass. The blurs are kept for the whole grid, at half resolution.
+        // Inverse: the glare is only needed in the image region, so only its rows are
+        // transformed back. The blurs are kept for the whole grid, at half resolution.
         pass.set_bind_group(0, &inverse_glare, &[]);
-        pass.set_pipeline(multiply_glare);
-        pass.dispatch_workgroups((n * n).div_ceil(256), 1, 1);
-        pass.set_pipeline(columns_inverse);
-        pass.dispatch_workgroups(n, 1, 1);
-        pass.set_pipeline(rows_inverse);
-        pass.dispatch_workgroups(region.y, 1, 1);
-        pass.set_pipeline(extract);
         pass.set_bind_group(1, &glare_output, &[]);
-        pass.dispatch_workgroups(region.x.div_ceil(8), region.y.div_ceil(8), 1);
+        pass.set_pipeline(columns_inverse_glare);
+        pass.dispatch_workgroups(n, 1, 1);
+        pass.set_pipeline(rows_inverse_glare);
+        pass.dispatch_workgroups(region.y, 1, 1);
         let half = n / 2;
         for bin in 0..bin_count as usize {
-            let multiply = if bin % 2 == 0 {
-                multiply_disk_a
+            let columns = if bin % 2 == 0 {
+                columns_inverse_disk_a
             } else {
-                multiply_disk_b
+                columns_inverse_disk_b
             };
             pass.set_bind_group(0, &inverse_disks[bin / 2], &[]);
-            pass.set_pipeline(multiply);
-            pass.dispatch_workgroups((half * half).div_ceil(256), 1, 1);
-            pass.set_pipeline(columns_inverse_half);
-            pass.dispatch_workgroups(half, 1, 1);
-            pass.set_pipeline(rows_inverse_half);
-            pass.dispatch_workgroups(half, 1, 1);
-            pass.set_pipeline(extract_blur);
             pass.set_bind_group(1, &blur_outputs[bin], &[]);
-            pass.dispatch_workgroups(half.div_ceil(8), half.div_ceil(8), 1);
+            pass.set_pipeline(columns);
+            pass.dispatch_workgroups(half, 1, 1);
+            pass.set_pipeline(rows_inverse_blur);
+            pass.dispatch_workgroups(half, 1, 1);
         }
     }
     {

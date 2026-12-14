@@ -6,12 +6,16 @@ publish = false
 
 [dependencies]
 # Latest Bevy release. `webgpu` only affects the web build; `hdr` loads .hdr skies.
-bevy = { version = "0.20.1", features = ["webgpu", "hdr", "exr", "free_camera"] }
+bevy = { version = "0.20.1", features = ["webgpu", "hdr", "exr"] }
 bytemuck = "1"
 # CPU FFT for building the kernels when settings change.
 rustfft = "6.4"
 # Timestamp queries for the `timing` feature. Same version as Bevy's, so the types unify.
 wgpu = { version = "30", default-features = false, optional = true }
+
+# The demo's downloaded models have JPEG textures.
+[dev-dependencies]
+bevy = { version = "0.20.1", features = ["jpeg"] }
 
 # The web demo reads its scene from the page's URL. Same version as Bevy's.
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
