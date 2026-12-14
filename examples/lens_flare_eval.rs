@@ -1,9 +1,11 @@
 //! Evaluation scenes for the lens flare plugin.
 //!
 //! Scenes (`LF_SCENE`): `points` (HDR point sources on black, for measuring the convolution),
-//! `sun` (a low sun through an earth atmosphere, behind pillars), `night` (a street of lamps).
+//! `sun` (a low sun through an earth atmosphere, behind pillars), `night` (a street of lamps),
+//! `car` (the sun scene with two red cars: one lacquered, one bare metal). `LF_ANIMATE=1` moves
+//! the point sources, or dollies the camera past the cars.
 //!
-//! - `LF_PLAY=1`: interactive, in a window. Keys: 1-3 scenes, F lens flare on/off, B Bevy's
+//! - `LF_PLAY=1`: interactive, in a window. Keys: 1-4 scenes, F lens flare on/off, B Bevy's
 //!   bloom instead, G ghosts on/off, [ ] blade count, R toggle 512/1024 grid, mouse + WASD to fly
 //!   (hold the left button to look).
 //! - Otherwise renders offscreen and saves `out/<tag>-fNNN.png` at the frames in `LF_SHOTS`
@@ -22,15 +24,15 @@ use bevy::{
     camera_controller::free_camera::{FreeCamera, FreeCameraPlugin},
     core_pipeline::tonemapping::Tonemapping,
     light::{
-        atmosphere::ScatteringMedium, light_consts::lux, Atmosphere,
-        AtmosphereEnvironmentMapLight, SunDisk,
+        Atmosphere, AtmosphereEnvironmentMapLight, SunDisk, atmosphere::ScatteringMedium,
+        light_consts::lux,
     },
     pbr::AtmosphereSettings,
     post_process::bloom::Bloom,
     prelude::*,
     render::{
         render_resource::TextureFormat,
-        view::screenshot::{save_to_disk, Screenshot, ScreenshotCaptured},
+        view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
     },
 };
 use bevy_lens_flare::{LensFlare, LensFlarePlugin};
@@ -40,6 +42,7 @@ enum Scene {
     Points,
     Sun,
     Night,
+    Car,
 }
 
 impl Scene {
@@ -47,6 +50,7 @@ impl Scene {
         match name {
             "points" => Scene::Points,
             "night" => Scene::Night,
+            "car" => Scene::Car,
             _ => Scene::Sun,
         }
     }
@@ -55,6 +59,7 @@ impl Scene {
             Scene::Points => "points",
             Scene::Sun => "sun",
             Scene::Night => "night",
+            Scene::Car => "car",
         }
     }
 }
@@ -187,7 +192,10 @@ struct Offscreen(Handle<Image>, Vec<u32>);
 
 fn shot_list() -> Vec<u32> {
     let mut shots = Vec::new();
-    for part in std::env::var("LF_SHOTS").unwrap_or_else(|_| "30".into()).split(',') {
+    for part in std::env::var("LF_SHOTS")
+        .unwrap_or_else(|_| "30".into())
+        .split(',')
+    {
         if let Some((a, b)) = part.trim().split_once('-') {
             if let (Ok(a), Ok(b)) = (a.parse::<u32>(), b.parse::<u32>()) {
                 shots.extend(a..=b);
@@ -203,7 +211,11 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
     let hdr = flag("LF_HDR");
     let mut camera = commands.spawn((
         Camera3d::default(),
-        if hdr { Tonemapping::None } else { Tonemapping::AgX },
+        if hdr {
+            Tonemapping::None
+        } else {
+            Tonemapping::AgX
+        },
         Projection::Perspective(PerspectiveProjection {
             fov: 40f32.to_radians(),
             ..default()
@@ -227,9 +239,18 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
                 AtmosphereEnvironmentMapLight::default(),
             ));
         }
+        Scene::Car => {
+            camera.insert((
+                car_camera(0.0),
+                Exposure { ev100: 14.0 },
+                AtmosphereSettings::default(),
+                AtmosphereEnvironmentMapLight::default(),
+            ));
+        }
         Scene::Night => {
             camera.insert((
-                Transform::from_xyz(-1.5, 1.6, 6.0).looking_to(Vec3::new(0.15, -0.02, -1.0), Vec3::Y),
+                Transform::from_xyz(-1.5, 1.6, 6.0)
+                    .looking_to(Vec3::new(0.15, -0.02, -1.0), Vec3::Y),
                 Exposure { ev100: 5.0 },
             ));
         }
@@ -284,11 +305,26 @@ fn setup_scene(
             // Small sources from about 100 to 10 000 times the exposure's white, in luminance.
             let sphere = meshes.add(Sphere::new(0.03).mesh().uv(16, 8));
             let sources = [
-                (Vec3::new(-3.0, 1.5, 0.0), LinearRgba::rgb(1.0, 1.0, 1.0) * 1.0e7),
-                (Vec3::new(2.5, 1.8, 0.0), LinearRgba::rgb(1.0, 0.55, 0.2) * 2.0e6),
-                (Vec3::new(1.0, -1.2, 0.0), LinearRgba::rgb(0.3, 0.6, 1.0) * 5.0e5),
-                (Vec3::new(-1.5, -1.6, 0.0), LinearRgba::rgb(1.0, 0.2, 0.2) * 2.0e5),
-                (Vec3::new(3.2, -0.6, 0.0), LinearRgba::rgb(0.3, 1.0, 0.4) * 1.0e5),
+                (
+                    Vec3::new(-3.0, 1.5, 0.0),
+                    LinearRgba::rgb(1.0, 1.0, 1.0) * 1.0e7,
+                ),
+                (
+                    Vec3::new(2.5, 1.8, 0.0),
+                    LinearRgba::rgb(1.0, 0.55, 0.2) * 2.0e6,
+                ),
+                (
+                    Vec3::new(1.0, -1.2, 0.0),
+                    LinearRgba::rgb(0.3, 0.6, 1.0) * 5.0e5,
+                ),
+                (
+                    Vec3::new(-1.5, -1.6, 0.0),
+                    LinearRgba::rgb(1.0, 0.2, 0.2) * 2.0e5,
+                ),
+                (
+                    Vec3::new(3.2, -0.6, 0.0),
+                    LinearRgba::rgb(0.3, 1.0, 0.4) * 1.0e5,
+                ),
             ];
             for (i, (position, color)) in sources.into_iter().enumerate() {
                 commands.spawn((
@@ -305,8 +341,10 @@ fn setup_scene(
                 Transform::from_xyz(0.0, 0.2, -0.5),
             ));
         }
-        Scene::Sun => {
-            commands.spawn(Atmosphere::earth(media.add(ScatteringMedium::earth(256, 256))));
+        Scene::Sun | Scene::Car => {
+            commands.spawn(Atmosphere::earth(
+                media.add(ScatteringMedium::earth(256, 256)),
+            ));
             commands.spawn((
                 DirectionalLight {
                     illuminance: lux::RAW_SUNLIGHT,
@@ -351,11 +389,15 @@ fn setup_scene(
                 perceptual_roughness: 0.15,
                 ..default()
             });
-            commands.spawn((
-                Mesh3d(meshes.add(Sphere::new(0.8).mesh().uv(64, 32))),
-                MeshMaterial3d(metal),
-                Transform::from_xyz(-2.0, 0.8, 2.0),
-            ));
+            if *scene == Scene::Sun {
+                commands.spawn((
+                    Mesh3d(meshes.add(Sphere::new(0.8).mesh().uv(64, 32))),
+                    MeshMaterial3d(metal),
+                    Transform::from_xyz(-2.0, 0.8, 2.0),
+                ));
+            } else {
+                spawn_cars(&mut commands, &mut meshes, &mut materials);
+            }
         }
         Scene::Night => {
             let ground = materials.add(StandardMaterial {
@@ -411,15 +453,96 @@ fn setup_scene(
     }
 }
 
-/// Moves the point sources slowly, so clips show how glare and ghosts follow a light.
-fn animate(frame: Res<Frame>, scene: Res<Scene>, mut swings: Query<(&mut Transform, &Swing)>) {
+/// With `LF_ANIMATE=1`, moves the point sources slowly, or dollies the camera past the cars, so
+/// clips show how glare and ghosts follow a light.
+fn animate(
+    frame: Res<Frame>,
+    scene: Res<Scene>,
+    mut swings: Query<(&mut Transform, &Swing), Without<Camera3d>>,
+    mut cameras: Query<&mut Transform, With<Camera3d>>,
+) {
     let Some(f) = frame.scene_frame() else { return };
-    if *scene != Scene::Points || !flag("LF_ANIMATE") {
+    if !flag("LF_ANIMATE") {
         return;
     }
     let t = f as f32 / 60.0;
-    for (mut transform, swing) in &mut swings {
-        transform.translation.x += 0.01 * (t * 0.7 + swing.0).sin();
+    match *scene {
+        Scene::Points => {
+            for (mut transform, swing) in &mut swings {
+                transform.translation.x += 0.01 * (t * 0.7 + swing.0).sin();
+            }
+        }
+        Scene::Car => {
+            for mut transform in &mut cameras {
+                *transform = car_camera(t);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// The car scene's camera at `t` seconds: it dollies to the right at 1 m/s, looking at the cars.
+fn car_camera(t: f32) -> Transform {
+    Transform::from_xyz(-2.5 + t, 1.25, 10.0).looking_at(Vec3::new(1.5, 0.9, 0.0), Vec3::Y)
+}
+
+/// Two red cars in the sun: one with clear lacquer over red metallic paint, as real car paint is,
+/// whose glint is white; one bare red metal, whose glint is red.
+fn spawn_cars(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    let lacquered = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.75, 0.04, 0.03),
+        metallic: 1.0,
+        perceptual_roughness: 0.35,
+        clearcoat: 1.0,
+        clearcoat_perceptual_roughness: 0.03,
+        ..default()
+    });
+    let bare = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.75, 0.04, 0.03),
+        metallic: 1.0,
+        perceptual_roughness: 0.08,
+        ..default()
+    });
+    let tyre = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.03, 0.03, 0.03),
+        perceptual_roughness: 0.8,
+        ..default()
+    });
+    let ball = meshes.add(Sphere::new(1.0).mesh().uv(96, 48));
+    let wheel = meshes.add(Cylinder::new(0.33, 0.25));
+    for (paint, position, yaw) in [
+        (lacquered, Vec3::new(0.0, 0.0, 3.5), 0.15),
+        (bare, Vec3::new(3.4, 0.0, 1.0), -0.25),
+    ] {
+        commands
+            .spawn((
+                Transform::from_translation(position).with_rotation(Quat::from_rotation_y(yaw)),
+                Visibility::default(),
+            ))
+            .with_children(|car| {
+                car.spawn((
+                    Mesh3d(ball.clone()),
+                    MeshMaterial3d(paint.clone()),
+                    Transform::from_xyz(0.0, 0.65, 0.0).with_scale(Vec3::new(2.2, 0.5, 0.9)),
+                ));
+                car.spawn((
+                    Mesh3d(ball.clone()),
+                    MeshMaterial3d(paint.clone()),
+                    Transform::from_xyz(-0.15, 1.05, 0.0).with_scale(Vec3::new(1.1, 0.42, 0.75)),
+                ));
+                for (x, z) in [(-1.3, -0.8), (-1.3, 0.8), (1.3, -0.8), (1.3, 0.8)] {
+                    car.spawn((
+                        Mesh3d(wheel.clone()),
+                        MeshMaterial3d(tyre.clone()),
+                        Transform::from_xyz(x, 0.33, z)
+                            .with_rotation(Quat::from_rotation_x(std::f32::consts::FRAC_PI_2)),
+                    ));
+                }
+            });
     }
 }
 
@@ -480,11 +603,14 @@ fn controls(
         (KeyCode::Digit1, Scene::Points),
         (KeyCode::Digit2, Scene::Sun),
         (KeyCode::Digit3, Scene::Night),
+        (KeyCode::Digit4, Scene::Car),
     ] {
         if keys.just_pressed(key) && next != *scene {
             // Relaunch with the other scene: scenes set up lights and the atmosphere globally.
             let exe = std::env::current_exe().unwrap();
-            let _ = std::process::Command::new(exe).env("LF_SCENE", next.name()).spawn();
+            let _ = std::process::Command::new(exe)
+                .env("LF_SCENE", next.name())
+                .spawn();
             exit.write(AppExit::Success);
         }
     }
@@ -509,7 +635,10 @@ fn controls(
             if let Some(f) = &flare {
                 *stash = Some(LensFlare::clone(f));
             }
-            commands.entity(entity).remove::<LensFlare>().insert(Bloom::NATURAL);
+            commands
+                .entity(entity)
+                .remove::<LensFlare>()
+                .insert(Bloom::NATURAL);
         }
     }
     let Some(mut flare) = flare else { return };
@@ -532,4 +661,3 @@ fn controls(
         flare.resolution = if flare.resolution >= 1024 { 512 } else { 1024 };
     }
 }
-

@@ -11,7 +11,7 @@
 //! colour matching functions converted to linear sRGB, so white light keeps its colour.
 
 use bevy::reflect::Reflect;
-use rustfft::{num_complex::Complex32, FftPlanner};
+use rustfft::{FftPlanner, num_complex::Complex32};
 use std::f32::consts::{PI, TAU};
 
 /// The wavelength the monochrome pattern is computed at, in nanometres.
@@ -96,7 +96,11 @@ impl Dust {
             .map(|_| {
                 let r = rng.next().sqrt();
                 let a = rng.next() * TAU;
-                (r * a.cos(), r * a.sin(), 0.004 + 0.02 * rng.next() * rng.next())
+                (
+                    r * a.cos(),
+                    r * a.sin(),
+                    0.004 + 0.02 * rng.next() * rng.next(),
+                )
             })
             .collect();
         let scratches = (0..scratch_count)
@@ -361,7 +365,10 @@ pub fn glare_kernel(settings: &GlareSettings, n: usize) -> Kernels {
 /// pair of radii.
 pub fn disk_kernels(aperture: &Aperture, radii: &[f32], n: usize) -> Vec<Vec<[f32; 4]>> {
     let mut planner = FftPlanner::new();
-    let clean = Aperture { dust: 0.0, ..*aperture };
+    let clean = Aperture {
+        dust: 0.0,
+        ..*aperture
+    };
     let spectra: Vec<Grid> = radii
         .iter()
         .map(|&radius| {
@@ -423,7 +430,12 @@ mod tests {
     #[test]
     fn glare_kernel_conserves_energy() {
         let settings = GlareSettings {
-            aperture: Aperture { blades: 6, rotation: 0.0, roundness: 0.2, dust: 0.3 },
+            aperture: Aperture {
+                blades: 6,
+                rotation: 0.0,
+                roundness: 0.2,
+                dust: 0.3,
+            },
             airy_radius: 2.0,
             halo: 0.3,
             halo_falloff: 2.5,
@@ -431,7 +443,11 @@ mod tests {
         let kernels = glare_kernel(&settings, 128);
         // The spectrum at frequency zero is the PSF's total energy.
         for c in 0..3 {
-            assert!((kernels.glare[0][c] - 1.0).abs() < 1e-3, "{:?}", kernels.glare[0]);
+            assert!(
+                (kernels.glare[0][c] - 1.0).abs() < 1e-3,
+                "{:?}",
+                kernels.glare[0]
+            );
         }
         // The PSF is symmetric about its centre, so its spectrum is real: check by comparing
         // the PSF with its mirror image.
