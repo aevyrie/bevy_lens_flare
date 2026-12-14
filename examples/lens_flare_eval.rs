@@ -631,6 +631,7 @@ fn controls(
     camera: Single<(Entity, Option<&mut LensFlare>, Has<Bloom>), With<Camera3d>>,
     mut stash: Local<Option<LensFlare>>,
     mut ghost_stash: Local<Option<f32>>,
+    #[cfg_attr(target_arch = "wasm32", allow(unused_mut, unused_variables))]
     mut exit: MessageWriter<AppExit>,
     scene: Res<Scene>,
 ) {
@@ -644,15 +645,16 @@ fn controls(
         if keys.just_pressed(key) && next != *scene {
             // Relaunch with the other scene: scenes set up lights and the atmosphere globally.
             #[cfg(target_arch = "wasm32")]
+            load_scene(next.name());
+            #[cfg(not(target_arch = "wasm32"))]
             {
-                load_scene(next.name());
-                return;
+                let exe = std::env::current_exe().unwrap();
+                let _ = std::process::Command::new(exe)
+                    .env("LF_SCENE", next.name())
+                    .spawn();
+                exit.write(AppExit::Success);
             }
-            let exe = std::env::current_exe().unwrap();
-            let _ = std::process::Command::new(exe)
-                .env("LF_SCENE", next.name())
-                .spawn();
-            exit.write(AppExit::Success);
+            return;
         }
     }
     if keys.just_pressed(KeyCode::KeyF) {

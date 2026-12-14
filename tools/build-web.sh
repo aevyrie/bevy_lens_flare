@@ -7,6 +7,6 @@ RUSTFLAGS='--cfg getrandom_backend="wasm_js"' cargo build --release --target was
 rm -rf target-web/site
 wasm-bindgen --target web --no-typescript --out-dir target-web/site \
     target-web/wasm32-unknown-unknown/release/examples/lens_flare_eval.wasm
-wasm-opt -O2 --enable-bulk-memory --enable-nontrapping-float-to-int \
+wasm-opt -O2 --strip-debug --enable-bulk-memory --enable-nontrapping-float-to-int \
     target-web/site/lens_flare_eval_bg.wasm -o target-web/site/lens_flare_eval_bg.wasm
 cp web/index.html target-web/site/
