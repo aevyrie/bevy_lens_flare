@@ -78,7 +78,7 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
     <p class="lede">A Bevy 0.20 plugin that replaces Bloom. It convolves the HDR image with a point spread function computed from an aperture, so every bright pixel gets glare in the shape and colour a real lens would give it, and adds ghosts traced through a lens prescription. There are no sprites and no light lists.</p>
     <div class="figs">
       <div class="fig"><b>0.93 ms</b><span>GPU time of the compute pass, 512 grid (default), 1080p, Apple M5</span></div>
-      <div class="fig"><b>2.8 ms</b><span>The same at the 1024 grid, which resolves sharper spikes</span></div>
+      <div class="fig"><b>2.8–3.0 ms</b><span>The same at the 1024 grid, which resolves sharper spikes</span></div>
       <div class="fig"><b>3%</b><span>L1 error against an exact full-resolution convolution</span></div>
       <div class="fig"><b>0.1%</b><span>Energy difference between input and output</span></div>
     </div>
@@ -151,7 +151,7 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
 <section class="band" id="cost"><div class="wrap two">
   <div>
     <h2>Cost</h2>
-    <p>Times are GPU timestamps at the start and end of the plugin's compute pass, on an Apple M5 at 1920×1080: the median over the frames of a 600-frame run of the sun scene. The composite draw is not included.</p>
+    <p>Times are GPU timestamps at the start and end of the plugin's compute pass, on an Apple M5 at 1920×1080: medians of the sun scene over a 600-frame run, given as the range of the medians the run reports along the way. The composite draw is not included.</p>
     <p>The grid size sets the trade-off. At 1080p one glare texel covers 3.75 screen pixels at 1024, 7.5 at 512 and 15 at 256. Spikes stay sharp at 1024, soften slightly at 512, and at 256 the core shows a single texel's square shape.</p>
     <img src="grids.jpg" alt="The same point source at the 1024, 512 and 256 grids">
     <p class="cap">Left to right: 1024, 512 and 256 grids, the same 3-blade point source.</p>
@@ -163,7 +163,7 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
       <thead><tr><th>Grid</th><th>Ghosts on</th><th>Ghosts off</th><th>Before fusing passes</th></tr></thead>
       <tbody id="times"></tbody>
     </table></div>
-    <p class="cap">Ghosts on uses six blur bins. "Before fusing" is the same build without the fused passes, timed back to back with it in one session. The two "pending" cells are queued behind another job on this machine's GPU.</p>
+    <p class="cap">Ghosts on uses six blur bins. Turning ghosts off saves time only at 256; at 512 and 1024 the difference is within run-to-run noise, because the full-size transforms dominate. "Before fusing" is the same code without the fused passes, timed back to back with it.</p>
     <h3 style="margin-top:24px">What has reduced it</h3>
     <ul>
       <li>Ghost blurs are transformed back on a half grid: their disk kernels have almost nothing above its Nyquist frequency. This halved the pass at both grid sizes.</li>
@@ -204,7 +204,7 @@ const steps=[
   ['Composite','Output = (1 − w) × image + w × glare, where w is the physical glare weight times intensity, plus each ghost: a scaled, flipped copy that reads the blur matching its defocus.']
 ];
 const acc=[['Point sources','3.3%','3.0%','0.999'],['Sun','3.2%','3.6%','0.999']];
-const times=[["1024","2.81 ms","pending","3.30 ms"],["512 (default)","0.93 ms","pending","1.01 ms"],["256","0.37 ms","0.19 ms","–"]];
+const times=[["1024","2.81–2.95 ms","3.11–3.13 ms","3.30 ms"],["512 (default)","0.93 ms","0.95–0.98 ms","1.01 ms"],["256","0.33–0.38 ms","0.19–0.29 ms","–"]];
 const limits=[
   'Glare is computed at grid resolution. The source itself comes from the original image, so this softens only the first few pixels of each spike.',
   'The kernel is rebuilt on the CPU, synchronously, when the aperture, halo, f-number, lens or grid changes: 0.1 to 0.9 s depending on the grid. Intensity and ghost brightness change freely per frame.',
