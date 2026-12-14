@@ -151,25 +151,26 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
 <section class="band" id="cost"><div class="wrap two">
   <div>
     <h2>Cost</h2>
-    <p>Times are GPU timestamps at the start and end of the plugin's compute pass, on an Apple M5 at 1920×1080: __TIMING_NOTE__ The composite draw is not included.</p>
-    <p>The grid size sets the trade-off. At 1080p one glare texel covers 3.75 screen pixels at 1024, 7.5 at 512 and 15 at 256. Spikes stay sharp at 1024, soften slightly at 512, and at 256 the core shows a single texel's square shape.</p>
+    <p>Both effects were timed the same way on an Apple M5, offscreen at 1920×1080 and paced at 60 fps: GPU timestamps from the end of a 1×1 marker pass that reads the HDR image, so it runs once the scene is drawn, to the end of the effect's last render pass. Bloom was timed in a local Bevy fork with these hooks added, using the <code>bloom_3d</code> example; its cost does not depend on the scene. The flare was timed in the sun scene. Each figure is the median of a 600-frame run; two runs each.</p>
+    <p>At its default 512 grid with ghosts, the effect costs about 1.4 times what Bloom does. Without ghosts it costs less than Bloom. The 1024 grid, for sharper spikes, costs about 3.5 times as much as Bloom.</p>
+    <p>The grid sets the trade-off. At 1080p one glare texel covers 3.75 screen pixels at 1024, 7.5 at 512 and 15 at 256. Spikes stay sharp at 1024, soften slightly at 512, and at 256 the core shows a single texel's square shape.</p>
     <img src="grids.jpg" alt="The same point source at the 1024, 512 and 256 grids">
     <p class="cap">Left to right: 1024, 512 and 256 grids, the same 3-blade point source.</p>
-    <p><b>Against Bloom:</b> not measured. Metal has no timestamps at a render pass's end, so Bevy's bloom can't be timed the same way, and whole-frame time in this harness isn't GPU-bound. A Vulkan or DX12 run with <code>RenderDiagnosticsPlugin</code> would give both numbers. Bloom is a mip chain of small blurs and is expected to be cheaper than any of these grids.</p>
   </div>
   <div>
-    <h3>GPU time of the compute pass</h3>
+    <h3>GPU time, 1080p</h3>
     <div class="scroll"><table>
-      <thead><tr><th>Grid</th><th>Ghosts on</th><th>Ghosts off</th><th>Before fusing passes</th></tr></thead>
+      <thead><tr><th>Effect</th><th>Whole effect</th><th>Compute pass alone</th></tr></thead>
       <tbody id="times"></tbody>
     </table></div>
-    <p class="cap">__TABLE_CAP__</p>
+    <p class="cap">The two runs' medians. Whole effect includes drawing the ghosts and the composite; the compute pass is the downsample, FFTs and blurs. Times vary more for the flare than for Bloom, which ran in a much lighter scene.</p>
     <h3 style="margin-top:24px">What has reduced it</h3>
     <ul>
-      <li>Ghost blurs are transformed back on a half grid: their disk kernels have almost nothing above its Nyquist frequency. This halved the pass at both grid sizes.</li>
-      <li>Downsample, spectrum multiplies and extraction are fused into the FFT dispatches, and rows that are known to be zero are skipped. Output is unchanged.</li>
+      <li>Ghosts were drawn per screen pixel: 20 ghosts × 3 channels × 2 blur bins, 120 texture reads at full 1080p. That was 6 of the 6.9 ms at the 512 grid. They are now drawn into a texture twice the size of the grid's image region, 3.5× fewer pixels than the screen, and the composite reads it once: 2.5 ms in all. The blurs they read are no sharper than that, and with ghosts boosted 30× the image changes by a mean of 0.014 on a 0–255 scale.</li>
+      <li>Ghost blurs are transformed back on a half grid: their disk kernels have almost nothing above its Nyquist frequency. This halved the compute pass.</li>
+      <li>Downsample, spectrum multiplies and extraction are fused into the FFT dispatches, and rows known to be zero are skipped. Output is unchanged, bit for bit.</li>
     </ul>
-    <p>Still to try, measured before keeping: half-float spectra, coalesced or transposed column passes (the column FFTs read at an 8–16 KB stride), and radix-4 butterflies.</p>
+    <p>Still to try, measured before keeping: half-float spectra, coalesced or transposed column passes (the column FFTs read at an 8–16 KB stride), radix-4 butterflies, and culling ghosts that fall outside the frame.</p>
   </div>
 </div></section>
 
@@ -211,7 +212,7 @@ const limits=[
   'Ghosts use paraxial optics, so their size and position are first-order. Vignetting of ghosts by other elements and aberrations are not modelled.',
   'Physical ghost strength from a coated lens is faint; ghost_intensity scales it.',
   'Very bright sources veil the whole frame through the halo, as a real lens does. Scenes with lamps far brighter than their exposure may want a lower halo or intensity.',
-  'The cost against Bevy\'s bloom is not yet measured (see Cost).'
+  'Timings are from one GPU, an Apple M5. Relative costs may differ on discrete GPUs, where Bloom\'s many small render passes cost less.'
 ];
 const $=id=>document.getElementById(id);
 $('steps').innerHTML=steps.map(([h,p])=>`<div><h3>${h}</h3><p>${p}</p></div>`).join('');
