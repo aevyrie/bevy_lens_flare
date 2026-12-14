@@ -1,0 +1,6 @@
+/target
+/target-web
+/out
+*.hdr16
+*.f32
+/tools/.venv
