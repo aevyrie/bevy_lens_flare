@@ -3,15 +3,12 @@
 //! Scenes (`LF_SCENE`): `points` (HDR point sources on black, for measuring the convolution),
 //! `sun` (a low sun through an earth atmosphere, behind pillars), `night` (a street of lamps),
 //! `studio` (a BMW M3 in a showroom, under a rig of visible spotlights; `LF_ANIMATE=1` plays a
-//! sequence of camera shots, some looking up into the lamps), `city` (a ruined street with a low
-//! sun), `neon` (a neon-signed building at night), `arcade` (a tavern lit by fire and lamps).
+//! sequence of camera shots, some looking up into the lamps), `neon` (a neon-signed building at night), `arcade` (a tavern lit by fire and lamps).
 //! `LF_ANIMATE=1` moves the point sources, or moves the camera.
 //!
 //! The downloaded scenes are under `assets/scenes/` (not in the repository), from Sketchfab, all
-//! CC-BY 4.0: "[FREE] BMW M3 E30" by Martin Trafas, "Postwar City - Exterior
-//! Scene" by Aurélien Martel, "HW 4 Cyberpunk Sci-fi Building" by Eh, "Medieval Arcade" by
-//! dark_igorek. The city's materials are converted from specular-glossiness with
-//! `tools/specgloss_to_metalrough.py`.
+//! CC-BY 4.0: "[FREE] BMW M3 E30" by Martin Trafas, "HW 4 Cyberpunk Sci-fi
+//! Building" by Eh, "Medieval Arcade" by dark_igorek.
 //!
 //! - `LF_PLAY=1`: interactive, in a window: drag with the left button to look, WASD to fly, Q E
 //!   down and up, Shift faster, scroll to change speed. The web build is always interactive,
@@ -52,7 +49,6 @@ enum Scene {
     Sun,
     Night,
     Studio,
-    City,
     Neon,
     Arcade,
 }
@@ -63,7 +59,6 @@ impl Scene {
             "points" => Scene::Points,
             "night" => Scene::Night,
             "studio" => Scene::Studio,
-            "city" => Scene::City,
             "neon" => Scene::Neon,
             "arcade" => Scene::Arcade,
 
@@ -76,7 +71,6 @@ impl Scene {
             Scene::Sun => "sun",
             Scene::Night => "night",
             Scene::Studio => "studio",
-            Scene::City => "city",
             Scene::Neon => "neon",
             Scene::Arcade => "arcade",
         }
@@ -366,15 +360,9 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
                 AtmosphereEnvironmentMapLight::default(),
             ));
         }
-        Scene::City | Scene::Neon | Scene::Arcade => {
+        Scene::Neon | Scene::Arcade => {
             let model = model_scene(*scene);
             camera.insert((model_camera(&model, 0.0), Exposure { ev100: model.ev100 }));
-            if model.sky {
-                camera.insert((
-                    AtmosphereSettings::default(),
-                    AtmosphereEnvironmentMapLight::default(),
-                ));
-            }
         }
         Scene::Studio => {
             let (diffuse, specular) = studio_environment();
@@ -624,24 +612,8 @@ fn setup_scene(
             spawn_showroom_rig(&mut commands, &mut meshes, &mut materials);
             spawn_showroom_room(&mut commands, &mut meshes, &mut materials);
         }
-        Scene::City | Scene::Neon | Scene::Arcade => {
+        Scene::Neon | Scene::Arcade => {
             let model = model_scene(*scene);
-            if let Some(sun) = model.sun {
-                commands.spawn((
-                    DirectionalLight {
-                        illuminance: lux::RAW_SUNLIGHT,
-                        shadow_maps_enabled: true,
-                        ..default()
-                    },
-                    Transform::default().looking_to(vec3_env("LF_SUN").unwrap_or(sun), Vec3::Y),
-                    SunDisk::EARTH,
-                ));
-            }
-            if model.sky {
-                commands.spawn(Atmosphere::earth(
-                    media.add(ScatteringMedium::earth(256, 256)),
-                ));
-            }
             commands.insert_resource(GlobalAmbientLight {
                 brightness: model.ambient,
                 ..default()
@@ -731,7 +703,7 @@ fn animate(
                 *transform = studio_camera(t);
             }
         }
-        Scene::City | Scene::Neon | Scene::Arcade => {
+        Scene::Neon | Scene::Arcade => {
             let model = model_scene(*scene);
             for mut transform in &mut cameras {
                 *transform = model_camera(&model, t);
@@ -757,10 +729,6 @@ struct ModelScene {
     /// Under `assets/`.
     path: &'static str,
     scale: f32,
-    /// Sunlight direction, if the scene has a sun.
-    sun: Option<Vec3>,
-    /// An earth atmosphere for the sky.
-    sky: bool,
     ambient: f32,
     ev100: f32,
     /// Multiplies the model's emissive colours, which are authored for display (at most 1), to
@@ -774,25 +742,10 @@ struct ModelScene {
 
 fn model_scene(scene: Scene) -> ModelScene {
     match scene {
-        // A ruined street with the sun low between the buildings.
-        Scene::City => ModelScene {
-            path: "scenes/postwar_city_-_exterior_scene.mr.glb",
-            scale: 1.0,
-            sun: Some(Vec3::new(0.3, -0.12, 1.0)),
-            sky: true,
-            ambient: 0.0,
-            ev100: 14.0,
-            emissive: 1.0,
-            from: (Vec3::new(0.0, -12.0, 20.0), Vec3::new(0.0, -10.0, -30.0)),
-            to: (Vec3::new(6.0, -12.0, 20.0), Vec3::new(4.0, -10.0, -30.0)),
-            period: 16.0,
-        },
         // A neon-signed building at night.
         Scene::Neon => ModelScene {
             path: "scenes/hw_4_cyberpunk_sci-fi_building.glb",
             scale: 1.0,
-            sun: None,
-            sky: false,
             ambient: 5.0,
             ev100: 4.0,
             emissive: 3000.0,
@@ -804,8 +757,6 @@ fn model_scene(scene: Scene) -> ModelScene {
         _ => ModelScene {
             path: "scenes/medieval_arcade.glb",
             scale: 1.0,
-            sun: None,
-            sky: false,
             ambient: 5.0,
             ev100: 5.0,
             emissive: 2000.0,
@@ -1151,7 +1102,7 @@ fn studio_environment() -> (Image, Image) {
     const SIZE: u32 = 256;
     let mips = SIZE.ilog2() + 1;
     // Faces in parallel; each face's mips in order, as the image's layer-major data wants.
-    let started = std::time::Instant::now();
+    let started = bevy::platform::time::Instant::now();
     let face = |face: u32| {
         let mut specular = Vec::new();
         for mip in 0..mips {
