@@ -85,13 +85,13 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
   </div>
   <div>
     <div class="cmp" id="hero" style="--x:50%">
-      <img alt="BMW M3 in a studio with Bevy's bloom" src="studio-bloom.jpg">
+      <img alt="BMW M3 in a showroom under spotlights, with Bevy's bloom" src="studio-bloom.jpg">
       <img class="top" alt="The same frame with the lens flare plugin" src="studio-flare.jpg">
       <div class="rule"></div>
       <span class="tag l">Bloom</span><span class="tag r">Lens flare</span>
       <input type="range" min="0" max="100" value="50" aria-label="Split between bloom and lens flare">
     </div>
-    <p class="cap">Drag across the image. Left: Bevy's <code>Bloom::NATURAL</code>. Right: the plugin at its defaults (3-blade aperture, f/8, 512 grid). The reflection of a studio light in the rear wing is red, so its glare is red. ACES fitted tonemapping and SMAA in both.</p>
+    <p class="cap">Drag across the image. Left: Bevy's <code>Bloom::NATURAL</code>. Right: the plugin with a 6-blade aperture, f/8, 512 grid. The lamps overhead give six-point stars, and their ghosts are the hexagons over the car. ACES fitted tonemapping and SMAA in both.</p>
   </div>
 </div></header>
 
@@ -107,7 +107,7 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
   </div>
   <p class="cap" id="cmpCap"></p>
   <h3 style="margin-top:28px">In motion</h3>
-  <p>The studio scene's camera sequence, 22 seconds at 60 fps, rendered offscreen at 1280×720 with the plugin's defaults. Glare appears and fades as reflections of the studio lights move across the paint, with no popping, because nothing is tied to a light.</p>
+  <p>The showroom's camera sequence, 22 seconds at 60 fps, rendered offscreen at 1280×720 with a 6-blade aperture. Eight spotlights hang over the car, each a light and a visible lamp. When the camera looks up into them they throw stars and ghosts, and glare comes and goes on reflections in the paint, with no popping, because nothing is tied to a light.</p>
   <video src="studio-shots.mp4" controls loop muted playsinline style="width:100%;border-radius:6px;background:#000"></video>
   <p class="cap">"[FREE] BMW M3 E30" by Martin Trafas, CC-BY 4.0, from Sketchfab. The paint is replaced with red metal under a thin clear coat, so the light it reflects is red.</p>
 </div></section>
@@ -181,7 +181,7 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
 
 <section class="band" id="run"><div class="wrap">
   <h2>Running it</h2>
-  <p>The crate is <code>bevy_lens_flare</code> (private repository, not yet on crates.io), on Bevy 0.20.1. The example <code>lens_flare_eval</code> has these scenes: <code>studio</code> (the BMW), <code>neon</code>, <code>arcade</code> and <code>city</code> (downloaded Sketchfab models, CC-BY 4.0: "HW 4 Cyberpunk Sci-fi Building" by Eh, "Medieval Arcade" by dark_igorek, "Postwar City - Exterior Scene" by Aurélien Martel), and three procedural test scenes: <code>sun</code>, <code>night</code> and <code>points</code>. The models are not in the repository.</p>
+  <p>The crate is <code>bevy_lens_flare</code> (private repository, not yet on crates.io), on Bevy 0.20.1. The example <code>lens_flare_eval</code> has these scenes: <code>studio</code> (the BMW in a showroom), <code>neon</code>, <code>arcade</code> and <code>city</code> (downloaded Sketchfab models, CC-BY 4.0: "HW 4 Cyberpunk Sci-fi Building" by Eh, "Medieval Arcade" by dark_igorek, "Postwar City - Exterior Scene" by Aurélien Martel), and three procedural test scenes: <code>sun</code>, <code>night</code> and <code>points</code>. The models are not in the repository.</p>
   <pre><code>LF_PLAY=1 LF_SCENE=studio LF_ANIMATE=1 cargo run --release --example lens_flare_eval</code></pre>
   <p>The same example runs in the browser on WebGPU, with all controls in the page: effect (lens flare, Bevy bloom or none), intensity, halo, ghosts, f-number, aperture (round or 3–16 blades) and grid size. Build and serve it, then open http://127.0.0.1:8790/?scene=studio. With <code>--lan</code> the server uses HTTPS on every interface, so other machines can use WebGPU; it uses a self-signed certificate.</p>
   <pre><code>tools/build-web.sh && tools/.venv/bin/python tools/serve-web.py 8790 target-web/site</code></pre>
@@ -192,7 +192,7 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
 <script>
 {
 const scenes=[
-  {id:'studio',name:'Studio car',cap:'A BMW M3 under three small studio lights, exposure EV 14. The red glare is a light reflected in the red rear wing.'},
+  {id:'studio',name:'Showroom',cap:'A BMW M3 under eight spotlights, exposure EV 14, 6-blade aperture. The stars are the lamps; the hexagons over the car are their ghosts.'},
   {id:'sun',name:'Sun behind pillars',cap:'A low sun just off centre, Bevy\'s atmosphere, exposure EV 14. Procedural test scene.'},
   {id:'night',name:'Night street',cap:'Sixteen 200,000-nit street lamps exposed for the dark at EV 5. At the physical f/8 strength the halo veils the frame, as a real lens shooting into such lamps would. Procedural test scene.'},
   {id:'points',name:'Point sources',cap:'Five emitters from 100,000 to 10,000,000 nits and a 400-nit card, exposure EV 9.7. Used for the accuracy check.'}

@@ -267,8 +267,13 @@ fn count_frames(
 #[derive(Component)]
 struct Loading;
 
-fn lens_flare_from_env() -> LensFlare {
+/// The plugin's defaults, but for the showroom's six aperture blades, whose six-point stars
+/// suit the lamps; then any settings from the environment.
+fn lens_flare_from_env(scene: Scene) -> LensFlare {
     let mut flare = LensFlare::default();
+    if scene == Scene::Studio {
+        flare.aperture.blades = 6;
+    }
     if let Some(v) = env("LF_INTENSITY") {
         flare.intensity = v;
     }
@@ -344,7 +349,7 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
     if flag("LF_BLOOM") {
         camera.insert(Bloom::NATURAL);
     } else if !flag("LF_OFF") {
-        camera.insert(lens_flare_from_env());
+        camera.insert(lens_flare_from_env(*scene));
     }
     match *scene {
         Scene::Points => {
@@ -1211,7 +1216,11 @@ fn capture(
 }
 
 /// Applies the page's controls to the camera.
-fn apply_controls(mut commands: Commands, camera: Single<Entity, With<Camera3d>>) {
+fn apply_controls(
+    mut commands: Commands,
+    camera: Single<Entity, With<Camera3d>>,
+    scene: Res<Scene>,
+) {
     let Some(c) = CONTROLS.lock().unwrap().take() else {
         return;
     };
@@ -1219,7 +1228,7 @@ fn apply_controls(mut commands: Commands, camera: Single<Entity, With<Camera3d>>
     entity.remove::<(LensFlare, Bloom)>();
     match c.mode {
         0 => {
-            let mut flare = lens_flare_from_env();
+            let mut flare = lens_flare_from_env(*scene);
             flare.intensity = c.intensity;
             flare.halo = c.halo;
             flare.ghost_intensity = c.ghosts;
