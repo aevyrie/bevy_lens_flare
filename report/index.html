@@ -131,6 +131,18 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
   </div>
 </div></section>
 
+<section class="band" id="garage"><div class="wrap">
+  <h2>Against a dark background, the glints throw stars</h2>
+  <p>The same cars in a dark concrete building, lit by a shaft of sun through a hole in the roof, exposed for the dark at EV 11 instead of 14. Nothing else changed: the plugin is at its physical f/8 default and the glints carry the same light. With no sunlit surfaces around them, their spikes stand out: white off the windshield's glass, red off the bare metal door, and a soft red glow from the curved bodies. Bevy's bloom gives the same glints a faint haze.</p>
+  <div class="two">
+    <img src="garage-flare.jpg" alt="Two red cars in a dark garage, a white starburst on the windshield and a red one on a door panel">
+    <img src="garage-bloom.jpg" alt="The same view with Bevy's bloom: a faint glow and no spikes">
+  </div>
+  <p class="cap">Left: the plugin's physical default. Right: Bevy's <code>Bloom::NATURAL</code>.</p>
+  <video src="garage-dolly.mp4" controls loop muted playsinline style="width:100%;border-radius:6px;background:#000;margin-top:14px"></video>
+  <p class="cap">The camera drifts through the spot where the flat panels reflect the sun: the red star flares, then the white one, then both fade as the reflections leave the lens.</p>
+</div></section>
+
 <section class="band" id="strength"><div class="wrap">
   <h2>The glare's strength is set by a real lens's diffraction</h2>
   <p>The starburst is drawn about 38 times larger than a real f/8 lens's, so its spikes read at screen resolution. Far from its core, a diffraction pattern holds energy in proportion to its size: the light beyond a radius falls as 1/r, which the plugin's kernel follows to within 5% from 5 to 40 Airy radii. So the pattern is weighted by the ratio of a real lens's Airy disk (1.22 λ N over a 24 mm full-frame height) to the drawn one, and its spikes carry the same light as the real lens's. At f/8 with the defaults that is 3.1% of each pixel's light, three times the earlier hand-picked 1%. The weight halves with each halving of the f-number, and stays physical at every grid size: smaller grids draw a larger pattern and weight it less. <code>intensity</code> now scales this; 1.0 is the real lens.</p>
@@ -203,7 +215,7 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
 
 <section class="band" id="run"><div class="wrap">
   <h2>Run it</h2>
-  <p>The plugin is <code>~/code/bevy_lens_flare_plugin</code>, on Bevy 0.20.1 from crates.io. The example has a points scene, a sunlit colonnade, the colonnade with two red cars, and a night street. Keys 1–4 switch scenes (the fourth adds red cars to the sun scene), F toggles the flare, B switches to bloom, G toggles ghosts, . and , scale ghost strength, - and = change the intensity, H steps the halo, [ ] change the blade count, and R cycles the 1024, 512 and 256 grids.</p>
+  <p>The plugin is <code>~/code/bevy_lens_flare_plugin</code>, on Bevy 0.20.1 from crates.io. The example has a points scene, a sunlit colonnade, the colonnade with two red cars, a night street, and the cars in a dark garage. Keys 1–5 switch scenes (the fourth adds red cars to the sun scene, the fifth puts them in a dark garage under a shaft of sun), F toggles the flare, B switches to bloom, G toggles ghosts, . and , scale ghost strength, - and = change the intensity, H steps the halo, [ ] change the blade count, and R cycles the 1024, 512 and 256 grids.</p>
   <pre><code>cd ~/code/bevy_lens_flare_plugin && LF_PLAY=1 LF_SCENE=sun cargo run --release --example lens_flare_eval --features timing</code></pre>
   <p>The same example runs in the browser on WebGPU. Build it, serve it, then open http://127.0.0.1:8790/?scene=sun:</p>
   <pre><code>cd ~/code/bevy_lens_flare_plugin && tools/build-web.sh && tools/.venv/bin/python tools/serve-web.py 8790 target-web/site</code></pre>
