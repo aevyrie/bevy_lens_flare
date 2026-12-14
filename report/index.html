@@ -92,7 +92,7 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
       <span class="tag l">Bloom</span><span class="tag r">Lens flare</span>
       <input type="range" min="0" max="100" value="50" aria-label="Split between bloom and lens flare">
     </div>
-    <p class="cap">Drag across the image. Left: Bevy's <code>Bloom::NATURAL</code>. Right: this plugin with its defaults (intensity 0.01, halo 0.15). AgX tonemapping in both.</p>
+    <p class="cap">Drag across the image. Left: Bevy's <code>Bloom::NATURAL</code>. Right: this plugin with 1% of each pixel's light in the glare and halo 0.15, a third of the physical default below. AgX tonemapping in both.</p>
   </div>
 </div></header>
 
@@ -121,14 +121,21 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
     <h2>A sun glint off a red car flares in the glint's colour</h2>
     <p>The car scene puts the sun behind the camera, so any flare comes from reflections alone. One car has clear lacquer over red metallic paint, as real car paint does. The other is bare red metal.</p>
     <p>The lacquer reflects about 4% of the sun at every wavelength, so its glint is white: its brightest pixels sit near 200 in linear units. Bare red metal reflects about 75% of red and little else, so its glint is red and about ten times brighter, near 2,400 in the red channel and 5,000 times the scene's median. The convolution needs no special case for either: each pixel's glare carries its colour, giving a red glow around the bare metal and a white one on the lacquer.</p>
-    <p>Both glints are broad sheens rather than pinpoints. Bevy clamps specular roughness, which spreads the reflected sun over many pixels, so each glint holds only a small part of the sun disk's light. At the default intensity they give a soft glow rather than a full starburst.</p>
+    <p>The glints blow out, at hundreds of times the surrounding paint, but a starburst's spikes scale with a source's total light, not its peak. A flat windshield turned to the sun sends the camera about 1/12 of the sun disk's light, and the curved bodies far less. With the lens's real diffraction strength, their spikes are faint: the same as a real f/8 lens would show.</p>
   </div>
   <div>
-    <img src="glints.jpg" alt="Crops of two glints, flare off and at intensity 0.01 and 0.04: a red glint on bare metal above, a white glint on lacquered paint below">
-    <p class="cap">Top: bare red metal. Bottom: lacquered. Left to right: no flare, intensity 0.01, intensity 0.04.</p>
+    <img src="glints.jpg" alt="Crops of two glints, flare off and with 1% and 4% of the light in the glare: a red glint on bare metal above, a white glint on lacquered paint below">
+    <p class="cap">Top: bare red metal. Bottom: lacquered. Left to right: no flare, 1% and 4% of the light in the glare (the physical default is 3.1%).</p>
     <video src="car-dolly-i0.04.mp4" controls loop muted playsinline style="width:100%;border-radius:6px;background:#000;margin-top:14px"></video>
-    <p class="cap">The camera dollies past the cars at intensity 0.04, and the glints slide along the bodies.</p>
+    <p class="cap">The camera dollies past the cars with 4% of the light in the glare, and the glints slide along the bodies.</p>
   </div>
+</div></section>
+
+<section class="band" id="strength"><div class="wrap">
+  <h2>The glare's strength is set by a real lens's diffraction</h2>
+  <p>The starburst is drawn about 38 times larger than a real f/8 lens's, so its spikes read at screen resolution. Far from its core, a diffraction pattern holds energy in proportion to its size: the light beyond a radius falls as 1/r, which the plugin's kernel follows to within 5% from 5 to 40 Airy radii. So the pattern is weighted by the ratio of a real lens's Airy disk (1.22 λ N over a 24 mm full-frame height) to the drawn one, and its spikes carry the same light as the real lens's. At f/8 with the defaults that is 3.1% of each pixel's light, three times the earlier hand-picked 1%. The weight halves with each halving of the f-number, and stays physical at every grid size: smaller grids draw a larger pattern and weight it less. <code>intensity</code> now scales this; 1.0 is the real lens.</p>
+  <img src="physical-intensity.jpg" alt="Sun, car, night and point-light scenes with the physical f/8 glare strength, beside the old default for sun and car">
+  <p class="cap">Left column top two: the old 1% default. Others: physical f/8 strength. The sun gains clear spikes. The car glints stay faint, as they would through a real lens. The night street, with 200,000-nit lamps exposed for the dark, is strongly veiled.</p>
 </div></section>
 
 <section class="band" id="method"><div class="wrap">
@@ -159,7 +166,7 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
     <thead><tr><th>Scene</th><th>Error against full resolution</th><th>Error against grid</th><th>Energy, out ÷ in</th></tr></thead>
     <tbody id="acc"></tbody>
   </table></div>
-  <p class="cap">Error is the L1 of the luminance difference divided by the L1 of the glare term. Ghosts are off, intensity is 0.04, and the grid is 1024.</p>
+  <p class="cap">Error is the L1 of the luminance difference divided by the L1 of the glare term. Ghosts are off, 4% of the light is in the glare, and the grid is 1024.</p>
   <p>Shifting the reference by a quarter texel either way doubles the error, so the glare is not displaced. Half-float output accounts for about 0.4% of the error. The rest comes from the shader's 16-tap downsample, which only approximates an exact box filter at a 3.75× ratio, and from float32 FFT round-off across sources ten million times brighter than the grey card.</p>
   <img src="val-points-crops.jpg" alt="Four crops around a bright point: input, plugin, full-resolution reference, grid reference">
   <div class="strip"><span>Input</span><span>Plugin</span><span>Exact, full resolution</span><span>Exact, grid resolution</span></div>
@@ -172,7 +179,7 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
     <h2>Spikes need the 1024 grid; 512 is a cheaper soft glow</h2>
     <p>The grid sets how many screen pixels one glare texel covers: 3.75 at 1024, 7.5 at 512 and 15 at 256, for 1080p. A starburst spike can't be narrower than a texel or two. At 512 the spikes blur into a glow much like bloom's. At 256 the core shows the square shape of a single texel, which a smoother upsample in the composite would hide.</p>
     <img src="grids.jpg" alt="The same point source and car at the 1024, 512 and 256 grids: spikes at 1024, a soft glow at 512, a square core at 256">
-    <p class="cap">Left to right: 1024, 512 and 256 grids. Top: a 10 million nit point at intensity 0.01. Bottom: the cars.</p>
+    <p class="cap">Left to right: 1024, 512 and 256 grids. Top: a 10 million nit point with 1% of the light in the glare. Bottom: the cars.</p>
     <h3 style="margin-top:24px">Blurring ghosts on a half grid halved the cost</h3>
     <p>Each ghost blur used to be a full-size inverse FFT whose result was then averaged down to half resolution. The disk blurs have almost nothing above the half grid's Nyquist frequency. So each one now takes the low-frequency quarter of the spectrum and transforms it back at N/2. With ghosts boosted 30×, the image changes by a mean of 0.08 on a 0–255 scale.</p>
     <p>Timings use GPU timestamps at the start and end of the plugin's compute pass: the median of 120 frames at 1920×1080 on an Apple M5. The composite draw is not included. Metal has no timestamps inside encoders and none at a render pass's end, so Bevy's bloom can't be timed the same way here, and frame time isn't GPU-bound in this harness.</p>
@@ -217,7 +224,7 @@ const steps=[
   ['Forward FFT','Radix-2 FFT, one workgroup per line in shared memory. Red and green share one complex transform and blue takes another, so three channels cost two transforms.'],
   ['Glare','Multiply by the PSF spectrum, inverse FFT, and keep the image region. The PSF is symmetric, so its spectrum is real and the packed channels separate exactly.'],
   ['Ghost blurs','For each of six blur radii, multiply the low-frequency quarter of the spectrum by the aperture disk and inverse FFT at N/2. This keeps light that spills past the frame edge.'],
-  ['Composite','Output = (1 − intensity) × image + intensity × glare, plus each ghost: a scaled copy that reads the blur matching its defocus, per channel.']
+  ['Composite','Output = (1 − w) × image + w × glare, where w is the physical glare weight times intensity, plus each ghost: a scaled copy that reads the blur matching its defocus, per channel.']
 ];
 const acc=[['Point sources','3.3%','3.0%','0.999'],['Sunlit colonnade','3.2%','3.6%','0.999']];
 const bars=[['512 grid, full-size blurs',2.42,0],['512 grid, half-grid blurs',1.25,1],['1024 grid, full-size blurs',7.13,0],['1024 grid, half-grid blurs',3.4,1]];
@@ -227,7 +234,7 @@ const limits=[
   'Ghosts use paraxial optics, so their size and position are first-order. Aperture clipping by other elements (vignetting of ghosts) and aberrations are not modelled. An exact trace with rayoptics would show how far the positions drift.',
   'Physical ghost strength from a coated lens is faint. ghost_intensity scales it for artistic use.',
   'Bevy\'s bloom could not be timed on Metal, so the cost against bloom is still open. A Vulkan or DX12 run with RenderDiagnosticsPlugin would give both numbers.',
-  'With very bright sources, the power-law halo veils the whole frame. The night street, with 200,000-nit lamps at EV 5, is hazy even at intensity 0.005. The defaults (intensity 0.01, halo 0.15) suit daylight and are strong at night.'
+  'With very bright sources, the power-law halo veils the whole frame. The night street, with 200,000-nit lamps at EV 5, is hazy even with 0.5% of the light in the glare. At the physical strength it is strongly veiled, as a real lens shooting into such lamps would be.'
 ];
 document.getElementById('steps').innerHTML=steps.map(([h,p])=>`<div><h3>${h}</h3><p>${p}</p></div>`).join('');
 document.getElementById('acc').innerHTML=acc.map(r=>`<tr>${r.map((c,i)=>`<td${i?' class="n"':''}>${c}</td>`).join('')}</tr>`).join('');

@@ -15,7 +15,8 @@
 //    at half resolution: the disk has next to nothing above the half grid's Nyquist frequency.
 //    `extract_blur` copies it into one layer of a texture array.
 // 5. `composite` (fragment): the full resolution image keeps `1 - intensity` of its light and
-//    gets the glare and every ghost added.
+//    gets the glare and every ghost added. `intensity` here is the glare's share of the light,
+//    set from the lens's diffraction.
 //
 // Each FFT is one workgroup per line, held in workgroup memory, transformed with radix-2
 // Cooley-Tukey butterflies after a bit-reversed load.

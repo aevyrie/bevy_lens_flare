@@ -242,13 +242,20 @@ pub struct Kernels {
     pub psf: Vec<[f32; 3]>,
 }
 
+/// The radius of the diffraction pattern's central disk, in texels of an `n` by `n` grid, for a
+/// requested radius. The pupil fills at most half the grid, so its far field is sampled without
+/// aliasing, which sets a minimum of 2.44 texels. The first dark ring of a circular aperture is
+/// at 1.22 n / diameter texels.
+pub fn effective_airy_radius(airy_radius: f32, n: usize) -> f32 {
+    let diameter = (1.22 * n as f32 / airy_radius.max(1.0)).min(n as f32 * 0.5);
+    1.22 * n as f32 / diameter
+}
+
 /// Computes the glare kernel for an `n` by `n` FFT grid.
 pub fn glare_kernel(settings: &GlareSettings, n: usize) -> Kernels {
     let mut planner = FftPlanner::new();
 
-    // The pupil fills at most half the grid, so its far field is sampled without aliasing. The
-    // first dark ring of a circular aperture is at 1.22 n / diameter samples.
-    let diameter = (1.22 * n as f32 / settings.airy_radius.max(1.0)).min(n as f32 * 0.5);
+    let diameter = 1.22 * n as f32 / effective_airy_radius(settings.airy_radius, n);
     let radius = diameter * 0.5;
     let dust = Dust::new(settings.aperture.dust);
     let scratch_width = 0.0015 + 1.0 / radius;

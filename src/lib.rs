@@ -101,7 +101,11 @@ const LAYER_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 #[reflect(Component, Default, Clone)]
 #[require(Hdr)]
 pub struct LensFlare {
-    /// The fraction of each pixel's light spread into glare, from `0.0` to `1.0`.
+    /// The glare's strength. At `1.0`, the starburst's spikes carry as much light as a real lens's
+    /// diffraction at [`f_number`](Self::f_number), on a full-frame sensor (24 mm tall). The
+    /// starburst is drawn larger than a real one ([`starburst_size`](Self::starburst_size)), so
+    /// this sets the share of each pixel's light that goes into it to match: about 3% at f/8
+    /// with the defaults. Values above `1.0` are stronger than a real lens.
     pub intensity: f32,
     /// The shape of the iris, which shapes the starburst and the ghosts.
     pub aperture: Aperture,
@@ -113,7 +117,8 @@ pub struct LensFlare {
     /// The fraction of the glare that is a smooth halo, from scattering in the glass, rather
     /// than the diffraction starburst.
     pub halo: f32,
-    /// The lens's f-number. A smaller f-number makes larger, dimmer ghosts.
+    /// The lens's f-number. A smaller f-number makes larger, dimmer ghosts and weaker
+    /// diffraction spikes.
     pub f_number: f32,
     /// The lens whose internal reflections make the ghosts.
     pub lens: LensDesign,
@@ -128,7 +133,7 @@ pub struct LensFlare {
 impl Default for LensFlare {
     fn default() -> Self {
         Self {
-            intensity: 0.01,
+            intensity: 1.0,
             aperture: Aperture::default(),
             starburst_size: 0.004,
             halo: 0.15,
@@ -293,6 +298,23 @@ fn glare_settings(settings: &LensFlare, region: UVec2) -> psf::GlareSettings {
         halo: settings.halo,
         halo_falloff: 2.5,
     }
+}
+
+/// The airy radius of a real lens at `f_number`, as a fraction of the height of a full-frame
+/// sensor: 1.22 λ N / 24 mm, at 550 nm.
+fn real_airy_fraction(f_number: f32) -> f32 {
+    1.22 * 550e-9 * f_number / 0.024
+}
+
+/// The share of each pixel's light that goes into the glare. Far from its core, a diffraction
+/// pattern holds energy in proportion to its size, so a pattern drawn `k` times larger than a real
+/// lens's is weighted by `1 / k` to put the same light into its spikes. The halo is extra, on top
+/// of the diffraction.
+fn glare_fraction(settings: &LensFlare, n: u32, region: UVec2) -> f32 {
+    let airy = psf::effective_airy_radius(settings.starburst_size * region.y as f32, n as usize);
+    let drawn = airy / region.y as f32;
+    let diffraction = real_airy_fraction(settings.f_number.max(0.5)) / drawn;
+    (settings.intensity.max(0.0) * diffraction / (1.0 - settings.halo.clamp(0.0, 0.9))).min(1.0)
 }
 
 fn fft_size(settings: &LensFlare) -> u32 {
@@ -674,7 +696,7 @@ pub fn lens_flare(
         region: kernels.key.region,
         bin_count,
         ghost_count: kernels.ghosts.len().min(MAX_GHOSTS) as u32,
-        intensity: settings.intensity.clamp(0.0, 1.0),
+        intensity: glare_fraction(settings, n, kernels.key.region),
         grid: n,
         ..default()
     };
@@ -847,9 +869,35 @@ pub fn lens_flare(
 mod tests {
     use super::*;
 
-    /// Writes the default glare PSF (or with `LF_ROUNDNESS` and `LF_HALO` set) for a 1920 x 1080 view, for checking the convolution against a
-    /// reference: `out/psf-<n>.f32` holds `n`, the image region's width and height as
-    /// little-endian u32, then `n * n` RGB f32 texels with the PSF's centre at texel 0.
+    /// At f/8 the default glare matches real diffraction with about 3% of the light, whatever the
+    /// grid size, and halves with the f-number.
+    #[test]
+    fn glare_fraction_follows_the_lens() {
+        let size = UVec2::new(1920, 1080);
+        for n in [256, 512, 1024] {
+            let mut settings = LensFlare {
+                resolution: n,
+                ..default()
+            };
+            let region = image_region(n, size);
+            let airy =
+                psf::effective_airy_radius(settings.starburst_size * region.y as f32, n as usize);
+            let at_f8 = glare_fraction(&settings, n, region);
+            // Spike energy beyond a radius scales with the pattern's size times its weight.
+            let matched = at_f8 * (1.0 - settings.halo) * airy / region.y as f32;
+            assert!((matched / real_airy_fraction(8.0) - 1.0).abs() < 1e-4);
+            settings.f_number = 4.0;
+            assert!((glare_fraction(&settings, n, region) / at_f8 - 0.5).abs() < 1e-4);
+        }
+        let region = image_region(1024, size);
+        let at_f8 = glare_fraction(&LensFlare::default(), 1024, region);
+        assert!((0.02..0.04).contains(&at_f8), "{at_f8}");
+    }
+
+    /// Writes the default glare PSF (or with `LF_ROUNDNESS` and `LF_HALO` set) for a 1920 x 1080
+    /// view, for checking the convolution against a reference: `out/psf-<n>.f32` holds `n`, the
+    /// image region's width and height as little-endian u32, then `n * n` RGB f32 texels with the
+    /// PSF's centre at texel 0.
     #[test]
     #[ignore]
     fn dump_psf() {
