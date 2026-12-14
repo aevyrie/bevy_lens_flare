@@ -35,7 +35,7 @@ pub struct Aperture {
 impl Default for Aperture {
     fn default() -> Self {
         Self {
-            blades: 7,
+            blades: 3,
             rotation: 0.0,
             roundness: 0.1,
             dust: 0.2,

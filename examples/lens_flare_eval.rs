@@ -3,17 +3,21 @@
 //! Scenes (`LF_SCENE`): `points` (HDR point sources on black, for measuring the convolution),
 //! `sun` (a low sun through an earth atmosphere, behind pillars), `night` (a street of lamps),
 //! `car` (the sun scene with two red cars: one lacquered, one bare metal), `garage` (the cars in
-//! a dark building, lit by a shaft of sun through the roof, exposed for the dark), `studio` (a
-//! Porsche 911 under studio strip lights; `LF_ANIMATE=1` plays a sequence of camera shots). The
-//! studio needs `assets/scenes/free_1975_porsche_911_930_turbo.glb`, "FREE 1975 Porsche 911 (930)
-//! Turbo" by Lionsharp Studios (CC-BY 4.0), from Sketchfab. `LF_ANIMATE=1` moves
-//! the point sources, or moves the camera past the pillars or the cars.
+//! a dark building, lit by a shaft of sun through the roof), `studio` (a BMW M3 under studio
+//! lights; `LF_ANIMATE=1` plays a sequence of camera shots), `city` (a ruined street with a low
+//! sun), `neon` (a neon-signed building at night), `arcade` (a tavern lit by fire and lamps).
+//! `LF_ANIMATE=1` moves the point sources, or moves the camera.
 //!
-//! - `LF_PLAY=1`: interactive, in a window. The web build is always interactive, and takes its
-//!   scene from the page's `?scene=`. Keys: 1-6 scenes, F lens flare on/off, B Bevy's bloom
-//!   instead, G ghosts on/off, . , ghost strength x3 / ÷3, - = intensity, H halo, [ ] blade count,
-//!   R cycle the 1024/512/256 grid, mouse + WASD to fly
-//!   (hold the left button to look).
+//! The downloaded scenes are under `assets/scenes/` (not in the repository), from Sketchfab, all
+//! CC-BY 4.0: "[FREE] BMW M3 E30" by Martin Trafas, "Postwar City - Exterior
+//! Scene" by Aurélien Martel, "HW 4 Cyberpunk Sci-fi Building" by Eh, "Medieval Arcade" by
+//! dark_igorek. The city's materials are converted from specular-glossiness with
+//! `tools/specgloss_to_metalrough.py`.
+//!
+//! - `LF_PLAY=1`: interactive, in a window: drag with the left button to look, WASD to fly, Q E
+//!   down and up, Shift faster, scroll to change speed. The web build is always interactive,
+//!   takes its scene from the page's `?scene=`, and takes its settings from the page's controls
+//!   through [`set_controls`].
 //! - Otherwise renders offscreen and saves `out/<tag>-fNNN.png` at the frames in `LF_SHOTS`
 //!   (comma separated, ranges like `60-90`), then exits. `LF_TAG` names the files.
 //! - `LF_HDR=1`: saves the linear image before tonemapping as raw half floats
@@ -27,8 +31,8 @@
 
 use bevy::{
     camera::{Exposure, RenderTarget},
-    camera_controller::free_camera::{FreeCamera, FreeCameraPlugin},
     core_pipeline::tonemapping::Tonemapping,
+    input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll},
     light::{
         Atmosphere, AtmosphereEnvironmentMapLight, GeneratedEnvironmentMapLight, SunDisk,
         atmosphere::ScatteringMedium, light_consts::lux,
@@ -51,6 +55,9 @@ enum Scene {
     Car,
     Garage,
     Studio,
+    City,
+    Neon,
+    Arcade,
 }
 
 impl Scene {
@@ -61,6 +68,10 @@ impl Scene {
             "car" => Scene::Car,
             "garage" => Scene::Garage,
             "studio" => Scene::Studio,
+            "city" => Scene::City,
+            "neon" => Scene::Neon,
+            "arcade" => Scene::Arcade,
+
             _ => Scene::Sun,
         }
     }
@@ -72,6 +83,9 @@ impl Scene {
             Scene::Car => "car",
             Scene::Garage => "garage",
             Scene::Studio => "studio",
+            Scene::City => "city",
+            Scene::Neon => "neon",
+            Scene::Arcade => "arcade",
         }
     }
 }
@@ -84,15 +98,60 @@ fn flag(key: &str) -> bool {
     std::env::var(key).is_ok_and(|v| !v.is_empty() && v != "0")
 }
 
-/// The web page picks the scene with `?scene=<name>`, and switching scenes reloads the page.
+/// The web page picks the scene with `?scene=<name>`; switching scenes reloads the page.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = "
 export function scene_query() { return new URLSearchParams(location.search).get('scene') || ''; }
-export function load_scene(name) { location.search = '?scene=' + name; }
 ")]
 extern "C" {
     fn scene_query() -> String;
-    fn load_scene(name: &str);
+}
+
+/// What the web page's controls ask for: see [`set_controls`].
+#[derive(Clone, Copy)]
+struct Controls {
+    /// 0: lens flare, 1: Bevy's bloom, 2: neither.
+    mode: u32,
+    intensity: f32,
+    halo: f32,
+    ghosts: f32,
+    /// Fewer than 3 is a round aperture.
+    blades: u32,
+    f_number: f32,
+    resolution: u32,
+}
+
+/// The page's latest controls, not yet applied.
+static CONTROLS: std::sync::Mutex<Option<Controls>> = std::sync::Mutex::new(None);
+/// The smoothed frame time, in milliseconds, for the page to show.
+static FRAME_MS: std::sync::Mutex<f64> = std::sync::Mutex::new(0.0);
+
+/// Called by the page whenever a control changes.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn set_controls(
+    mode: u32,
+    intensity: f32,
+    halo: f32,
+    ghosts: f32,
+    blades: u32,
+    f_number: f32,
+    resolution: u32,
+) {
+    *CONTROLS.lock().unwrap() = Some(Controls {
+        mode,
+        intensity,
+        halo,
+        ghosts,
+        blades,
+        f_number,
+        resolution,
+    });
+}
+
+/// Polled by the page.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn frame_ms() -> f64 {
+    *FRAME_MS.lock().unwrap()
 }
 
 fn main() {
@@ -159,18 +218,16 @@ fn main() {
         LensFlarePlugin {
             shader_path: (!web).then(|| "lens_flare.wesl".into()),
         },
-        FreeCameraPlugin,
     ))
     .insert_resource(scene)
     .insert_resource(ClearColor(Color::BLACK))
     .insert_resource(GlobalAmbientLight::NONE)
     .insert_resource(Frame::default())
     .add_systems(Startup, (setup_camera, setup_scene).chain())
-    .add_systems(Update, (count_frames, animate));
+    .add_systems(Update, (count_frames, animate, scale_emissive, polish_car));
     if play {
         app.add_plugins(bevy::diagnostic::FrameTimeDiagnosticsPlugin::default())
-            .add_systems(Startup, spawn_hud)
-            .add_systems(Update, (controls, update_hud));
+            .add_systems(Update, (apply_controls, report_frame_time, fly));
     } else {
         app.add_systems(Update, capture);
     }
@@ -277,7 +334,7 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
         if hdr {
             Tonemapping::None
         } else {
-            Tonemapping::AgX
+            Tonemapping::AcesFitted
         },
         Projection::Perspective(PerspectiveProjection {
             fov: 40f32.to_radians(),
@@ -285,6 +342,12 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
         }),
         Msaa::Off,
     ));
+    // SMAA, after tonemapping. Not Bevy's TAA: it averages frames in a compressed space
+    // (x / (1 + x)), which squashes a glint far above white to about 1, so the glints would lose
+    // the light that flares. The point sources are measured, so they are left exact.
+    if *scene != Scene::Points {
+        camera.insert(bevy::anti_alias::smaa::Smaa::default());
+    }
     if flag("LF_BLOOM") {
         camera.insert(Bloom::NATURAL);
     } else if !flag("LF_OFF") {
@@ -313,11 +376,21 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
         Scene::Garage => {
             camera.insert((car_camera(0.0), Exposure { ev100: 11.0 }));
         }
+        Scene::City | Scene::Neon | Scene::Arcade => {
+            let model = model_scene(*scene);
+            camera.insert((model_camera(&model, 0.0), Exposure { ev100: model.ev100 }));
+            if model.sky {
+                camera.insert((
+                    AtmosphereSettings::default(),
+                    AtmosphereEnvironmentMapLight::default(),
+                ));
+            }
+        }
         Scene::Studio => {
-            let cubemap = images.add(studio_cubemap(256));
+            let cubemap = images.add(studio_cubemap(512));
             camera.insert((
                 studio_camera(0.0),
-                Exposure { ev100: 11.0 },
+                Exposure { ev100: 14.0 },
                 GeneratedEnvironmentMapLight {
                     environment_map: cubemap,
                     intensity: STUDIO_RADIANCE,
@@ -335,7 +408,7 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
     }
     // Interactive (and always on the web): render to the window and fly.
     if cfg!(target_arch = "wasm32") || flag("LF_PLAY") {
-        camera.insert(FreeCamera::default());
+        camera.insert(Fly::default());
         return;
     }
     let (w, h) = std::env::var("LF_SIZE")
@@ -359,6 +432,80 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
     }
     camera.insert(RenderTarget::Image(target.clone().into()));
     commands.insert_resource(Offscreen(target, shot_list()));
+}
+
+/// A smooth fly camera: looking and moving ease toward the input rather than snapping.
+#[derive(Component)]
+struct Fly {
+    /// The view's yaw and pitch, and the yaw and pitch it eases toward, in radians; `None` until
+    /// read from the transform.
+    look: Option<(Vec2, Vec2)>,
+    velocity: Vec3,
+    /// Metres per second at walking pace.
+    speed: f32,
+}
+
+impl Default for Fly {
+    fn default() -> Self {
+        Self {
+            look: None,
+            velocity: Vec3::ZERO,
+            speed: 3.0,
+        }
+    }
+}
+
+fn fly(
+    time: Res<Time>,
+    keys: Res<ButtonInput<KeyCode>>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    motion: Res<AccumulatedMouseMotion>,
+    scroll: Res<AccumulatedMouseScroll>,
+    mut cameras: Query<(&mut Transform, &mut Fly)>,
+) {
+    let dt = time.delta_secs();
+    for (mut transform, mut fly) in &mut cameras {
+        let (mut current, mut target) = fly.look.unwrap_or_else(|| {
+            let (yaw, pitch, _) = transform.rotation.to_euler(EulerRot::YXZ);
+            (Vec2::new(yaw, pitch), Vec2::new(yaw, pitch))
+        });
+        if buttons.pressed(MouseButton::Left) {
+            target -= motion.delta * 0.003;
+            target.y = target.y.clamp(-1.5, 1.5);
+        }
+        // Ease toward the target: most of the way in about a tenth of a second.
+        current = current.lerp(target, 1.0 - (-dt * 18.0).exp());
+        fly.look = Some((current, target));
+        transform.rotation = Quat::from_euler(EulerRot::YXZ, current.x, current.y, 0.0);
+
+        fly.speed = (fly.speed * (scroll.delta.y * 0.1).exp()).clamp(0.1, 100.0);
+        let mut input = Vec3::ZERO;
+        for (key, dir) in [
+            (KeyCode::KeyW, Vec3::NEG_Z),
+            (KeyCode::KeyS, Vec3::Z),
+            (KeyCode::KeyA, Vec3::NEG_X),
+            (KeyCode::KeyD, Vec3::X),
+        ] {
+            if keys.pressed(key) {
+                input += dir;
+            }
+        }
+        let mut wanted = transform.rotation * input.normalize_or_zero();
+        for (key, dir) in [(KeyCode::KeyE, Vec3::Y), (KeyCode::KeyQ, Vec3::NEG_Y)] {
+            if keys.pressed(key) {
+                wanted += dir;
+            }
+        }
+        let fast = if keys.pressed(KeyCode::ShiftLeft) {
+            4.0
+        } else {
+            1.0
+        };
+        let wanted = wanted * fly.speed * fast;
+        let accelerate = 1.0 - (-dt * 6.0).exp();
+        fly.velocity = fly.velocity.lerp(wanted, accelerate);
+        transform.translation += fly.velocity * dt;
+    }
 }
 
 /// Marks lights that move, with their phase.
@@ -490,30 +637,40 @@ fn setup_scene(
         Scene::Studio => {
             commands.spawn((
                 WorldAssetRoot(
-                    asset_server.load(
-                        GltfAssetLabel::Scene(0)
-                            .from_asset("scenes/free_1975_porsche_911_930_turbo.glb"),
-                    ),
+                    asset_server
+                        .load(GltfAssetLabel::Scene(0).from_asset("scenes/free_bmw_m3_e30.glb")),
                 ),
-                // The model is about 1.4 times a real 911's length.
-                Transform::from_scale(Vec3::splat(0.7)),
                 Loading,
             ));
-            // A dark, glossy floor, which mirrors the car and the strip lights.
+            // A near-black matte floor. Any gloss on it mirrors the strip lights, which washes it
+            // grey.
             commands.spawn((
                 Mesh3d(meshes.add(Plane3d::default().mesh().size(60.0, 60.0))),
                 MeshMaterial3d(materials.add(StandardMaterial {
-                    base_color: Color::srgb(0.02, 0.02, 0.022),
-                    perceptual_roughness: 0.45,
+                    base_color: Color::srgb(0.004, 0.004, 0.0045),
+                    perceptual_roughness: 0.8,
+                    reflectance: 0.0,
                     ..default()
                 })),
             ));
-            // A small, hard spot high to the front left, aimed at the car, for sharp glints on
-            // the chrome and paint.
+            // Small, hard lights, whose sharp highlights on the clear coat and chrome are the
+            // glints that flare. A spot high to the front left, aimed at the car, casts its
+            // shadow; three bare bulbs around it don't.
+            for (x, y, z) in [(-3.0, 3.5, -3.0), (3.5, 2.5, -4.5), (1.0, 4.5, 5.0)] {
+                commands.spawn((
+                    PointLight {
+                        intensity: 1.0e8,
+                        radius: 0.01,
+                        range: 60.0,
+                        ..default()
+                    },
+                    Transform::from_xyz(x, y, z),
+                ));
+            }
             commands.spawn((
                 SpotLight {
-                    intensity: 2.0e6,
-                    radius: 0.02,
+                    intensity: 1.0e7,
+                    radius: 0.01,
                     range: 60.0,
                     outer_angle: 0.35,
                     inner_angle: 0.25,
@@ -521,6 +678,35 @@ fn setup_scene(
                     ..default()
                 },
                 Transform::from_xyz(-5.0, 6.0, 7.0).looking_at(Vec3::new(0.0, 0.6, 0.0), Vec3::Y),
+            ));
+        }
+        Scene::City | Scene::Neon | Scene::Arcade => {
+            let model = model_scene(*scene);
+            if let Some(sun) = model.sun {
+                commands.spawn((
+                    DirectionalLight {
+                        illuminance: lux::RAW_SUNLIGHT,
+                        shadow_maps_enabled: true,
+                        ..default()
+                    },
+                    Transform::default().looking_to(vec3_env("LF_SUN").unwrap_or(sun), Vec3::Y),
+                    SunDisk::EARTH,
+                ));
+            }
+            if model.sky {
+                commands.spawn(Atmosphere::earth(
+                    media.add(ScatteringMedium::earth(256, 256)),
+                ));
+            }
+            commands.insert_resource(GlobalAmbientLight {
+                brightness: model.ambient,
+                ..default()
+            });
+            commands.insert_resource(EmissiveScale(model.emissive));
+            commands.spawn((
+                WorldAssetRoot(asset_server.load(GltfAssetLabel::Scene(0).from_asset(model.path))),
+                Transform::from_scale(Vec3::splat(model.scale)),
+                Loading,
             ));
         }
         Scene::Garage => {
@@ -629,6 +815,12 @@ fn animate(
                 *transform = car_camera(0.4 * (t - 2.5));
             }
         }
+        Scene::City | Scene::Neon | Scene::Arcade => {
+            let model = model_scene(*scene);
+            for mut transform in &mut cameras {
+                *transform = model_camera(&model, t);
+            }
+        }
         Scene::Sun => {
             for mut transform in &mut cameras {
                 *transform = sun_camera(t);
@@ -694,9 +886,145 @@ fn spawn_garage(
     }
 }
 
+/// A scene built around a downloaded model (see the crate docs for sources and credits).
+struct ModelScene {
+    /// Under `assets/`.
+    path: &'static str,
+    scale: f32,
+    /// Sunlight direction, if the scene has a sun.
+    sun: Option<Vec3>,
+    /// An earth atmosphere for the sky.
+    sky: bool,
+    ambient: f32,
+    ev100: f32,
+    /// Multiplies the model's emissive colours, which are authored for display (at most 1), to
+    /// lamp brightness in cd/m².
+    emissive: f32,
+    /// The camera dollies from the first pose to the second and back, over `period` seconds.
+    from: (Vec3, Vec3),
+    to: (Vec3, Vec3),
+    period: f32,
+}
+
+fn model_scene(scene: Scene) -> ModelScene {
+    match scene {
+        // A ruined street with the sun low between the buildings.
+        Scene::City => ModelScene {
+            path: "scenes/postwar_city_-_exterior_scene.mr.glb",
+            scale: 1.0,
+            sun: Some(Vec3::new(0.3, -0.12, 1.0)),
+            sky: true,
+            ambient: 0.0,
+            ev100: 14.0,
+            emissive: 1.0,
+            from: (Vec3::new(0.0, -12.0, 20.0), Vec3::new(0.0, -10.0, -30.0)),
+            to: (Vec3::new(6.0, -12.0, 20.0), Vec3::new(4.0, -10.0, -30.0)),
+            period: 16.0,
+        },
+        // A neon-signed building at night.
+        Scene::Neon => ModelScene {
+            path: "scenes/hw_4_cyberpunk_sci-fi_building.glb",
+            scale: 1.0,
+            sun: None,
+            sky: false,
+            ambient: 5.0,
+            ev100: 4.0,
+            emissive: 3000.0,
+            from: (Vec3::new(-6.0, 4.0, 12.0), Vec3::new(0.0, 4.5, 0.0)),
+            to: (Vec3::new(6.0, 4.0, 12.0), Vec3::new(0.0, 4.5, 0.0)),
+            period: 16.0,
+        },
+        // A tavern arcade lit by its fire, lamps and stained glass.
+        _ => ModelScene {
+            path: "scenes/medieval_arcade.glb",
+            scale: 1.0,
+            sun: None,
+            sky: false,
+            ambient: 5.0,
+            ev100: 5.0,
+            emissive: 2000.0,
+            from: (Vec3::new(4.0, 2.5, 6.0), Vec3::new(-1.0, 1.5, 0.0)),
+            to: (Vec3::new(-1.0, 2.5, 7.0), Vec3::new(-2.0, 1.5, 0.0)),
+            period: 16.0,
+        },
+    }
+}
+
+/// Readies the studio's car for a beauty shot: glossy red metallic paint under a thin clear
+/// coat. The metal's glints are red and reflect about half the light, against the clear coat's
+/// 4%, so when they are sharp they outshine the coat's white ones and the stars are red.
+fn polish_car(
+    parts: Query<
+        (
+            &bevy::gltf::GltfMaterialName,
+            &MeshMaterial3d<StandardMaterial>,
+        ),
+        Added<bevy::gltf::GltfMaterialName>,
+    >,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    scene: Res<Scene>,
+) {
+    if *scene != Scene::Studio {
+        return;
+    }
+    for (name, material) in &parts {
+        if name.0 == "BMW_E30_M3_PAINT"
+            && let Some(mut paint) = materials.get_mut(&material.0)
+        {
+            paint.base_color = Color::linear_rgb(0.55, 0.018, 0.012);
+            paint.perceptual_roughness = 0.12;
+            paint.metallic = 1.0;
+            paint.metallic_roughness_texture = None;
+            paint.clearcoat = 0.25;
+            paint.clearcoat_perceptual_roughness = 0.05;
+        }
+    }
+}
+
+/// Multiplies loaded models' emissive colours: see [`ModelScene::emissive`].
+#[derive(Resource)]
+struct EmissiveScale(f32);
+
+/// Applies [`EmissiveScale`] to every material once its model has loaded.
+fn scale_emissive(
+    scale: Option<Res<EmissiveScale>>,
+    frame: Res<Frame>,
+    mut materials: ResMut<Assets<StandardMaterial>>,
+    mut done: Local<bool>,
+) {
+    let Some(scale) = scale else { return };
+    if *done || frame.loaded.is_none() {
+        return;
+    }
+    *done = true;
+    for (_, material) in materials.iter_mut() {
+        material.emissive = material.emissive * scale.0;
+    }
+}
+
+/// A vector from an environment variable, as `x,y,z`.
+fn vec3_env(key: &str) -> Option<Vec3> {
+    let v: Vec<f32> = std::env::var(key)
+        .ok()?
+        .split(',')
+        .map(|x| x.trim().parse().ok())
+        .collect::<Option<_>>()?;
+    (v.len() == 3).then(|| Vec3::new(v[0], v[1], v[2]))
+}
+
+/// A model scene's camera at `t` seconds. `LF_CAM=x,y,z` and `LF_LOOK=x,y,z` override it.
+fn model_camera(model: &ModelScene, t: f32) -> Transform {
+    let phase = 0.5 - 0.5 * (std::f32::consts::TAU * t / model.period).cos();
+    let from = vec3_env("LF_CAM").unwrap_or(model.from.0.lerp(model.to.0, phase));
+    let at = vec3_env("LF_LOOK").unwrap_or(model.from.1.lerp(model.to.1, phase));
+    Transform::from_translation(from).looking_at(at, Vec3::Y)
+}
+
 /// The studio environment's radiance scale, in cd/m², for a cubemap value of 1: the strip
-/// lights' brightness.
-const STUDIO_RADIANCE: f32 = 20_000.0;
+/// lights' brightness, about 90 times the exposure's white. The car's metallic paint has no
+/// diffuse light, so it shows only these reflections: bright lines running over its curves,
+/// against a black studio.
+const STUDIO_RADIANCE: f32 = 600_000.0;
 
 /// A black studio with softboxes, as a cubemap of `size` texels a side: two long strips overhead
 /// along the car, a tall strip to its right, and a wide, dimmer box to its left. Their
@@ -705,25 +1033,30 @@ fn studio_cubemap(size: u32) -> Image {
     use bevy::render::render_resource::{
         Extent3d, TextureDimension, TextureViewDescriptor, TextureViewDimension,
     };
+    // Soft edges, so that the filtered cubemap doesn't alias.
+    let smooth = |a: f32, b: f32, x: f32| {
+        let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
+        t * t * (3.0 - 2.0 * t)
+    };
     let radiance = |d: Vec3| -> f32 {
-        let mut value = if d.y < 0.0 { 0.0008 } else { 0.0003 };
+        let mut value = if d.y < 0.0 { 0.0002 } else { 0.0001 };
         if d.y > 0.05 {
             let p = Vec2::new(d.x, d.z) / d.y;
-            if ((p.x - 0.45).abs() < 0.07 || (p.x + 0.45).abs() < 0.07) && p.y.abs() < 1.6 {
-                value = 1.0;
-            }
+            let strip = |x: f32| 1.0 - smooth(0.05, 0.08, x.abs());
+            value += (strip(p.x - 0.45) + strip(p.x + 0.45)) * (1.0 - smooth(1.4, 1.7, p.y.abs()));
         }
         if d.x > 0.05 {
             let q = Vec2::new(d.z, d.y) / d.x;
-            if (q.x + 0.3).abs() < 0.05 && q.y > -0.1 && q.y < 1.2 {
-                value = 1.0;
-            }
+            value += (1.0 - smooth(0.035, 0.06, (q.x + 0.3).abs()))
+                * smooth(-0.15, -0.05, q.y)
+                * (1.0 - smooth(1.1, 1.25, q.y));
         }
         if d.x < -0.05 {
             let q = Vec2::new(d.z, d.y) / -d.x;
-            if q.x.abs() < 0.5 && q.y > 0.35 && q.y < 0.8 {
-                value = 0.25;
-            }
+            value += 0.25
+                * (1.0 - smooth(0.45, 0.55, q.x.abs()))
+                * smooth(0.3, 0.4, q.y)
+                * (1.0 - smooth(0.75, 0.85, q.y));
         }
         value
     };
@@ -940,157 +1273,36 @@ fn capture(
     }
 }
 
-fn controls(
-    keys: Res<ButtonInput<KeyCode>>,
-    mut commands: Commands,
-    camera: Single<(Entity, Option<&mut LensFlare>, Has<Bloom>), With<Camera3d>>,
-    mut stash: Local<Option<LensFlare>>,
-    mut ghost_stash: Local<Option<f32>>,
-    #[cfg_attr(target_arch = "wasm32", allow(unused_mut, unused_variables))]
-    mut exit: MessageWriter<AppExit>,
-    scene: Res<Scene>,
-) {
-    let (entity, flare, has_bloom) = camera.into_inner();
-    for (key, next) in [
-        (KeyCode::Digit1, Scene::Points),
-        (KeyCode::Digit2, Scene::Sun),
-        (KeyCode::Digit3, Scene::Night),
-        (KeyCode::Digit4, Scene::Car),
-        (KeyCode::Digit5, Scene::Garage),
-        (KeyCode::Digit6, Scene::Studio),
-    ] {
-        if keys.just_pressed(key) && next != *scene {
-            // Relaunch with the other scene: scenes set up lights and the atmosphere globally.
-            #[cfg(target_arch = "wasm32")]
-            load_scene(next.name());
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                let exe = std::env::current_exe().unwrap();
-                let _ = std::process::Command::new(exe)
-                    .env("LF_SCENE", next.name())
-                    .spawn();
-                exit.write(AppExit::Success);
-            }
-            return;
-        }
-    }
-    if keys.just_pressed(KeyCode::KeyF) {
-        match &flare {
-            Some(f) => {
-                *stash = Some(LensFlare::clone(f));
-                commands.entity(entity).remove::<LensFlare>();
-            }
-            None => {
-                commands
-                    .entity(entity)
-                    .remove::<Bloom>()
-                    .insert(stash.take().unwrap_or_else(lens_flare_from_env));
-            }
-        }
-    }
-    if keys.just_pressed(KeyCode::KeyB) {
-        if has_bloom {
-            commands.entity(entity).remove::<Bloom>();
-        } else {
-            if let Some(f) = &flare {
-                *stash = Some(LensFlare::clone(f));
-            }
-            commands
-                .entity(entity)
-                .remove::<LensFlare>()
-                .insert(Bloom::NATURAL);
-        }
-    }
-    let Some(mut flare) = flare else { return };
-    if keys.just_pressed(KeyCode::KeyG) {
-        match ghost_stash.take() {
-            Some(g) => flare.ghost_intensity = g,
-            None => {
-                *ghost_stash = Some(flare.ghost_intensity);
-                flare.ghost_intensity = 0.0;
-            }
-        }
-    }
-    if keys.just_pressed(KeyCode::BracketRight) {
-        flare.aperture.blades = (flare.aperture.blades + 1).min(16);
-    }
-    if keys.just_pressed(KeyCode::BracketLeft) {
-        flare.aperture.blades = flare.aperture.blades.saturating_sub(1).max(3);
-    }
-    if keys.just_pressed(KeyCode::KeyR) {
-        flare.resolution = match flare.resolution {
-            1024.. => 512,
-            512.. => 256,
-            _ => 1024,
-        };
-    }
-    if keys.just_pressed(KeyCode::Equal) {
-        flare.intensity *= 1.5;
-    }
-    if keys.just_pressed(KeyCode::Minus) {
-        flare.intensity /= 1.5;
-    }
-    if keys.just_pressed(KeyCode::KeyH) {
-        flare.halo = match flare.halo {
-            h if h < 0.2 => 0.3,
-            h if h < 0.4 => 0.5,
-            _ => 0.15,
-        };
-    }
-    if keys.just_pressed(KeyCode::Period) {
-        flare.ghost_intensity = (flare.ghost_intensity * 3.0).max(1.0);
-    }
-    if keys.just_pressed(KeyCode::Comma) {
-        flare.ghost_intensity = if flare.ghost_intensity > 1.0 {
-            flare.ghost_intensity / 3.0
-        } else {
-            0.0
-        };
-    }
-}
-
-/// Marks the settings readout.
-#[derive(Component)]
-struct Hud;
-
-fn spawn_hud(mut commands: Commands) {
-    commands.spawn((
-        Hud,
-        Text::default(),
-        TextFont {
-            font_size: bevy::text::FontSize::Px(15.0),
-            ..default()
-        },
-        TextColor(Color::srgb(0.9, 0.9, 0.9)),
-        TextShadow::default(),
-        Node {
-            position_type: PositionType::Absolute,
-            top: px(10),
-            left: px(12),
-            ..default()
-        },
-    ));
-}
-
-fn update_hud(
-    mut hud: Single<&mut Text, With<Hud>>,
-    camera: Single<(Option<&LensFlare>, Has<Bloom>), With<Camera3d>>,
-    diagnostics: Res<bevy::diagnostic::DiagnosticsStore>,
-) {
-    let (flare, bloom) = camera.into_inner();
-    let mode = match (flare, bloom) {
-        (Some(f), _) => format!(
-            "lens flare: intensity {:.2}, halo {:.2}, ghosts x{:.0}, {} blades, {} grid",
-            f.intensity, f.halo, f.ghost_intensity, f.aperture.blades, f.resolution
-        ),
-        (None, true) => "Bevy bloom (NATURAL)".into(),
-        (None, false) => "no glare".into(),
+/// Applies the page's controls to the camera.
+fn apply_controls(mut commands: Commands, camera: Single<Entity, With<Camera3d>>) {
+    let Some(c) = CONTROLS.lock().unwrap().take() else {
+        return;
     };
-    let ms = diagnostics
+    let mut entity = commands.entity(*camera);
+    entity.remove::<(LensFlare, Bloom)>();
+    match c.mode {
+        0 => {
+            let mut flare = lens_flare_from_env();
+            flare.intensity = c.intensity;
+            flare.halo = c.halo;
+            flare.ghost_intensity = c.ghosts;
+            flare.aperture.blades = c.blades;
+            flare.f_number = c.f_number;
+            flare.resolution = c.resolution;
+            entity.insert(flare);
+        }
+        1 => {
+            entity.insert(Bloom::NATURAL);
+        }
+        _ => {}
+    }
+}
+
+fn report_frame_time(diagnostics: Res<bevy::diagnostic::DiagnosticsStore>) {
+    if let Some(ms) = diagnostics
         .get(&bevy::diagnostic::FrameTimeDiagnosticsPlugin::FRAME_TIME)
         .and_then(|d| d.smoothed())
-        .unwrap_or(0.0);
-    hud.0 = format!(
-        "{mode}\n{ms:.1} ms per frame\n1-6 scene  F flare  B bloom  G ghosts  . , ghost strength  - = intensity  H halo  [ ] blades  R grid size"
-    );
+    {
+        *FRAME_MS.lock().unwrap() = ms;
+    }
 }

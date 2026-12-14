@@ -1,25 +1,30 @@
 // Lens glare and ghosts by FFT convolution.
 //
 // Every frame:
-// 1. `downsample`: the HDR image is averaged down into the top left corner of an N x N grid,
-//    the rest of which is zero. The zeros keep the circular convolution from wrapping light
-//    around the screen's edges. Red and green are packed into one complex number (R + iG), blue
-//    into another (B + 0i), so one complex FFT transforms all three channels.
-// 2. `fft_rows_forward` then `fft_columns_forward`: the grid becomes its spectrum.
-// 3. Glare: `multiply_glare` multiplies the spectrum by the glare kernel's spectrum into a
-//    scratch grid, `fft_columns_inverse` then `fft_rows_inverse` bring it back, and `extract`
-//    copies the image region into a texture.
-// 4. Ghost blurs, for each blur radius: `multiply_disk_a` / `multiply_disk_b` multiply the
-//    spectrum's low-frequency half (N/2 x N/2 of it) by an aperture disk's spectrum. The inverse
-//    of that half, `fft_columns_inverse_half` then `fft_rows_inverse_half`, is the blurred grid
-//    at half resolution: the disk has next to nothing above the half grid's Nyquist frequency.
-//    `extract_blur` copies it into one layer of a texture array.
+// 1. `fft_rows_forward`: each row of the image region is averaged down from the HDR image and
+//    transformed. The grid is N x N with the image in its top left corner; the rest is zero,
+//    which keeps the circular convolution from wrapping light around the screen's edges, and
+//    rows below the region are never written or read. Red and green are packed into one complex
+//    number (R + iG), blue into another (B + 0i), so one complex FFT transforms all three
+//    channels.
+// 2. `fft_columns_forward`: the grid becomes its spectrum.
+// 3. Glare: `fft_columns_inverse_glare` multiplies each column of the spectrum by the glare
+//    kernel's spectrum as it loads it, and keeps only the image region's rows;
+//    `fft_rows_inverse_glare` transforms those rows back and writes the image region into a
+//    texture.
+// 4. Ghost blurs, for each blur radius: `fft_columns_inverse_disk_a` / `_b` multiply the
+//    spectrum's low-frequency half (N/2 x N/2 of it) by an aperture disk's spectrum as they load
+//    it. The inverse of that half is the blurred grid at half resolution: the disk has next to
+//    nothing above the half grid's Nyquist frequency. `fft_rows_inverse_blur` writes it into one
+//    layer of a texture array.
 // 5. `composite` (fragment): the full resolution image keeps `1 - intensity` of its light and
 //    gets the glare and every ghost added. `intensity` here is the glare's share of the light,
 //    set from the lens's diffraction.
 //
 // Each FFT is one workgroup per line, held in workgroup memory, transformed with radix-2
-// Cooley-Tukey butterflies after a bit-reversed load.
+// Cooley-Tukey butterflies after a bit-reversed load. The multiplies, the downsample and the
+// copies into textures are done in the FFT passes' loads and stores, so that the grid makes as
+// few trips through memory as possible.
 
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 
@@ -77,27 +82,6 @@ struct Params {
 @group(1) @binding(0) var output: texture_storage_2d<rgba16float, write>;
 
 @if(COMPUTE)
-@compute @workgroup_size(8, 8, 1)
-fn downsample(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= N || id.y >= N {
-        return;
-    }
-    var color = vec3(0.0);
-    if id.x < params.region.x && id.y < params.region.y {
-        // Average the texel's footprint with a 4 x 4 grid of bilinear taps.
-        let texel = 1.0 / vec2<f32>(params.region);
-        for (var j = 0u; j < 4u; j++) {
-            for (var i = 0u; i < 4u; i++) {
-                let uv = (vec2<f32>(id.xy) + (vec2(f32(i), f32(j)) + 0.5) * 0.25) * texel;
-                color += textureSampleLevel(source, linear_sampler, uv, 0.0).rgb;
-            }
-        }
-        color *= 1.0 / 16.0;
-    }
-    data[id.y * N + id.x] = vec4(color.r, color.g, color.b, 0.0);
-}
-
-@if(COMPUTE)
 var<workgroup> line: array<vec4<f32>, N>;
 
 @if(COMPUTE)
@@ -105,14 +89,17 @@ fn complex_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
     return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
 
-// Transforms the line of `len` (`1 << log2`, at most `N`) elements starting at `base`, `stride`
-// apart. `sign` is -1 for the forward transform and 1 for the inverse, which is also scaled by
-// 1 / len.
+// The bit-reversed position in `line` of element `i` of a line of `1 << log2` elements.
 @if(COMPUTE)
-fn fft_line(base: u32, stride: u32, sign: f32, thread: u32, len: u32, log2: u32) {
-    for (var i = thread; i < len; i += THREADS) {
-        line[reverseBits(i) >> (32u - log2)] = data[base + i * stride];
-    }
+fn slot(i: u32, log2: u32) -> u32 {
+    return reverseBits(i) >> (32u - log2);
+}
+
+// Transforms `line`, whose first `len` (`1 << log2`, at most `N`) elements were loaded in
+// bit-reversed order. `sign` is -1 for the forward transform and 1 for the inverse; the inverse's
+// 1 / len scale is left to the caller's store.
+@if(COMPUTE)
+fn butterflies(sign: f32, thread: u32, len: u32) {
     workgroupBarrier();
     for (var half = 1u; half < len; half <<= 1u) {
         for (var b = thread; b < len / 2u; b += THREADS) {
@@ -129,134 +116,155 @@ fn fft_line(base: u32, stride: u32, sign: f32, thread: u32, len: u32, log2: u32)
         }
         workgroupBarrier();
     }
-    let scale = select(1.0, 1.0 / f32(len), sign > 0.0);
-    for (var i = thread; i < len; i += THREADS) {
-        data[base + i * stride] = line[i] * scale;
+}
+
+// The image averaged over grid texel `texel` of the image region, with a 4 x 4 grid of bilinear
+// taps.
+@if(COMPUTE)
+fn downsample(texel: vec2<u32>) -> vec4<f32> {
+    let size = 1.0 / vec2<f32>(params.region);
+    var color = vec3(0.0);
+    for (var j = 0u; j < 4u; j++) {
+        for (var i = 0u; i < 4u; i++) {
+            let uv = (vec2<f32>(texel) + (vec2(f32(i), f32(j)) + 0.5) * 0.25) * size;
+            color += textureSampleLevel(source, linear_sampler, uv, 0.0).rgb;
+        }
     }
+    return vec4(color * (1.0 / 16.0), 0.0);
 }
 
 @if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn fft_rows_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
-    fft_line(group.x * N, 1u, -1.0, thread, N, LOG2_N);
+    let y = group.x;
+    for (var x = thread; x < N; x += THREADS) {
+        var value = vec4(0.0);
+        if x < params.region.x {
+            value = downsample(vec2(x, y));
+        }
+        line[slot(x, LOG2_N)] = value;
+    }
+    butterflies(-1.0, thread, N);
+    for (var x = thread; x < N; x += THREADS) {
+        data[y * N + x] = line[x];
+    }
 }
 
 @if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn fft_columns_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
-    fft_line(group.x, N, -1.0, thread, N, LOG2_N);
-}
-
-@if(COMPUTE)
-@compute @workgroup_size(256, 1, 1)
-fn fft_rows_inverse(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
-    fft_line(group.x * N, 1u, 1.0, thread, N, LOG2_N);
-}
-
-@if(COMPUTE)
-@compute @workgroup_size(256, 1, 1)
-fn fft_columns_inverse(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
-    fft_line(group.x, N, 1.0, thread, N, LOG2_N);
-}
-
-@if(COMPUTE)
-@compute @workgroup_size(256, 1, 1)
-fn fft_rows_inverse_half(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
-    fft_line(group.x * H, 1u, 1.0, thread, H, LOG2_N - 1u);
-}
-
-@if(COMPUTE)
-@compute @workgroup_size(256, 1, 1)
-fn fft_columns_inverse_half(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
-    fft_line(group.x, H, 1.0, thread, H, LOG2_N - 1u);
-}
-
-@if(COMPUTE)
-fn mirror(index: u32) -> u32 {
-    let x = index % N;
-    let y = index / N;
-    return ((N - y) % N) * N + (N - x) % N;
-}
-
-@if(COMPUTE)
-@compute @workgroup_size(256, 1, 1)
-fn multiply_glare(@builtin(global_invocation_id) id: vec3<u32>) {
-    let i = id.x;
-    if i >= N * N {
-        return;
+    let x = group.x;
+    for (var y = thread; y < N; y += THREADS) {
+        var value = vec4(0.0);
+        if y < params.region.y {
+            value = data[y * N + x];
+        }
+        line[slot(y, LOG2_N)] = value;
     }
-    // The red and green channels share one complex FFT, but have different kernels. Both
-    // kernels are real and symmetric, so with X the packed spectrum and X' = conj(X(-k)):
-    //   R(k) = (X + X') / 2,   G(k) = (X - X') / 2i
-    //   R K_r + i G K_g = X (K_r + K_g) / 2 + X' (K_r - K_g) / 2
-    let x = spectrum[i];
-    let xm = spectrum[mirror(i)];
-    let conj_xm = vec2(xm.x, -xm.y);
-    let k = glare_kernel[i];
-    let rg = x.xy * (k.r + k.g) * 0.5 + conj_xm * (k.r - k.g) * 0.5;
-    data[i] = vec4(rg, x.zw * k.b);
+    butterflies(-1.0, thread, N);
+    for (var y = thread; y < N; y += THREADS) {
+        data[y * N + x] = line[y];
+    }
 }
 
-// The full grid's index of the half grid's frequency `index`: the lowest H / 2 frequencies of
+// The spectrum at `i` times the glare kernel's spectrum. The red and green channels share one
+// complex FFT, but have different kernels. Both kernels are real and symmetric, so with X the
+// packed spectrum and X' = conj(X(-k)):
+//   R(k) = (X + X') / 2,   G(k) = (X - X') / 2i
+//   R K_r + i G K_g = X (K_r + K_g) / 2 + X' (K_r - K_g) / 2
+@if(COMPUTE)
+fn times_glare(x: u32, y: u32) -> vec4<f32> {
+    let i = y * N + x;
+    let s = spectrum[i];
+    let sm = spectrum[((N - y) % N) * N + (N - x) % N];
+    let conj_sm = vec2(sm.x, -sm.y);
+    let k = glare_kernel[i];
+    let rg = s.xy * (k.r + k.g) * 0.5 + conj_sm * (k.r - k.g) * 0.5;
+    return vec4(rg, s.zw * k.b);
+}
+
+@if(COMPUTE)
+@compute @workgroup_size(256, 1, 1)
+fn fft_columns_inverse_glare(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
+    let x = group.x;
+    for (var y = thread; y < N; y += THREADS) {
+        line[slot(y, LOG2_N)] = times_glare(x, y);
+    }
+    butterflies(1.0, thread, N);
+    // Only the image region's rows are transformed back.
+    for (var y = thread; y < params.region.y; y += THREADS) {
+        data[y * N + x] = line[y] * (1.0 / f32(N));
+    }
+}
+
+@if(COMPUTE)
+@compute @workgroup_size(256, 1, 1)
+fn fft_rows_inverse_glare(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
+    let y = group.x;
+    for (var x = thread; x < N; x += THREADS) {
+        line[slot(x, LOG2_N)] = data[y * N + x];
+    }
+    butterflies(1.0, thread, N);
+    for (var x = thread; x < params.region.x; x += THREADS) {
+        // Real parts: red and blue. Imaginary part of the first: green.
+        let value = line[x] * (1.0 / f32(N));
+        textureStore(output, vec2(x, y), vec4(max(value.xyz, vec3(0.0)), 1.0));
+    }
+}
+
+// The full grid's index of the half grid's frequency (x, y): the lowest H / 2 frequencies of
 // each sign, along each axis.
 @if(COMPUTE)
-fn full_frequency(index: u32) -> u32 {
-    let x = index % H;
-    let y = index / H;
+fn full_frequency(x: u32, y: u32) -> u32 {
     let fx = select(x, x + N - H, x >= H / 2u);
     let fy = select(y, y + N - H, y >= H / 2u);
     return fy * N + fx;
 }
 
-// Writes the low frequencies of the spectrum times one aperture-disk spectrum into the half grid.
-// The disk is the same for every channel, so the packed channels need no separating. The factor
-// of 1/4 makes the half grid's inverse, scaled by 1 / H per axis, match the full grid's.
+// Transforms back column `x` of the low frequencies of the spectrum times one aperture-disk
+// spectrum, in the half grid. The disk is the same for every channel, so the packed channels need
+// no separating. The factor of 1/4 makes the half grid's inverse, scaled by 1 / H per axis, match
+// the full grid's.
 @if(COMPUTE)
-fn multiply_disk(index: u32, swap: bool) {
-    let i = full_frequency(index);
-    let kernels = disk_kernels[i];
-    let k = select(kernels.xy, kernels.zw, swap) * 0.25;
-    let x = spectrum[i];
-    data[index] = vec4(complex_mul(x.xy, k), complex_mul(x.zw, k));
-}
-
-@if(COMPUTE)
-@compute @workgroup_size(256, 1, 1)
-fn multiply_disk_a(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x < H * H {
-        multiply_disk(id.x, false);
+fn columns_inverse_disk(x: u32, thread: u32, swap: bool) {
+    for (var y = thread; y < H; y += THREADS) {
+        let i = full_frequency(x, y);
+        let kernels = disk_kernels[i];
+        let k = select(kernels.xy, kernels.zw, swap) * 0.25;
+        let s = spectrum[i];
+        line[slot(y, LOG2_N - 1u)] = vec4(complex_mul(s.xy, k), complex_mul(s.zw, k));
+    }
+    butterflies(1.0, thread, H);
+    for (var y = thread; y < H; y += THREADS) {
+        data[y * H + x] = line[y] * (1.0 / f32(H));
     }
 }
 
 @if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
-fn multiply_disk_b(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x < H * H {
-        multiply_disk(id.x, true);
-    }
+fn fft_columns_inverse_disk_a(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
+    columns_inverse_disk(group.x, thread, false);
 }
 
 @if(COMPUTE)
-@compute @workgroup_size(8, 8, 1)
-fn extract(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= params.region.x || id.y >= params.region.y {
-        return;
-    }
-    let value = data[id.y * N + id.x];
-    // Real parts: red and blue. Imaginary part of the first: green.
-    textureStore(output, id.xy, vec4(max(vec3(value.x, value.y, value.z), vec3(0.0)), 1.0));
+@compute @workgroup_size(256, 1, 1)
+fn fft_columns_inverse_disk_b(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
+    columns_inverse_disk(group.x, thread, true);
 }
 
 @if(COMPUTE)
-@compute @workgroup_size(8, 8, 1)
-fn extract_blur(@builtin(global_invocation_id) id: vec3<u32>) {
-    if id.x >= H || id.y >= H {
-        return;
+@compute @workgroup_size(256, 1, 1)
+fn fft_rows_inverse_blur(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
+    let y = group.x;
+    for (var x = thread; x < H; x += THREADS) {
+        line[slot(x, LOG2_N - 1u)] = data[y * H + x];
     }
-    let value = data[id.y * H + id.x];
-    textureStore(output, id.xy, vec4(max(vec3(value.x, value.y, value.z), vec3(0.0)), 1.0));
+    butterflies(1.0, thread, H);
+    for (var x = thread; x < H; x += THREADS) {
+        let value = line[x] * (1.0 / f32(H));
+        textureStore(output, vec2(x, y), vec4(max(value.xyz, vec3(0.0)), 1.0));
+    }
 }
-
 
 @if(COMPOSITE)
 @group(0) @binding(3) var glare_texture: texture_2d<f32>;
