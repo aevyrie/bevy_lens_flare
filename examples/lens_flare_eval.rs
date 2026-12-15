@@ -262,13 +262,11 @@ fn count_frames(
 struct Loading;
 
 /// The plugin's defaults, but for the showroom's: six aperture blades, whose six-point stars
-/// suit the lamps, and half the glare and less ghosting, so the lamps, which fill much of the
-/// frame, don't haze it over. Then any settings from the environment.
+/// suit the lamps, and less ghosting. Then any settings from the environment.
 fn lens_flare_from_env(scene: Scene) -> LensFlare {
     let mut flare = LensFlare::default();
     if scene == Scene::Studio {
         flare.aperture.blades = 6;
-        flare.intensity = 0.5;
         flare.ghost_intensity = 0.8;
     }
     if let Some(v) = env("LF_INTENSITY") {
@@ -598,8 +596,8 @@ fn setup_scene(
                 ),
                 Loading,
             ));
-            // A dark matte floor. Any gloss would mirror the environment's softboxes, which
-            // the room's walls hide.
+            // A dark matte floor. Gloss would mirror only the environment map's panels, as
+            // seen from the car, not the car or the lamps, so it would look wrong.
             commands.spawn((
                 Mesh3d(meshes.add(Plane3d::default().mesh().size(60.0, 60.0))),
                 MeshMaterial3d(materials.add(StandardMaterial {
@@ -611,6 +609,7 @@ fn setup_scene(
             ));
             spawn_showroom_rig(&mut commands, &mut meshes, &mut materials);
             spawn_showroom_room(&mut commands, &mut meshes, &mut materials);
+            spawn_showroom_panels(&mut commands, &mut meshes, &mut materials);
         }
         Scene::Neon | Scene::Arcade => {
             let model = model_scene(*scene);
@@ -767,13 +766,18 @@ fn model_scene(scene: Scene) -> ModelScene {
     }
 }
 
-/// The luminance of a showroom spotlight's lens, in cd/m²: about 150 times the exposure's
-/// white. Seen directly, the lamps throw the scene's strongest stars and ghosts.
-const LAMP_LUMINANCE: f32 = 3.0e6;
+/// The luminance of a showroom spotlight's lens as seen, in cd/m²: the LED's, seen through the
+/// lens, about 5000 times the exposure's white (about 2 × 10⁵ cd/m² at the showroom's EV 14).
+/// Seen directly, the lamps throw the scene's strongest stars and ghosts.
+const LAMP_LUMINANCE: f32 = 1.0e9;
+
+/// The luminance of a spotlight's beam averaged over its lens, in cd/m², which sets the light's
+/// strength. Far below [`LAMP_LUMINANCE`]: the LED fills little of the lens.
+const BEAM_LUMINANCE: f32 = 3.0e6;
 
 /// Two rows of four spotlights on bars above the car, each aimed at the car's body. Each is a
 /// light and a visible fixture: a dark housing with a lens of [`LAMP_LUMINANCE`]. The light's
-/// strength follows from the lens's: its on-axis intensity is the luminance times the lens's
+/// strength follows from [`BEAM_LUMINANCE`]: its on-axis intensity is that times the lens's
 /// area.
 fn spawn_showroom_rig(
     commands: &mut Commands,
@@ -794,11 +798,14 @@ fn spawn_showroom_rig(
     let glow = materials.add(StandardMaterial {
         base_color: Color::BLACK,
         emissive: LinearRgba::rgb(1.0, 0.93, 0.82) * LAMP_LUMINANCE,
+        // In cd/m², so the camera's exposure applies, as to the lights. (Bevy's default, 0,
+        // reads emissive as a multiple of the exposure's white.)
+        emissive_exposure_weight: 1.0,
         ..default()
     });
     // Candela on axis, times 4π: Bevy gives a spotlight's intensity as the luminous power of a
     // point light of the same intensity.
-    let lumens = LAMP_LUMINANCE
+    let lumens = BEAM_LUMINANCE
         * std::f32::consts::PI
         * LENS_RADIUS
         * LENS_RADIUS
@@ -858,7 +865,7 @@ fn spawn_showroom_room(
     const HALF_Z: f32 = 8.5;
     const HEIGHT: f32 = 6.0;
     let wall = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.12, 0.12, 0.125),
+        base_color: Color::srgb(0.04, 0.04, 0.042),
         perceptual_roughness: 0.85,
         reflectance: 0.2,
         ..default()
@@ -943,8 +950,8 @@ fn polish_car(
             paint.perceptual_roughness = 0.12;
             paint.metallic = 1.0;
             paint.metallic_roughness_texture = None;
-            paint.clearcoat = 0.25;
-            paint.clearcoat_perceptual_roughness = 0.05;
+            paint.clearcoat = 1.0;
+            paint.clearcoat_perceptual_roughness = 0.02;
         }
     }
 }
@@ -988,41 +995,109 @@ fn model_camera(model: &ModelScene, t: f32) -> Transform {
     Transform::from_translation(from).looking_at(at, Vec3::Y)
 }
 
-/// The showroom environment's radiance scale, in cd/m², for a cubemap value of 1: the strip
-/// lights' brightness, about 15 times the exposure's white. The car's metallic paint has no
-/// diffuse light, so it shows mostly these reflections: bands of light running over its curves.
-/// Brighter, and the polished floor mirrors them grey.
-const STUDIO_RADIANCE: f32 = 300_000.0;
+/// The showroom's light panels' luminance, in cd/m², for a panel of [`Panel::value`] 1: about
+/// a fifth of the exposure's white. The car's metallic paint has little diffuse light, so it
+/// shows mostly these panels' reflections: bands of light running over its curves.
+const STUDIO_RADIANCE: f32 = 40_000.0;
 
-/// The radiance of a black studio with softboxes, in the direction `d`: two long strips overhead
-/// along the car, a tall strip to its right, and a wide, dimmer box to its left. Their reflections
-/// are the bands of light that run over the car's curves. Edges are soft, so filtering doesn't
-/// alias.
+/// A rectangular light panel on the showroom's ceiling or walls.
+struct Panel {
+    center: Vec3,
+    /// Faces this way.
+    normal: Vec3,
+    /// Half its size along its two sides, as for [`Plane3d`].
+    half_size: Vec2,
+    /// Luminance, as a fraction of [`STUDIO_RADIANCE`].
+    value: f32,
+}
+
+impl Panel {
+    /// Its two in-plane axes, as [`Plane3d`] lays out its mesh: `half_size.x` along the first.
+    fn axes(&self) -> (Vec3, Vec3) {
+        let rotation = Quat::from_rotation_arc(Vec3::Y, self.normal);
+        (rotation * Vec3::X, rotation * Vec3::Z)
+    }
+}
+
+/// The showroom's light panels: two long strips in the ceiling along the car, a tall backlight
+/// strip on the right wall, and a wide, dimmer softbox on the left wall.
+fn showroom_panels() -> [Panel; 4] {
+    // Thin and hot, about 60 times the exposure's white, so their reflections are lines that
+    // flare.
+    let strip = 300.0;
+    let w = 0.06;
+    [
+        Panel {
+            center: Vec3::new(-2.2, 5.99, 0.0),
+            normal: Vec3::NEG_Y,
+            half_size: Vec2::new(w, 6.0),
+            value: strip,
+        },
+        Panel {
+            center: Vec3::new(2.2, 5.99, 0.0),
+            normal: Vec3::NEG_Y,
+            half_size: Vec2::new(w, 6.0),
+            value: strip,
+        },
+        Panel {
+            center: Vec3::new(6.49, 3.0, -1.6),
+            normal: Vec3::NEG_X,
+            half_size: Vec2::new(2.8, w),
+            value: strip,
+        },
+        Panel {
+            center: Vec3::new(-6.49, 3.6, 0.0),
+            normal: Vec3::X,
+            half_size: Vec2::new(1.1, 2.5),
+            // About the exposure's white: it gives the car's side its shape.
+            value: 5.0,
+        },
+    ]
+}
+
+/// Where the environment map is seen from: about the car's middle. The panels' reflections are
+/// right for points near it.
+const ENVIRONMENT_ORIGIN: Vec3 = Vec3::new(0.0, 0.8, 0.0);
+
+/// The showroom's radiance in the direction `d`, as seen from [`ENVIRONMENT_ORIGIN`]: the light
+/// panels, as fractions of [`STUDIO_RADIANCE`], on a near-black room. Their edges are softened over
+/// a few centimetres, so filtering doesn't alias.
 fn studio_radiance(d: Vec3) -> f32 {
-    let smooth = |a: f32, b: f32, x: f32| {
-        let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
-        t * t * (3.0 - 2.0 * t)
-    };
     let mut value = if d.y < 0.0 { 0.0002 } else { 0.0001 };
-    if d.y > 0.05 {
-        let p = Vec2::new(d.x, d.z) / d.y;
-        let strip = |x: f32| 1.0 - smooth(0.05, 0.08, x.abs());
-        value += (strip(p.x - 0.45) + strip(p.x + 0.45)) * (1.0 - smooth(1.4, 1.7, p.y.abs()));
-    }
-    if d.x > 0.05 {
-        let q = Vec2::new(d.z, d.y) / d.x;
-        value += (1.0 - smooth(0.035, 0.06, (q.x + 0.3).abs()))
-            * smooth(-0.15, -0.05, q.y)
-            * (1.0 - smooth(1.1, 1.25, q.y));
-    }
-    if d.x < -0.05 {
-        let q = Vec2::new(d.z, d.y) / -d.x;
-        value += 0.25
-            * (1.0 - smooth(0.45, 0.55, q.x.abs()))
-            * smooth(0.3, 0.4, q.y)
-            * (1.0 - smooth(0.75, 0.85, q.y));
+    for panel in showroom_panels() {
+        let facing = -d.dot(panel.normal);
+        if facing <= 0.0 {
+            continue;
+        }
+        let t = (ENVIRONMENT_ORIGIN - panel.center).dot(panel.normal) / facing;
+        let hit = ENVIRONMENT_ORIGIN + d * t - panel.center;
+        let (u, v) = panel.axes();
+        let edge = |x: f32, half: f32| ((half - x.abs()) / 0.01 + 0.5).clamp(0.0, 1.0);
+        value +=
+            panel.value * edge(hit.dot(u), panel.half_size.x) * edge(hit.dot(v), panel.half_size.y);
     }
     value
+}
+
+/// Spawns the showroom's light panels: emissive at the luminance [`studio_radiance`] gives them,
+/// so they look as bright as their reflections.
+fn spawn_showroom_panels(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    materials: &mut Assets<StandardMaterial>,
+) {
+    for panel in showroom_panels() {
+        commands.spawn((
+            Mesh3d(meshes.add(Plane3d::new(panel.normal, panel.half_size))),
+            MeshMaterial3d(materials.add(StandardMaterial {
+                base_color: Color::BLACK,
+                emissive: LinearRgba::WHITE * (STUDIO_RADIANCE * panel.value),
+                emissive_exposure_weight: 1.0,
+                ..default()
+            })),
+            Transform::from_translation(panel.center),
+        ));
+    }
 }
 
 /// The studio's diffuse and specular environment maps, prefiltered here rather than by Bevy's
