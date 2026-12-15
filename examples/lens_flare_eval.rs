@@ -963,17 +963,29 @@ fn spawn_showroom_room(
     let plinth = surface(FLOOR, Vec3::Y, 0.45, 0.3);
     let floor = surface(FLOOR, Vec3::Y, 0.6, 0.3);
     let mut slab = |size: Vec3| meshes.add(Cuboid::from_size(size));
+    // White up to the black band, which the ceiling's paint runs down into.
+    let white = height - BAND;
     for side in [-1.0, 1.0] {
-        commands.spawn((
-            Mesh3d(slab(Vec3::new(0.2, height, 2.0 * half.y))),
-            MeshMaterial3d(x_wall.clone()),
-            Transform::from_xyz(side * (half.x + 0.1), height / 2.0, 0.0),
-        ));
-        commands.spawn((
-            Mesh3d(slab(Vec3::new(2.0 * half.x, height, 0.2))),
-            MeshMaterial3d(z_wall.clone()),
-            Transform::from_xyz(0.0, height / 2.0, side * (half.y + 0.1)),
-        ));
+        for (h, y, material) in [
+            (white, white / 2.0, x_wall.clone()),
+            (BAND, height - BAND / 2.0, ceiling.clone()),
+        ] {
+            commands.spawn((
+                Mesh3d(slab(Vec3::new(0.2, h, 2.0 * half.y))),
+                MeshMaterial3d(material),
+                Transform::from_xyz(side * (half.x + 0.1), y, 0.0),
+            ));
+        }
+        for (h, y, material) in [
+            (white, white / 2.0, z_wall.clone()),
+            (BAND, height - BAND / 2.0, ceiling.clone()),
+        ] {
+            commands.spawn((
+                Mesh3d(slab(Vec3::new(2.0 * half.x, h, 0.2))),
+                MeshMaterial3d(material),
+                Transform::from_xyz(0.0, y, side * (half.y + 0.1)),
+            ));
+        }
     }
     commands.spawn((
         Mesh3d(slab(Vec3::new(2.0 * half.x, 0.2, 2.0 * half.y))),
@@ -1045,6 +1057,9 @@ const PLINTH: Vec2 = Vec2::new(3.2, 0.12);
 /// The showroom's floor half-size, x by z, and its height, in metres.
 const ROOM_HALF: Vec2 = Vec2::new(6.5, 8.5);
 const ROOM_HEIGHT: f32 = 4.0;
+/// The depth of the black band the ceiling's paint runs down the walls into, as a showroom's
+/// does, to hide its rig: the trusses and lamps hang within it.
+const BAND: f32 = 0.8;
 
 /// The luminance of the showroom's walls, ceiling and floor, as fractions of
 /// [`STUDIO_RADIANCE`]: light grey walls, about a twelfth of the exposure's white, a black
@@ -1205,7 +1220,7 @@ fn studio_radiance(d: Vec3) -> f32 {
     let hit = ENVIRONMENT_ORIGIN + d * t;
     let mut value = if hit.y < 0.01 {
         FLOOR
-    } else if hit.y > ROOM_HEIGHT - 0.01 {
+    } else if hit.y > ROOM_HEIGHT - BAND {
         CEILING
     } else {
         WALL
