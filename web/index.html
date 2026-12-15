@@ -40,7 +40,7 @@ select{background:#0d0e12;color:#ecebe6;border:1px solid #2a2b33;border-radius:6
   <div id="flare-only">
     <label><span>Intensity <output id="intensity-out"></output></span><input id="intensity" type="range" min="-2" max="2" step="0.05" value="0"></label>
     <label><span>Halo <output id="halo-out"></output></span><input id="halo" type="range" min="0" max="0.6" step="0.01" value="0.15"></label>
-    <label><span>Ghosts <output id="ghosts-out"></output></span><input id="ghosts" type="range" min="0" max="10" step="0.1" value="1"></label>
+    <label><span>Ghosts <output id="ghosts-out"></output></span><input id="ghosts" type="range" min="0" max="10" step="0.1" value="0"></label>
     <label><span>Aperture</span><select id="blades"></select></label>
     <label><span>f-number <output id="fnum-out"></output></span><input id="fnum" type="range" min="1.4" max="22" step="0.1" value="8"></label>
     <label><span>FFT grid</span><select id="res"><option>256</option><option selected>512</option><option>1024</option></select></label>
@@ -57,7 +57,6 @@ const blades=document.getElementById('blades');
 blades.innerHTML='<option value="0">Round</option>'+[3,4,5,6,7,8,9,10,12,14,16].map(n=>`<option value="${n}"${n===(current==='studio'?6:3)?' selected':''}>${n} blades</option>`).join('');
 const $=id=>document.getElementById(id);
 // The showroom's own default, as in the example: less ghosting.
-if(current==='studio')$('ghosts').value='0.8';
 let mode=0;
 const status=$('status');
 if(!navigator.gpu){status.textContent='This browser has no WebGPU.';}

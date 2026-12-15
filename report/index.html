@@ -109,7 +109,7 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
   <h3 style="margin-top:28px">In motion</h3>
   <p>The showroom's camera sequence, 22 seconds at 60 fps, rendered offscreen at 1280×720 with the same settings. A white showroom with a black ceiling: a light ceiling of fifteen tiles and an LED line along each wall give the paint its reflections, the dark floor reflects the car, and eight spotlights hang over it, each a light and a visible lamp. When the camera looks up into the lamps they throw stars and ghosts, and glare comes and goes on reflections in the paint, with no popping, because nothing is tied to a light.</p>
   <video src="studio-shots.mp4" controls loop muted playsinline style="width:100%;border-radius:6px;background:#000"></video>
-  <p class="cap">"FREE 1975 Porsche 911 (930) Turbo" by Lionsharp Studios, CC-BY 4.0, from Sketchfab. The paint is replaced with red pigment under a clear coat. The floor's reflections of the car are Bevy's screen-space reflections.</p>
+  <p class="cap">"FREE 1975 Porsche 911 (930) Turbo" by Lionsharp Studios, CC-BY 4.0, from Sketchfab. The paint is replaced with red pigment under a clear coat. The polished floor's reflections of the car are Bevy's screen-space reflections, with a vignette over the screen's edges, where they run out.</p>
 </div></section>
 
 <section class="band" id="method"><div class="wrap">
@@ -152,7 +152,7 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
   <div>
     <h2>Cost</h2>
     <p>Both effects were timed the same way on an Apple M5, offscreen at 1920×1080 and paced at 60 fps: GPU timestamps from the end of a 1×1 marker pass that reads the HDR image, so it runs once the scene is drawn, to the end of the effect's last render pass. Bloom was timed in a local Bevy fork with these hooks added, using the <code>bloom_3d</code> example; its cost does not depend on the scene. The flare was timed in the sun scene. Each figure is the median of a 600-frame run; two runs each.</p>
-    <p>At its default 512 grid with ghosts, the effect costs about 1.4 times what Bloom does. Without ghosts it costs less than Bloom. The 1024 grid, for sharper spikes, costs about 3.5 times as much as Bloom.</p>
+    <p>At its defaults, a 512 grid and no ghosts, the effect costs 0.4 to 0.6 times what Bloom does. Ghosts are off by default because they cost about as much again: with them it costs about 1.4 times Bloom. The 1024 grid, for sharper spikes, costs about 1.8 times Bloom without ghosts and 3.5 times with them.</p>
     <p>The grid sets the trade-off. At 1080p one glare texel covers 3.75 screen pixels at 1024, 7.5 at 512 and 15 at 256. Spikes stay sharp at 1024, soften slightly at 512, and at 256 the core shows a single texel's square shape.</p>
     <img src="grids.jpg" alt="The same point source at the 1024, 512 and 256 grids">
     <p class="cap">Left to right: 1024, 512 and 256 grids, the same 3-blade point source.</p>
@@ -210,7 +210,7 @@ const limits=[
   'Glare is computed at grid resolution. The source itself comes from the original image, so this softens only the first few pixels of each spike.',
   'The kernel is rebuilt on the CPU, synchronously, when the aperture, halo, f-number, lens or grid changes: 0.1 to 0.9 s depending on the grid. Intensity and ghost brightness change freely per frame.',
   'Ghosts use paraxial optics, so their size and position are first-order. Vignetting of ghosts by other elements and aberrations are not modelled.',
-  'Physical ghost strength from a coated lens is faint; ghost_intensity scales it.',
+  'Ghosts are off by default; ghost_intensity turns them on and scales them. Physical ghost strength from a coated lens is faint.',
   'Very bright sources veil the whole frame through the halo, as a real lens does. Scenes with lamps far brighter than their exposure may want a lower halo or intensity.',
   'Timings are from one GPU, an Apple M5. Relative costs may differ on discrete GPUs, where Bloom\'s many small render passes cost less.'
 ];

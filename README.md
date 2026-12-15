@@ -2,7 +2,7 @@
 
 Lens glare and ghosts for Bevy 0.20, by convolution. The HDR image is convolved with the
 lens's point spread function by FFT, so every bright pixel (the sun, a lamp, a specular glint)
-gets a starburst, halo and ghosts, with no sprites or per-light setup. It replaces Bevy's `Bloom`.
+gets a starburst, halo and (when turned on) ghosts, with no sprites or per-light setup. It replaces Bevy's `Bloom`.
 
 - **Glare**: the PSF is computed from an n-blade iris, with dust and scratches, summed over
   wavelength, plus a power-law halo for scatter in the glass.

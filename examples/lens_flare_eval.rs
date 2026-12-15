@@ -269,13 +269,12 @@ fn count_frames(
 #[derive(Component)]
 struct Loading;
 
-/// The plugin's defaults, but for the showroom's: six aperture blades, whose six-point stars
-/// suit the lamps, and less ghosting. Then any settings from the environment.
+/// The plugin's defaults, but for the showroom's six aperture blades, whose six-point stars suit
+/// the lamps. Then any settings from the environment.
 fn lens_flare_from_env(scene: Scene) -> LensFlare {
     let mut flare = LensFlare::default();
     if scene == Scene::Studio {
         flare.aperture.blades = 6;
-        flare.ghost_intensity = 0.8;
     }
     if let Some(v) = env("LF_INTENSITY") {
         flare.intensity = v;
@@ -384,13 +383,20 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
                 // that the tonemapper bleaches it toward pink.
                 Exposure { ev100: 14.5 },
                 environment,
-                // The car in the floor. Not on the paint, smoother, where the lamps' reflections
-                // sparkle.
                 // Sharpens the spotlights' shadows where the tyres meet the floor.
                 bevy::pbr::ContactShadows::default(),
+                // The car in the floor, a mirror, so no noise. Not on the paint, rougher.
                 bevy::pbr::ScreenSpaceReflections {
-                    min_perceptual_roughness: 0.14..0.16,
-                    max_perceptual_roughness: 0.35..0.5,
+                    min_perceptual_roughness: 0.0..0.0,
+                    max_perceptual_roughness: 0.1..0.11,
+                    ..default()
+                },
+                // Darkens the screen's edges, where the floor's screen-space reflections run out
+                // of screen and fall back to the environment map.
+                bevy::post_process::effect_stack::Vignette {
+                    intensity: 1.0,
+                    radius: 0.7,
+                    smoothness: 1.5,
                     ..default()
                 },
             ));
@@ -904,9 +910,8 @@ fn spawn_showroom_room(
     let (half, height) = (ROOM_HALF, ROOM_HEIGHT);
     let x_wall = surface(WALL, Vec3::X, 0.9, 0.0);
     let z_wall = surface(WALL, Vec3::Z, 0.9, 0.0);
-    // A soft sheen: the car's, the light ceiling's and the walls' reflections in it are
-    // blurred.
-    let floor = surface(FLOOR, Vec3::Y, 0.22, 0.5);
+    // Polished: a dim mirror, as smooth as Bevy shades (it clamps roughness to 0.089).
+    let floor = surface(FLOOR, Vec3::Y, 0.0, 0.25);
     let mut slab = |size: Vec3| meshes.add(Cuboid::from_size(size));
     for side in [-1.0, 1.0] {
         commands.spawn((
@@ -1129,9 +1134,12 @@ fn showroom_panels() -> Vec<Panel> {
 /// [`showroom_panels`], made once: the environment's tracing reads them for every ray.
 static SHOWROOM_PANELS: std::sync::LazyLock<Vec<Panel>> = std::sync::LazyLock::new(showroom_panels);
 
-/// Where the environment map is seen from: the room's middle. (Bevy's reflection probes would
-/// place its reflections on the room's box, but they mottle the walls.)
-const ENVIRONMENT_ORIGIN: Vec3 = Vec3::new(0.0, ROOM_HEIGHT / 2.0, 0.0);
+/// Where the environment map is seen from: just above the middle of the floor. The map's
+/// reflections are of a room at infinity, so they are right only near here; from floor height the
+/// floor, the largest mirror, reflects the walls and light ceiling where it should, rather than
+/// the black ceiling, where its screen-space reflections miss. (Bevy's parallax-corrected
+/// reflection probes would fit everywhere, but the web has none.)
+const ENVIRONMENT_ORIGIN: Vec3 = Vec3::new(0.0, 0.05, 0.0);
 
 /// The showroom's radiance in the direction `d`, as seen from [`ENVIRONMENT_ORIGIN`], as a
 /// fraction of [`STUDIO_RADIANCE`]: the wall, floor or ceiling it meets, and any light panel.
