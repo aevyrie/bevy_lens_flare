@@ -209,6 +209,12 @@ fn main() {
         },
     ))
     .insert_resource(scene)
+    // The showroom shades deferred, for its screen-space reflections.
+    .insert_resource(if scene == Scene::Studio {
+        bevy::pbr::DefaultOpaqueRendererMethod::deferred()
+    } else {
+        bevy::pbr::DefaultOpaqueRendererMethod::forward()
+    })
     .insert_resource(ClearColor(Color::BLACK))
     .insert_resource(GlobalAmbientLight::NONE)
     .insert_resource(Frame::default())
@@ -377,8 +383,15 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
                 // that the tonemapper bleaches it toward pink.
                 Exposure { ev100: 14.5 },
                 environment,
+                // The car in the floor. Not on the paint, smoother, where the lamps' reflections
+                // sparkle.
                 // Sharpens the spotlights' shadows where the tyres meet the floor.
                 bevy::pbr::ContactShadows::default(),
+                bevy::pbr::ScreenSpaceReflections {
+                    min_perceptual_roughness: 0.14..0.16,
+                    max_perceptual_roughness: 0.35..0.5,
+                    ..default()
+                },
             ));
         }
         Scene::Night => {
@@ -807,6 +820,8 @@ fn spawn_showroom_rig(
         // In cd/m², so the camera's exposure applies, as to the lights. (Bevy's default, 0,
         // reads emissive as a multiple of the exposure's white.)
         emissive_exposure_weight: 1.0,
+        // Forward: the deferred path ignores the exposure weight.
+        opaque_render_method: bevy::material::OpaqueRendererMethod::Forward,
         ..default()
     });
     // Candela on axis, times 4π: Bevy gives a spotlight's intensity as the luminous power of a
@@ -888,8 +903,9 @@ fn spawn_showroom_room(
     let (half, height) = (ROOM_HALF, ROOM_HEIGHT);
     let x_wall = surface(WALL, Vec3::X, 0.9, 0.0);
     let z_wall = surface(WALL, Vec3::Z, 0.9, 0.0);
-    // A soft sheen: the light ceiling's and the walls' reflections in it are blurred.
-    let floor = surface(FLOOR, Vec3::Y, 0.22, 0.3);
+    // A soft sheen: the car's, the light ceiling's and the walls' reflections in it are
+    // blurred.
+    let floor = surface(FLOOR, Vec3::Y, 0.22, 0.5);
     let mut slab = |size: Vec3| meshes.add(Cuboid::from_size(size));
     for side in [-1.0, 1.0] {
         commands.spawn((
@@ -1112,12 +1128,9 @@ fn showroom_panels() -> Vec<Panel> {
 /// [`showroom_panels`], made once: the environment's tracing reads them for every ray.
 static SHOWROOM_PANELS: std::sync::LazyLock<Vec<Panel>> = std::sync::LazyLock::new(showroom_panels);
 
-/// Where the environment map is seen from: just above the middle of the floor. The map's
-/// reflections are of a room at infinity, so they are right only near here; from floor height the
-/// floor, the largest mirror, reflects the walls and light ceiling where it should, rather than
-/// the black ceiling. (Bevy's parallax-corrected
-/// reflection probes would fit everywhere, but the web has none.)
-const ENVIRONMENT_ORIGIN: Vec3 = Vec3::new(0.0, 0.05, 0.0);
+/// Where the environment map is seen from: the room's middle. (Bevy's reflection probes would
+/// place its reflections on the room's box, but they mottle the walls.)
+const ENVIRONMENT_ORIGIN: Vec3 = Vec3::new(0.0, ROOM_HEIGHT / 2.0, 0.0);
 
 /// The showroom's radiance in the direction `d`, as seen from [`ENVIRONMENT_ORIGIN`], as a
 /// fraction of [`STUDIO_RADIANCE`]: the wall, floor or ceiling it meets, and any light panel.
@@ -1184,6 +1197,8 @@ fn spawn_showroom_panels(
                 base_color: Color::BLACK,
                 emissive: LinearRgba::WHITE * (STUDIO_RADIANCE * panel.value),
                 emissive_exposure_weight: 1.0,
+                // Forward: the deferred path ignores the exposure weight.
+                opaque_render_method: bevy::material::OpaqueRendererMethod::Forward,
                 ..default()
             })),
             Transform::from_translation(panel.center),
