@@ -129,7 +129,7 @@ pub struct LensFlare {
     /// The lens whose internal reflections make the ghosts.
     pub lens: LensDesign,
     /// Scales the ghosts' brightness. At `1.0` they are as bright as the lens's coatings make
-    /// them.
+    /// them. Off by default (`0.0`): they cost about as much again as the glare.
     pub ghost_intensity: f32,
     /// The side of the square FFT grid: `256`, `512` (the default) or `1024`. The image fills half
     /// of its width, and the rest keeps the glare from wrapping around the screen. Larger is
@@ -146,7 +146,7 @@ impl Default for LensFlare {
             halo: 0.15,
             f_number: 8.0,
             lens: LensDesign::default(),
-            ghost_intensity: 1.0,
+            ghost_intensity: 0.0,
             resolution: 512,
         }
     }
