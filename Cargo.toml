@@ -15,7 +15,7 @@ wgpu = { version = "30", default-features = false, optional = true }
 
 # The demo's downloaded models have JPEG textures.
 [dev-dependencies]
-bevy = { version = "0.20.1", features = ["jpeg"] }
+bevy = { version = "0.20.1", features = ["jpeg", "bluenoise_texture"] }
 # For the studio scene's half-float environment maps.
 half = "2"
 
