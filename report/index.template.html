@@ -91,7 +91,7 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
       <span class="tag l">Bloom</span><span class="tag r">Lens flare</span>
       <input type="range" min="0" max="100" value="50" aria-label="Split between bloom and lens flare">
     </div>
-    <p class="cap">Drag across the image. Left: Bevy's <code>Bloom::NATURAL</code>. Right: the plugin with a 6-blade aperture, f/8, the 1024 grid, at half the default glare. The lamps overhead give six-point stars; their ghosts are the faint violet over the windows. ACES fitted tonemapping and TAA in both; the plugin runs before TAA.</p>
+    <p class="cap">Drag across the image. Left: Bevy's <code>Bloom::NATURAL</code>. Right: the plugin with a 6-blade aperture, f/8, the 1024 grid. The spotlights overhead give six-point stars, and the light strips glare; the faint violet over the windscreen is a ghost of the lamps. ACES fitted tonemapping and TAA in both; the plugin runs before TAA.</p>
   </div>
 </div></header>
 
@@ -107,7 +107,7 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
   </div>
   <p class="cap" id="cmpCap"></p>
   <h3 style="margin-top:28px">In motion</h3>
-  <p>The showroom's camera sequence, 22 seconds at 60 fps, rendered offscreen at 1280×720 with the same settings. Eight spotlights hang over the car, each a light and a visible lamp, and hidden uplights wash the walls. When the camera looks up into the lamps they throw stars and ghosts, and glare comes and goes on reflections in the paint, with no popping, because nothing is tied to a light.</p>
+  <p>The showroom's camera sequence, 22 seconds at 60 fps, rendered offscreen at 1280×720 with the same settings. Eight spotlights hang over the car, each a light and a visible lamp; light strips in the ceiling and on one wall, and a softbox on the other, give the paint its reflections; hidden uplights wash the walls. When the camera looks up into the lamps they throw stars and ghosts, and glare comes and goes on reflections in the paint, with no popping, because nothing is tied to a light.</p>
   <video src="studio-shots.mp4" controls loop muted playsinline style="width:100%;border-radius:6px;background:#000"></video>
   <p class="cap">"[FREE] BMW M3 E30" by Martin Trafas, CC-BY 4.0, from Sketchfab. The paint is replaced with red metal under a thin clear coat, so the light it reflects is red.</p>
 </div></section>
@@ -192,7 +192,7 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
 <script>
 {
 const scenes=[
-  {id:'studio',name:'Showroom',cap:'A BMW M3 under eight spotlights, exposure EV 14, 6-blade aperture, 1024 grid, half the default glare. The stars are the lamps.'},
+  {id:'studio',name:'Showroom',cap:'A BMW M3 under eight spotlights and light strips, exposure EV 14, 6-blade aperture, 1024 grid. The stars are the lamps.'},
   {id:'sun',name:'Sun behind pillars',cap:'A low sun just off centre, Bevy\'s atmosphere, exposure EV 14. Procedural test scene.'},
   {id:'night',name:'Night street',cap:'Sixteen 200,000-nit street lamps exposed for the dark at EV 5. At the physical f/8 strength the halo veils the frame, as a real lens shooting into such lamps would. Procedural test scene.'},
   {id:'points',name:'Point sources',cap:'Five emitters from 100,000 to 10,000,000 nits and a 400-nit card, exposure EV 9.7. Used for the accuracy check.'}
