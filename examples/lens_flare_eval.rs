@@ -209,12 +209,6 @@ fn main() {
         },
     ))
     .insert_resource(scene)
-    // The showroom shades deferred, for its screen-space reflections.
-    .insert_resource(if scene == Scene::Studio {
-        bevy::pbr::DefaultOpaqueRendererMethod::deferred()
-    } else {
-        bevy::pbr::DefaultOpaqueRendererMethod::forward()
-    })
     .insert_resource(ClearColor(Color::BLACK))
     .insert_resource(GlobalAmbientLight::NONE)
     .insert_resource(Frame::default())
@@ -385,14 +379,6 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
                 environment,
                 // Sharpens the spotlights' shadows where the tyres meet the floor.
                 bevy::pbr::ContactShadows::default(),
-                // The car in its plinth. Not on the paint, smoother, where the lamps'
-                // reflections sparkle, nor on the floor around the plinth, rougher, which
-                // reflects the walls where screen-space rays would run off the screen.
-                bevy::pbr::ScreenSpaceReflections {
-                    min_perceptual_roughness: 0.14..0.16,
-                    max_perceptual_roughness: 0.35..0.5,
-                    ..default()
-                },
             ));
         }
         Scene::Night => {
@@ -805,10 +791,9 @@ fn spawn_showroom_rig(
     materials: &mut Assets<StandardMaterial>,
 ) {
     const LENS_RADIUS: f32 = 0.07;
-    const HEIGHT: f32 = 4.2;
+    const HEIGHT: f32 = ROOM_HEIGHT - 0.6;
     let housing = meshes.add(Cylinder::new(LENS_RADIUS + 0.025, 0.24));
     let lens = meshes.add(Circle::new(LENS_RADIUS));
-    let bar = meshes.add(Cuboid::new(0.06, 0.06, 7.0));
     let dark_metal = materials.add(StandardMaterial {
         base_color: Color::srgb(0.02, 0.02, 0.022),
         metallic: 1.0,
@@ -821,8 +806,6 @@ fn spawn_showroom_rig(
         // In cd/m², so the camera's exposure applies, as to the lights. (Bevy's default, 0,
         // reads emissive as a multiple of the exposure's white.)
         emissive_exposure_weight: 1.0,
-        // Forward: the deferred path ignores the exposure weight.
-        opaque_render_method: bevy::material::OpaqueRendererMethod::Forward,
         ..default()
     });
     // Candela on axis, times 4π: Bevy gives a spotlight's intensity as the luminous power of a
@@ -833,16 +816,35 @@ fn spawn_showroom_rig(
         * LENS_RADIUS
         * 4.0
         * std::f32::consts::PI;
+    let aluminium = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.75, 0.75, 0.76),
+        metallic: 1.0,
+        perceptual_roughness: 0.4,
+        ..default()
+    });
     for x in [-1.7, 1.7] {
-        commands.spawn((
-            Mesh3d(bar.clone()),
-            MeshMaterial3d(dark_metal.clone()),
-            Transform::from_xyz(x, HEIGHT + 0.2, 0.0),
-        ));
+        spawn_truss(
+            commands,
+            meshes,
+            &aluminium,
+            Vec3::new(x, HEIGHT + 0.12, 0.0),
+            7.0,
+        );
         for z in [-2.4, -0.8, 0.8, 2.4] {
             let at = Vec3::new(-0.25 * x, 0.6, 0.7 * z);
             // Looking along the beam: -Z is the beam's direction.
             let pose = Transform::from_xyz(x, HEIGHT, z).looking_at(at, Vec3::Y);
+            // The clamp and stem the lamp hangs from, on the truss's bottom chords.
+            commands.spawn((
+                Mesh3d(meshes.add(Cylinder::new(0.012, 0.12))),
+                MeshMaterial3d(dark_metal.clone()),
+                Transform::from_xyz(x, HEIGHT + 0.06, z),
+            ));
+            commands.spawn((
+                Mesh3d(meshes.add(Cuboid::new(0.34, 0.05, 0.08))),
+                MeshMaterial3d(dark_metal.clone()),
+                Transform::from_xyz(x, HEIGHT + 0.12, z),
+            ));
             commands.spawn((
                 SpotLight {
                     intensity: lumens,
@@ -871,6 +873,62 @@ fn spawn_showroom_rig(
                 Transform::from_translation(pose.translation - pose.forward() * 0.005)
                     .with_rotation(Quat::from_rotation_arc(Vec3::Z, pose.forward().into())),
             ));
+        }
+    }
+}
+
+/// A box truss, as stage lights hang from: four tube chords `SIDE` apart along Z, `length` long,
+/// laced with diagonals on every face, its bottom face centred on `bottom`, and hung from the
+/// ceiling by rods.
+fn spawn_truss(
+    commands: &mut Commands,
+    meshes: &mut Assets<Mesh>,
+    material: &Handle<StandardMaterial>,
+    bottom: Vec3,
+    length: f32,
+) {
+    const SIDE: f32 = 0.29;
+    const BAY: f32 = 0.5;
+    let mut tube = |a: Vec3, b: Vec3, radius: f32| {
+        let d = b - a;
+        commands.spawn((
+            Mesh3d(meshes.add(Cylinder::new(radius, d.length()))),
+            MeshMaterial3d(material.clone()),
+            Transform::from_translation((a + b) / 2.0)
+                .with_rotation(Quat::from_rotation_arc(Vec3::Y, d.normalize())),
+        ));
+    };
+    let h = SIDE / 2.0;
+    // The chords' corners, around the truss.
+    let corners = [
+        Vec2::new(-h, 0.0),
+        Vec2::new(h, 0.0),
+        Vec2::new(h, SIDE),
+        Vec2::new(-h, SIDE),
+    ];
+    let at = |c: Vec2, z: f32| bottom + Vec3::new(c.x, c.y, z);
+    let half = length / 2.0;
+    for c in corners {
+        tube(at(c, -half), at(c, half), 0.024);
+    }
+    let bays = (length / BAY).round() as i32;
+    for i in 0..bays {
+        let (z0, z1) = (-half + i as f32 * BAY, -half + (i + 1) as f32 * BAY);
+        for f in 0..4 {
+            let (a, b) = (corners[f], corners[(f + 1) % 4]);
+            // Zigzag: alternate bays lean the other way.
+            let (a, b) = if i % 2 == 0 { (a, b) } else { (b, a) };
+            tube(at(a, z0), at(b, z1), 0.01);
+        }
+    }
+    // End frames, and rods up to the ceiling.
+    for z in [-half, half] {
+        for f in 0..4 {
+            tube(at(corners[f], z), at(corners[(f + 1) % 4], z), 0.01);
+        }
+        for c in [corners[2], corners[3]] {
+            let top = at(c, z * 0.8);
+            tube(top, Vec3::new(top.x, ROOM_HEIGHT, top.z), 0.006);
         }
     }
 }
@@ -904,8 +962,8 @@ fn spawn_showroom_room(
     let (half, height) = (ROOM_HALF, ROOM_HEIGHT);
     let x_wall = surface(WALL, Vec3::X, 0.9, 0.0);
     let z_wall = surface(WALL, Vec3::Z, 0.9, 0.0);
-    // A soft sheen on the plinth, which reflects the car; the floor around it is duller still.
-    let plinth = surface(FLOOR, Vec3::Y, 0.22, 0.5);
+    // A satin plinth; the floor around it is duller still.
+    let plinth = surface(FLOOR, Vec3::Y, 0.45, 0.3);
     let floor = surface(FLOOR, Vec3::Y, 0.6, 0.3);
     let mut slab = |size: Vec3| meshes.add(Cuboid::from_size(size));
     for side in [-1.0, 1.0] {
@@ -984,12 +1042,12 @@ fn contact_shadow() -> Image {
     )
 }
 
-/// The round plinth the car stands on: its radius and height, in metres.
+/// The round satin plinth the car stands on: its radius and height, in metres.
 const PLINTH: Vec2 = Vec2::new(3.2, 0.12);
 
 /// The showroom's floor half-size, x by z, and its height, in metres.
 const ROOM_HALF: Vec2 = Vec2::new(6.5, 8.5);
-const ROOM_HEIGHT: f32 = 4.8;
+const ROOM_HEIGHT: f32 = 4.0;
 
 /// The luminance of the showroom's walls, ceiling and floor, as fractions of
 /// [`STUDIO_RADIANCE`]: light grey walls, about a twelfth of the exposure's white, a black
@@ -1206,8 +1264,6 @@ fn spawn_showroom_panels(
                 base_color: Color::BLACK,
                 emissive: LinearRgba::WHITE * (STUDIO_RADIANCE * panel.value),
                 emissive_exposure_weight: 1.0,
-                // Forward: the deferred path ignores the exposure weight.
-                opaque_render_method: bevy::material::OpaqueRendererMethod::Forward,
                 ..default()
             })),
             Transform::from_translation(panel.center),
