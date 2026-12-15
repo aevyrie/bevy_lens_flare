@@ -816,19 +816,22 @@ fn spawn_showroom_rig(
         * LENS_RADIUS
         * 4.0
         * std::f32::consts::PI;
-    let aluminium = materials.add(StandardMaterial {
-        base_color: Color::srgb(0.75, 0.75, 0.76),
-        metallic: 1.0,
-        perceptual_roughness: 0.4,
+    // Powder-coated black, as a showroom's rig is.
+    // Matte, so the light ceiling doesn't sheen it grey.
+    let truss = materials.add(StandardMaterial {
+        base_color: Color::srgb(0.01, 0.01, 0.01),
+        perceptual_roughness: 0.8,
+        reflectance: 0.1,
         ..default()
     });
     for x in [-1.7, 1.7] {
         spawn_truss(
             commands,
             meshes,
-            &aluminium,
+            &truss,
             Vec3::new(x, HEIGHT + 0.12, 0.0),
-            7.0,
+            // Wall to wall, its ends in the walls.
+            2.0 * ROOM_HALF.y + 0.2,
         );
         for z in [-2.4, -0.8, 0.8, 2.4] {
             let at = Vec3::new(-0.25 * x, 0.6, 0.7 * z);
@@ -878,8 +881,7 @@ fn spawn_showroom_rig(
 }
 
 /// A box truss, as stage lights hang from: four tube chords `SIDE` apart along Z, `length` long,
-/// laced with diagonals on every face, its bottom face centred on `bottom`, and hung from the
-/// ceiling by rods.
+/// laced with diagonals on every face, its bottom face centred on `bottom`.
 fn spawn_truss(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
@@ -921,14 +923,9 @@ fn spawn_truss(
             tube(at(a, z0), at(b, z1), 0.01);
         }
     }
-    // End frames, and rods up to the ceiling.
     for z in [-half, half] {
         for f in 0..4 {
             tube(at(corners[f], z), at(corners[(f + 1) % 4], z), 0.01);
-        }
-        for c in [corners[2], corners[3]] {
-            let top = at(c, z * 0.8);
-            tube(top, Vec3::new(top.x, ROOM_HEIGHT, top.z), 0.006);
         }
     }
 }
