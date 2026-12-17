@@ -373,9 +373,9 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
             };
             camera.insert((
                 studio_camera(0.0),
-                // A little under the room's middle grey, so the red paint isn't lit so bright
-                // that the tonemapper bleaches it toward pink.
-                Exposure { ev100: 14.5 },
+                // Dark enough that the red paint, under the room and the spotlights, isn't lit
+                // so bright that the tonemapper bleaches it toward pink.
+                Exposure { ev100: 14.9 },
                 environment,
                 // Sharpens the spotlights' shadows where the tyres meet the floor.
                 bevy::pbr::ContactShadows::default(),
@@ -502,7 +502,6 @@ fn setup_scene(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut media: ResMut<Assets<ScatteringMedium>>,
-    mut images: ResMut<Assets<Image>>,
 ) {
     let emissive = |materials: &mut Assets<StandardMaterial>, color: LinearRgba| {
         materials.add(StandardMaterial {
@@ -614,7 +613,7 @@ fn setup_scene(
                 Loading,
             ));
             spawn_showroom_rig(&mut commands, &mut meshes, &mut materials);
-            spawn_showroom_room(&mut commands, &mut meshes, &mut materials, &mut images);
+            spawn_showroom_room(&mut commands, &mut meshes, &mut materials);
             spawn_showroom_panels(&mut commands, &mut meshes, &mut materials);
         }
         Scene::Neon | Scene::Arcade => {
@@ -773,13 +772,14 @@ fn model_scene(scene: Scene) -> ModelScene {
 }
 
 /// The luminance of a showroom spotlight's lens as seen, in cd/m²: the LED's, seen through the
-/// lens, about 3500 times the exposure's white (about 3 × 10⁵ cd/m² at the showroom's EV 14.5).
+/// lens, about 2500 times the exposure's white (about 4 × 10⁵ cd/m² at the showroom's EV 14.9).
 /// Seen directly, the lamps throw the scene's strongest stars and ghosts.
 const LAMP_LUMINANCE: f32 = 1.0e9;
 
 /// The luminance of a spotlight's beam averaged over its lens, in cd/m², which sets the light's
-/// strength. Far below [`LAMP_LUMINANCE`]: the LED fills little of the lens.
-const BEAM_LUMINANCE: f32 = 3.0e6;
+/// strength: bright enough that the beams' pools and the car's shadows show against the light
+/// ceiling's light. Below [`LAMP_LUMINANCE`]: the LED fills little of the lens.
+const BEAM_LUMINANCE: f32 = 1.0e8;
 
 /// Two rows of four spotlights on bars above the car, each aimed at the car's body. Each is a
 /// light and a visible fixture: a dark housing with a lens of [`LAMP_LUMINANCE`]. The light's
@@ -938,7 +938,6 @@ fn spawn_showroom_room(
     commands: &mut Commands,
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
-    images: &mut Assets<Image>,
 ) {
     // Matte black, as a showroom's is, to hide the rig and the lamps' housings.
     let ceiling = materials.add(StandardMaterial {
@@ -996,53 +995,6 @@ fn spawn_showroom_room(
         MeshMaterial3d(floor),
         Transform::from_xyz(0.0, -0.1, 0.0),
     ));
-    // A soft shadow under the car. The environment's light reaches the floor there unblocked,
-    // as Bevy's has no occlusion, and the car would float.
-    commands.spawn((
-        Mesh3d(meshes.add(Plane3d::new(Vec3::Y, Vec2::new(1.5, 3.0)))),
-        MeshMaterial3d(materials.add(StandardMaterial {
-            base_color_texture: Some(images.add(contact_shadow())),
-            alpha_mode: AlphaMode::Multiply,
-            unlit: true,
-            ..default()
-        })),
-        Transform::from_xyz(0.0, 0.003, 0.0),
-    ));
-}
-
-/// The texture of the car's contact shadow: a multiplier on the floor's light, darkest under
-/// the car's footprint, about 1.7 m by 4.3 m, and fading out past it.
-fn contact_shadow() -> Image {
-    use bevy::render::render_resource::{Extent3d, TextureDimension};
-    let (w, h) = (96u32, 192u32);
-    let mut data = Vec::with_capacity((w * h * 4) as usize);
-    for y in 0..h {
-        for x in 0..w {
-            // In metres from the middle, the texture spanning 3 m by 6 m.
-            let p = Vec2::new(
-                (x as f32 + 0.5) / w as f32 * 3.0 - 1.5,
-                (y as f32 + 0.5) / h as f32 * 6.0 - 3.0,
-            );
-            // Distance outside a rounded box of the car's footprint.
-            let q = p.abs() - Vec2::new(0.65, 1.9);
-            let outside = q.max(Vec2::ZERO).length() + q.max_element().min(0.0) - 0.15;
-            let s = (1.0 - (outside / 0.6 + 0.4)).clamp(0.0, 1.0);
-            let shade = 1.0 - 0.75 * s * s * (3.0 - 2.0 * s);
-            let v = (shade.powf(1.0 / 2.2) * 255.0) as u8;
-            data.extend([v, v, v, 255]);
-        }
-    }
-    Image::new(
-        Extent3d {
-            width: w,
-            height: h,
-            depth_or_array_layers: 1,
-        },
-        TextureDimension::D2,
-        data,
-        TextureFormat::Rgba8UnormSrgb,
-        default(),
-    )
 }
 
 /// The showroom's floor half-size, x by z, and its height, in metres.
@@ -1139,8 +1091,8 @@ fn model_camera(model: &ModelScene, t: f32) -> Transform {
     Transform::from_translation(from).looking_at(at, Vec3::Y)
 }
 
-/// The showroom's luminance in cd/m² for a [`Panel::value`] of 1: about a seventh of the
-/// exposure's white (about 3 × 10⁵ cd/m² at EV 14.5).
+/// The showroom's luminance in cd/m² for a [`Panel::value`] of 1: about a tenth of the
+/// exposure's white (about 4 × 10⁵ cd/m² at EV 14.9).
 const STUDIO_RADIANCE: f32 = 40_000.0;
 
 /// A rectangular light panel on the showroom's ceiling or walls.
