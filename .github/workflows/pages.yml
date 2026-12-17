@@ -1,0 +1,38 @@
+# Publishes the report (report/) to GitHub Pages whenever it changes on main. The report's
+# images and videos are rendered locally (they need a GPU) and committed with it.
+name: Pages
+
+on:
+  push:
+    branches: [main]
+    paths: [report/**, .github/workflows/pages.yml]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Assemble the site
+        run: |
+          mkdir _site
+          cp report/*.html report/*.jpg report/*.png report/*.mp4 _site/
+          rm _site/index.template.html
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: _site
+      - id: deployment
+        uses: actions/deploy-pages@v4
