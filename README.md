@@ -1,6 +1,6 @@
 # bevy_lens_flare
 
-Lens glare and ghosts for Bevy 0.20, by convolution. The HDR image is convolved with the
+Lens glare and ghosts for Bevy (tracking its main branch), by convolution. The HDR image is convolved with the
 lens's point spread function by FFT, so every bright pixel (the sun, a lamp, a specular glint)
 gets a starburst, halo and (when turned on) ghosts, with no sprites or per-light setup. It
 replaces Bevy's `Bloom`.
