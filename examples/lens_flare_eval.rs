@@ -2,7 +2,7 @@
 //!
 //! Scenes (`LF_SCENE`): `points` (HDR point sources on black, for measuring the convolution),
 //! `sun` (a low sun through an earth atmosphere, behind pillars), `night` (a street of lamps),
-//! `studio` (a Porsche 911 on a plinth in a showroom, under a rig of visible spotlights; `LF_CAR=bmw` for a
+//! `studio` (a Porsche 911 in a showroom, under a rig of visible spotlights; `LF_CAR=bmw` for a
 //! BMW M3; `LF_ANIMATE=1` plays a
 //! sequence of camera shots, some looking up into the lamps), `neon` (a neon-signed building at night), `arcade` (a tavern lit by fire and lamps).
 //! `LF_ANIMATE=1` moves the point sources, or moves the camera.
@@ -605,11 +605,11 @@ fn setup_scene(
                         "scenes/free_bmw_m3_e30.glb"
                     },
                 ))),
-                // To a real 911's length, 4.29 m, with its tyres on the plinth.
+                // To a real 911's length, 4.29 m, with its tyres on the floor.
                 if porsche {
-                    Transform::from_xyz(0.0, PLINTH.y - 0.1, 0.0).with_scale(Vec3::splat(0.83))
+                    Transform::from_xyz(0.0, -0.1, 0.0).with_scale(Vec3::splat(0.83))
                 } else {
-                    Transform::from_xyz(0.0, PLINTH.y, 0.0)
+                    Transform::default()
                 },
                 Loading,
             ));
@@ -959,8 +959,7 @@ fn spawn_showroom_room(
     let (half, height) = (ROOM_HALF, ROOM_HEIGHT);
     let x_wall = surface(WALL, Vec3::X, 0.9, 0.0);
     let z_wall = surface(WALL, Vec3::Z, 0.9, 0.0);
-    // A satin plinth; the floor around it is duller still.
-    let plinth = surface(FLOOR, Vec3::Y, 0.45, 0.3);
+    // Satin: the light ceiling's and the walls' reflections in it are blurred.
     let floor = surface(FLOOR, Vec3::Y, 0.6, 0.3);
     let mut slab = |size: Vec3| meshes.add(Cuboid::from_size(size));
     // White up to the black band, which the ceiling's paint runs down into.
@@ -997,11 +996,6 @@ fn spawn_showroom_room(
         MeshMaterial3d(floor),
         Transform::from_xyz(0.0, -0.1, 0.0),
     ));
-    commands.spawn((
-        Mesh3d(meshes.add(Cylinder::new(PLINTH.x, PLINTH.y).mesh().resolution(128))),
-        MeshMaterial3d(plinth),
-        Transform::from_xyz(0.0, PLINTH.y / 2.0, 0.0),
-    ));
     // A soft shadow under the car. The environment's light reaches the floor there unblocked,
     // as Bevy's has no occlusion, and the car would float.
     commands.spawn((
@@ -1012,7 +1006,7 @@ fn spawn_showroom_room(
             unlit: true,
             ..default()
         })),
-        Transform::from_xyz(0.0, PLINTH.y + 0.003, 0.0),
+        Transform::from_xyz(0.0, 0.003, 0.0),
     ));
 }
 
@@ -1050,9 +1044,6 @@ fn contact_shadow() -> Image {
         default(),
     )
 }
-
-/// The round satin plinth the car stands on: its radius and height, in metres.
-const PLINTH: Vec2 = Vec2::new(3.2, 0.12);
 
 /// The showroom's floor half-size, x by z, and its height, in metres.
 const ROOM_HALF: Vec2 = Vec2::new(6.5, 8.5);
