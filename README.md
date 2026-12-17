@@ -5,7 +5,7 @@ lens's point spread function by FFT, so every bright pixel (the sun, a lamp, a s
 gets a starburst, halo and (when turned on) ghosts, with no sprites or per-light setup. It
 replaces Bevy's `Bloom`.
 
-The [report](https://adilettante.dev/bevy_lens_flare/) covers the method, its accuracy and its
+The [report](https://aevyrie.github.io/bevy_lens_flare/) covers the method, its accuracy and its
 cost, with comparisons to Bloom. It is built from `report/` on every push to `main`.
 
 - **Glare**: the PSF is computed from an n-blade iris, with dust and scratches, summed over
