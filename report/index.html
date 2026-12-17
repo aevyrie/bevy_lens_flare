@@ -109,8 +109,8 @@ footer a{color:#fff}
       <p class="lede">A plugin that replaces Bloom. It convolves the HDR image with the diffraction pattern of a real aperture, so every bright pixel, a lamp, the sun or a glint in the paint, flares in the shape and colour a lens would give it. No sprites, no light lists.</p>
     </div>
     <div class="acts">
-      <a class="btn" href="https://github.com/aevyrie/bevy_lens_flare">Source on GitHub</a>
-      <a class="btn ghost" href="#compare">Compare with Bloom</a>
+      <a class="btn" href="demo/?scene=studio">Try it live</a>
+      <a class="btn ghost" href="https://github.com/aevyrie/bevy_lens_flare">Source on GitHub</a>
     </div>
   </div>
   <video src="studio-shots.mp4" poster="studio-flare.jpg" autoplay loop muted playsinline aria-label="A red Porsche 911 in a white showroom, the camera moving around it; the spotlights overhead throw six-point stars"></video>
@@ -235,7 +235,7 @@ App::new()
       <h3>The example</h3>
       <p><code>lens_flare_eval</code> has the <code>studio</code> showroom, <code>neon</code>, <code>arcade</code>, and three procedural test scenes: <code>sun</code>, <code>night</code> and <code>points</code>. The downloaded models are not in the repository.</p>
       <div class="code"><button type="button" data-copy="run1">Copy</button><pre><code id="run1">LF_PLAY=1 LF_SCENE=studio LF_ANIMATE=1 cargo run --release --example lens_flare_eval</code></pre></div>
-      <p>It also runs in the browser on WebGPU, with every setting in the page. With <code>--lan</code> the server uses HTTPS with a self-signed certificate, so other machines get WebGPU too.</p>
+      <p>It also runs in the browser on WebGPU, with every setting in the page: <a href="demo/?scene=studio">try the live demo</a> (Chrome, Edge or Safari 26; about 60 MB, plus up to 100 MB for a scene's model). To serve it yourself, build and run the server below; with <code>--lan</code> it uses HTTPS with a self-signed certificate, so other machines get WebGPU too.</p>
       <div class="code"><button type="button" data-copy="run2">Copy</button><pre><code id="run2">tools/build-web.sh && tools/.venv/bin/python tools/serve-web.py 8790 target-web/site</code></pre></div>
     </div>
     <div>
