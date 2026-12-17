@@ -4,7 +4,4 @@
 *.hdr16
 *.f32
 /tools/.venv
-/report/*.jpg
-/report/*.png
-/report/*.mp4
 /assets/scenes
