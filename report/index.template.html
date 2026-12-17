@@ -104,7 +104,7 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
   <h3 style="margin-top:28px">In motion</h3>
   <p>The showroom's camera sequence, 22 seconds at 60 fps, rendered offscreen at 1280×720 with the same settings. A white showroom with a black ceiling: a light ceiling of fifteen tiles and an LED line along each wall give the paint its reflections, and eight spotlights hang over it from black trusses, each a light and a visible lamp. When the camera looks up into the lamps they throw stars, and glare comes and goes on reflections in the paint, with no popping, because nothing is tied to a light.</p>
   <video src="studio-shots.mp4" controls loop muted playsinline style="width:100%;border-radius:6px;background:#000"></video>
-  <p class="cap">"FREE 1975 Porsche 911 (930) Turbo" by Lionsharp Studios, CC-BY 4.0, from Sketchfab. The paint is replaced with red pigment under a clear coat. The lamps hang from black box trusses spanning the room, within a black band at the top of the walls that hides the rig.</p>
+  <p class="cap">"FREE 1975 Porsche 911 (930) Turbo" by Lionsharp Studios, CC-BY 4.0, from Sketchfab. The paint is replaced with a glossy red; Bevy 0.20's clear coat breaks under SSAO's normal prepass. The lamps hang from black box trusses spanning the room, within a black band at the top of the walls that hides the rig.</p>
 </div></section>
 
 <section class="band" id="method"><div class="wrap">
@@ -187,7 +187,7 @@ ul{padding-left:1.2em;max-width:68ch}li{margin-bottom:.5em}
 <script>
 {
 const scenes=[
-  {id:'studio',name:'Showroom',cap:'A Porsche 911 in a white showroom under a light ceiling and eight spotlights casting the car's shadows, exposure EV 14.9, 6-blade aperture, 1024 grid. The stars are the lamps.'},
+  {id:'studio',name:'Showroom',cap:'A Porsche 911 in a white showroom under a light ceiling and eight spotlights that cast shadows, with SSAO, exposure EV 14.9, 6-blade aperture, 1024 grid. The stars are the lamps.'},
   {id:'sun',name:'Sun behind pillars',cap:'A low sun just off centre, Bevy\'s atmosphere, exposure EV 14. Procedural test scene.'},
   {id:'night',name:'Night street',cap:'Sixteen 200,000-nit street lamps exposed for the dark at EV 5. At the physical f/8 strength the halo veils the frame, as a real lens shooting into such lamps would. Procedural test scene.'},
   {id:'points',name:'Point sources',cap:'Five emitters from 100,000 to 10,000,000 nits and a 400-nit card, exposure EV 9.7. Used for the accuracy check.'}
