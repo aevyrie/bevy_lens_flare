@@ -171,6 +171,11 @@ fn main() {
                 primary_window: Some(Window {
                     canvas: Some("#bevy".into()),
                     fit_canvas_to_parent: true,
+                    // One pixel per CSS pixel: on a 2x display that's a quarter of the pixels,
+                    // and the screen-space passes (reflections, AO, contact shadows) cost per
+                    // pixel. The browser upscales the canvas.
+                    resolution: bevy::window::WindowResolution::default()
+                        .with_scale_factor_override(1.0),
                     prevent_default_event_handling: true,
                     ..default()
                 }),
@@ -209,6 +214,12 @@ fn main() {
         },
     ))
     .insert_resource(scene)
+    // The showroom shades deferred, for its screen-space reflections.
+    .insert_resource(if scene == Scene::Studio {
+        bevy::pbr::DefaultOpaqueRendererMethod::deferred()
+    } else {
+        bevy::pbr::DefaultOpaqueRendererMethod::forward()
+    })
     .insert_resource(ClearColor(Color::BLACK))
     .insert_resource(GlobalAmbientLight::NONE)
     .insert_resource(Frame::default())
@@ -379,6 +390,19 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
                 environment,
                 // Sharpens the spotlights' shadows where the tyres meet the floor.
                 bevy::pbr::ContactShadows::default(),
+                // Shadows' detail is chosen around this camera, which renders offscreen when
+                // headless.
+                bevy::camera::ShadowLodOrigin,
+                // The floor's blurred reflections of the car and the room. Not on the paint,
+                // smoother, where the lamps' reflections sparkle.
+                bevy::pbr::ScreenSpaceReflections {
+                    min_perceptual_roughness: 0.15..0.2,
+                    max_perceptual_roughness: 0.4..0.5,
+                    // Deep enough that rays from the floor into the car's hidden underside
+                    // hit the body, rather than missing and reflecting the light ceiling.
+                    thickness: 5.0,
+                    ..default()
+                },
                 // Darkens the room's light where the car meets the floor and in its creases. Its
                 // radius in metres: about the gap under the car.
                 bevy::pbr::ScreenSpaceAmbientOcclusion {
@@ -812,6 +836,8 @@ fn spawn_showroom_rig(
         // In cd/m², so the camera's exposure applies, as to the lights. (Bevy's default, 0,
         // reads emissive as a multiple of the exposure's white.)
         emissive_exposure_weight: 1.0,
+        // Forward: the deferred path ignores the exposure weight.
+        opaque_render_method: bevy::material::OpaqueRendererMethod::Forward,
         ..default()
     });
     // Candela on axis, times 4π: Bevy gives a spotlight's intensity as the luminous power of a
@@ -964,8 +990,8 @@ fn spawn_showroom_room(
     let (half, height) = (ROOM_HALF, ROOM_HEIGHT);
     let x_wall = surface(WALL, Vec3::X, 0.9, 0.0);
     let z_wall = surface(WALL, Vec3::Z, 0.9, 0.0);
-    // Satin: the light ceiling's and the walls' reflections in it are blurred.
-    let floor = surface(FLOOR, Vec3::Y, 0.6, 0.3);
+    // Somewhat rough: its screen-space reflections of the car and the room are softened.
+    let floor = surface(FLOOR, Vec3::Y, 0.3, 0.3);
     let mut slab = |size: Vec3| meshes.add(Cuboid::from_size(size));
     // White up to the black band, which the ceiling's paint runs down into.
     let white = height - BAND;
@@ -1038,29 +1064,22 @@ fn polish_car(
     }
     for (entity, name, material) in &parts {
         // The Porsche's clear coat is a second, textured shell over the paint, which speckles;
-        // the paint's own gloss replaces it. `material_0` is its baked ground shadow, which
+        // the paint's own clear coat replaces it. `material_0` is its baked ground shadow, which
         // the spotlights' shadows and SSAO replace.
         if name.0 == "coat" || name.0 == "material_0" {
             commands.entity(entity).insert(Visibility::Hidden);
-        }
-        // Bevy 0.20's clear coat turns white when normals come from the prepass, as they do
-        // under SSAO (fixed upstream in bevyengine/bevy#26861): no clear coats.
-        if let Some(mut part) = materials.get_mut(&material.0)
-            && part.clearcoat > 0.0
-        {
-            part.clearcoat = 0.0;
         }
         if (name.0 == "BMW_E30_M3_PAINT" || name.0 == "paint")
             && let Some(mut paint) = materials.get_mut(&material.0)
         {
             paint.base_color = Color::linear_rgb(0.3, 0.008, 0.006);
-            // One glossy layer, as sharp as Bevy allows, standing in for pigment under a clear
-            // coat.
-            paint.perceptual_roughness = 0.0;
+            paint.perceptual_roughness = 0.12;
             paint.metallic = 0.0;
             paint.metallic_roughness_texture = None;
-            // A clear coat's 4% reflectance.
-            paint.reflectance = 0.5;
+            // The gloss is the clear coat's; the pigment under it adds little of its own.
+            paint.reflectance = 0.1;
+            paint.clearcoat = 1.0;
+            paint.clearcoat_perceptual_roughness = 0.02;
         }
     }
 }
@@ -1232,6 +1251,8 @@ fn spawn_showroom_panels(
                 base_color: Color::BLACK,
                 emissive: LinearRgba::WHITE * (STUDIO_RADIANCE * panel.value),
                 emissive_exposure_weight: 1.0,
+                // Forward: the deferred path ignores the exposure weight.
+                opaque_render_method: bevy::material::OpaqueRendererMethod::Forward,
                 ..default()
             })),
             Transform::from_translation(panel.center),
@@ -1476,10 +1497,12 @@ fn studio_camera(t: f32) -> Transform {
             Vec3::new(3.3, 0.5, 4.6).lerp(Vec3::new(2.8, 0.5, 4.0), e),
             Vec3::new(0.2, 1.3, 0.0),
         ),
-        // Low along the flank, tracking from the nose to the tail, with the lit wall behind.
+        // Low along the flank, tracking from the nose to the tail with the lit wall behind,
+        // turning to keep the car in frame: it opens on the front three-quarter and settles on
+        // the rear.
         1 => {
-            let z = 2.4 - 4.6 * e;
-            look(Vec3::new(3.4, 0.4, z), Vec3::new(0.0, 0.5, z - 0.8))
+            let z = 2.8 - 5.6 * e;
+            look(Vec3::new(3.4, 0.4, z), Vec3::new(0.0, 0.5, 0.8 - 1.6 * e))
         }
         // Low at the rear three-quarter, drifting sideways, so the lamps sweep across the top of
         // the frame.

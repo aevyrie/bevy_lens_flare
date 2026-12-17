@@ -29,7 +29,6 @@ jobs:
         run: |
           mkdir _site
           cp report/*.html report/*.jpg report/*.png report/*.mp4 _site/
-          rm _site/index.template.html
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:

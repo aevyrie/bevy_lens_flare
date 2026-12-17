@@ -5,8 +5,9 @@ edition = "2024"
 publish = false
 
 [dependencies]
-# Latest Bevy release. `webgpu` only affects the web build; `hdr` loads .hdr skies.
-bevy = { version = "0.20.1", features = ["webgpu", "hdr", "exr"] }
+# Bevy's main branch, pinned: the plugin tracks main. `webgpu` only affects the web build; `hdr`
+# loads .hdr skies.
+bevy = { git = "https://github.com/bevyengine/bevy", rev = "277894e176939340d808f8e277536874b20c7229", features = ["webgpu", "hdr", "exr"] }
 bytemuck = "1"
 # CPU FFT for building the kernels when settings change.
 rustfft = "6.4"
@@ -15,7 +16,7 @@ wgpu = { version = "30", default-features = false, optional = true }
 
 # The demo's downloaded models have JPEG textures.
 [dev-dependencies]
-bevy = { version = "0.20.1", features = ["jpeg"] }
+bevy = { git = "https://github.com/bevyengine/bevy", rev = "277894e176939340d808f8e277536874b20c7229", features = ["jpeg", "bluenoise_texture"] }
 # For the studio scene's half-float environment maps.
 half = "2"
 
