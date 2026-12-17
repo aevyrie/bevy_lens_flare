@@ -379,6 +379,12 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
                 environment,
                 // Sharpens the spotlights' shadows where the tyres meet the floor.
                 bevy::pbr::ContactShadows::default(),
+                // Darkens the room's light where the car meets the floor and in its creases. Its
+                // radius in metres: about the gap under the car.
+                bevy::pbr::ScreenSpaceAmbientOcclusion {
+                    radius: 0.5,
+                    ..default()
+                },
             ));
         }
         Scene::Night => {
@@ -1032,22 +1038,29 @@ fn polish_car(
     }
     for (entity, name, material) in &parts {
         // The Porsche's clear coat is a second, textured shell over the paint, which speckles;
-        // the paint's own clear coat replaces it. `material_0` is its baked ground shadow,
-        // which the showroom's own replaces.
+        // the paint's own gloss replaces it. `material_0` is its baked ground shadow, which
+        // the spotlights' shadows and SSAO replace.
         if name.0 == "coat" || name.0 == "material_0" {
             commands.entity(entity).insert(Visibility::Hidden);
+        }
+        // Bevy 0.20's clear coat turns white when normals come from the prepass, as they do
+        // under SSAO (fixed upstream in bevyengine/bevy#26861): no clear coats.
+        if let Some(mut part) = materials.get_mut(&material.0)
+            && part.clearcoat > 0.0
+        {
+            part.clearcoat = 0.0;
         }
         if (name.0 == "BMW_E30_M3_PAINT" || name.0 == "paint")
             && let Some(mut paint) = materials.get_mut(&material.0)
         {
             paint.base_color = Color::linear_rgb(0.3, 0.008, 0.006);
-            paint.perceptual_roughness = 0.12;
+            // One glossy layer, as sharp as Bevy allows, standing in for pigment under a clear
+            // coat.
+            paint.perceptual_roughness = 0.0;
             paint.metallic = 0.0;
             paint.metallic_roughness_texture = None;
-            // The gloss is the clear coat's; the pigment under it adds little of its own.
-            paint.reflectance = 0.1;
-            paint.clearcoat = 1.0;
-            paint.clearcoat_perceptual_roughness = 0.02;
+            // A clear coat's 4% reflectance.
+            paint.reflectance = 0.5;
         }
     }
 }
