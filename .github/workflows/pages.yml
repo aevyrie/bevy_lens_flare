@@ -1,5 +1,6 @@
 # Publishes the report (report/) to GitHub Pages whenever it changes on main. The report's
-# images and videos are rendered locally (they need a GPU) and committed with it.
+# images and videos are rendered locally (they need a GPU) and committed with it; the WebGPU demo
+# comes from the `demo` release (tools/publish-demo.sh).
 name: Pages
 
 on:
@@ -29,6 +30,13 @@ jobs:
         run: |
           mkdir _site
           cp report/*.html report/*.jpg report/*.png report/*.mp4 _site/
+      - name: Add the WebGPU demo
+        # Built locally by tools/publish-demo.sh: it needs the models, which aren't in the repository.
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p _site/demo
+          gh release download demo --repo "$GITHUB_REPOSITORY" --pattern demo-site.tar.gz --output - | tar -xz -C _site/demo
       - uses: actions/configure-pages@v5
       - uses: actions/upload-pages-artifact@v3
         with:
