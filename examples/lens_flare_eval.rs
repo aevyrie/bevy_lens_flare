@@ -28,6 +28,7 @@
 //! - `LF_SIZE=WxH`: offscreen size, 1920x1080 by default. `LF_FOV`: vertical field of view in
 //!   degrees, 40 by default.
 //! - `LF_LENS=triplet|tessar|wide|tele|eye`, `LF_UNCOATED=1`, `LF_APERTURE=pupil|reflector`,
+//!   `LF_GLARE=bloom` (Bevy's bloom by FFT), `LF_AFTER_TAA=0|1` (run after TAA),
 //!   `LF_EYE=1` (the human eye preset), `LF_MASK=path` (an aperture mask image under `assets/`).
 //! - `LF_PAN=from,to,seconds,pitch`: turns the camera from one yaw to another (degrees), for
 //!   clips of lights passing through the frame. `LF_T0=seconds` starts the animation that far in,
@@ -490,6 +491,14 @@ fn lens_flare_from_env(scene: Scene) -> LensFlare {
     let mut flare = LensFlare::default();
     if scene == Scene::Studio {
         flare.aperture.blades = 6;
+    }
+    // `LF_GLARE=bloom`: Bevy's bloom by FFT, before the settings below.
+    if std::env::var("LF_GLARE").as_deref() == Ok("bloom") {
+        flare = LensFlare::bevy_bloom();
+    }
+    // `LF_AFTER_TAA=0|1`: run before or after temporal antialiasing.
+    if let Ok(v) = std::env::var("LF_AFTER_TAA") {
+        flare.after_taa = v == "1";
     }
     // `LF_EYE=1`: the human eye's preset, before the settings below.
     if flag("LF_EYE") {
