@@ -99,10 +99,11 @@ const GHOST_SCALE: u32 = 2;
 ///
 /// This replaces [`Bloom`](bevy::post_process::bloom::Bloom); don't use both on one camera.
 ///
-/// It runs before temporal antialiasing, which suits it: TAA averages frames after compressing
-/// them (`x / (1 + x)`), which takes most of the light from small bright things that move, such
-/// as lamps seen from a moving camera. Run after TAA, the glare from them would be about a third
-/// as bright. Run before, the glare already holds that light, and TAA smooths it with the rest.
+/// By default it runs before temporal antialiasing. TAA averages frames after compressing them
+/// (`x / (1 + x)`), which takes light from small bright things that move, such as lamps seen
+/// from a moving camera: run after TAA, their glare is weaker while the camera moves. Run before,
+/// the glare holds that light, and since glare is linear, TAA's averaging of it is the glare of
+/// the averaged image. [`after_taa`](Self::after_taa) runs it after instead, as Bevy's bloom does.
 ///
 /// Limitations:
 /// - Only what is on screen flares: a light just outside the view casts no ghosts.
@@ -143,6 +144,25 @@ pub struct LensFlare {
     /// of its width, and the rest keeps the glare from wrapping around the screen. Larger is
     /// sharper and slower.
     pub resolution: u32,
+    /// What spreads the light: a lens's diffraction and scattering (the default), or the same
+    /// blur as Bevy's `Bloom`, for comparing.
+    pub glare: Glare,
+    /// Run after temporal antialiasing rather than before, as Bevy's bloom does. Off by
+    /// default; on in [`bevy_bloom`](Self::bevy_bloom). See the type's docs for the difference.
+    pub after_taa: bool,
+}
+
+/// What spreads the light in a [`LensFlare`].
+#[derive(Reflect, Clone, Copy, Default, PartialEq, Debug)]
+pub enum Glare {
+    /// A lens's diffraction through the [`aperture`](LensFlare::aperture), and the
+    /// [`halo`](LensFlare::halo) from scattering.
+    #[default]
+    Lens,
+    /// The same blur as Bevy's `Bloom::NATURAL`, fitted to its output. The aperture, halo,
+    /// starburst size and f-number don't apply. At [`intensity`](LensFlare::intensity) `1.0`,
+    /// it matches Bloom's.
+    Bloom,
 }
 
 impl Default for LensFlare {
@@ -156,11 +176,26 @@ impl Default for LensFlare {
             lens: LensDesign::default(),
             ghost_intensity: 0.0,
             resolution: 512,
+            glare: Glare::Lens,
+            after_taa: false,
         }
     }
 }
 
 impl LensFlare {
+    /// Bevy's `Bloom::NATURAL`, done by FFT: the same blur, after temporal antialiasing like
+    /// Bloom, on the smallest grid, which is enough for its smooth glow. No ghosts. Bloom also
+    /// suppresses single very bright pixels ("fireflies"); this doesn't, so a still, tiny,
+    /// very bright highlight glows more than in Bloom.
+    pub fn bevy_bloom() -> Self {
+        Self {
+            glare: Glare::Bloom,
+            after_taa: true,
+            resolution: 256,
+            ..Self::default()
+        }
+    }
+
     /// Glare as a human eye sees it, rather than a camera: a round pupil about 4 mm across,
     /// with eyelashes, lens fibres and particles in the eye
     /// ([`Aperture::human_pupil`]), and the eye's optics ([`LensDesign::human_eye`]). The eye
@@ -313,11 +348,17 @@ impl Plugin for LensFlarePlugin {
                     prepare_textures.in_set(RenderSystems::PrepareResources),
                 ),
             )
+            // Each camera runs in one of the two, by its `after_taa`.
             .add_systems(
                 Core3d,
-                lens_flare
-                    .before(bevy::anti_alias::taa::temporal_anti_alias)
-                    .in_set(Core3dSystems::EarlyPostProcess),
+                (
+                    lens_flare::<false>
+                        .before(bevy::anti_alias::taa::temporal_anti_alias)
+                        .in_set(Core3dSystems::EarlyPostProcess),
+                    lens_flare::<true>
+                        .before(bevy::core_pipeline::tonemapping::tonemapping)
+                        .in_set(Core3dSystems::PostProcess),
+                ),
             );
         #[cfg(feature = "timing")]
         timing::install(app);
@@ -352,6 +393,7 @@ struct KernelKey {
     halo: f32,
     mask: MaskKey,
     ghosts: lens::GhostKey,
+    glare: Glare,
 }
 
 /// A view's kernels and FFT grids.
@@ -428,8 +470,8 @@ fn real_airy_fraction(f_number: f32) -> f32 {
 /// of the diffraction.
 fn glare_fraction(settings: &LensFlare, n: u32, region: UVec2) -> f32 {
     #[cfg(feature = "timing")]
-    if let Some((keep, _)) = timing::radial_profile() {
-        return 1.0 - keep;
+    if settings.glare == Glare::Bloom {
+        return ((1.0 - psf::BLOOM_KEEP) * settings.intensity.max(0.0)).min(1.0);
     }
     let airy = psf::effective_airy_radius(settings.starburst_size * region.y as f32, n as usize);
     let drawn = airy / region.y as f32;
@@ -476,6 +518,7 @@ fn prepare_kernels(
             halo: settings.halo,
             mask: MaskKey(mask.clone()),
             ghosts: ghost_setup.key(),
+            glare: settings.glare,
         };
         if cache.0.get(&entity).is_some_and(|k| k.key == key) {
             // The ghosts' brightness is applied per frame, so it can change freely.
@@ -483,15 +526,17 @@ fn prepare_kernels(
         }
 
         let start = bevy::platform::time::Instant::now();
-        #[cfg(feature = "timing")]
-        let kernels = match timing::radial_profile() {
-            Some((_, rings)) => {
-                psf::radial_kernel(rings, size.y as f32 / region.y as f32, n as usize)
-            }
-            None => psf::glare_kernel(&glare_settings(settings, region, mask), n as usize),
+        let kernels = match settings.glare {
+            Glare::Lens => psf::glare_kernel(&glare_settings(settings, region, mask), n as usize),
+            // Bloom keeps its share in place; the composite takes `1 - BLOOM_KEEP` for the
+            // glare, of which the rings are a small part: the rest of Bloom's light is lost.
+            Glare::Bloom => psf::radial_kernel(
+                &psf::BLOOM_RINGS,
+                region.y as f32,
+                1.0 - psf::BLOOM_KEEP,
+                n as usize,
+            ),
         };
-        #[cfg(not(feature = "timing"))]
-        let kernels = psf::glare_kernel(&glare_settings(settings, region, mask), n as usize);
         let ghosts = ghost_setup.ghosts();
         let disks = psf::disk_kernels(&settings.aperture, &ghosts.radii, n as usize);
         info!(
@@ -780,7 +825,8 @@ fn prepare_pipelines(
 }
 
 /// Runs the lens flare passes: see the top of `lens_flare.wesl`.
-pub fn lens_flare(
+/// Renders the effect for cameras whose `after_taa` is `AFTER_TAA`.
+pub fn lens_flare<const AFTER_TAA: bool>(
     view: ViewQuery<(Entity, &ViewTarget, &ExtractedLensFlare, &LensFlareTextures)>,
     pipeline: Res<LensFlarePipeline>,
     pipeline_cache: Res<PipelineCache>,
@@ -789,13 +835,16 @@ pub fn lens_flare(
     #[cfg(feature = "timing")] timing: Option<Res<timing::Timing>>,
     mut ctx: RenderContext,
 ) {
+    let (entity, view_target, extracted, textures) = view.into_inner();
+    if extracted.settings.after_taa != AFTER_TAA {
+        return;
+    }
     #[cfg(feature = "timing")]
     let timer = timing.as_deref();
     #[cfg(feature = "timing")]
     let timing = timer.and_then(|t| Some((t, t.claim()?)));
     #[cfg(not(feature = "timing"))]
     let timing: Option<(&(), u32)> = None;
-    let (entity, view_target, extracted, textures) = view.into_inner();
     let settings = &extracted.settings;
     let Some(kernels) = cache.0.get(&entity) else {
         return;

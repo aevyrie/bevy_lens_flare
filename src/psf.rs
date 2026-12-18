@@ -490,12 +490,48 @@ pub fn effective_airy_radius(airy_radius: f32, n: usize) -> f32 {
     1.22 * n as f32 / diameter
 }
 
+/// Bevy's `Bloom::NATURAL` as a radial blur, fitted to its output at 1920 x 1080: rings
+/// `(inner, outer, share)`, with radii as fractions of the image's height and `share` the
+/// fraction of each pixel's light the ring spreads evenly over its area. Bloom leaves
+/// [`BLOOM_KEEP`] of the light in place; the rings spread under 1%, and the rest is lost.
+pub const BLOOM_RINGS: [(f32, f32, f32); 19] = {
+    const H: f32 = 1080.0;
+    [
+        (0.5 / H, 1.5 / H, 0.000670),
+        (1.5 / H, 2.5 / H, 0.000755),
+        (2.5 / H, 3.5 / H, 0.000929),
+        (3.5 / H, 5.0 / H, 0.000738),
+        (5.0 / H, 7.0 / H, 0.001023),
+        (7.0 / H, 10.0 / H, 0.000621),
+        (10.0 / H, 14.0 / H, 0.000600),
+        (14.0 / H, 20.0 / H, 0.000442),
+        (20.0 / H, 28.0 / H, 0.000412),
+        (28.0 / H, 40.0 / H, 0.000312),
+        (40.0 / H, 56.0 / H, 0.000263),
+        (56.0 / H, 80.0 / H, 0.000237),
+        (80.0 / H, 112.0 / H, 0.000199),
+        (112.0 / H, 160.0 / H, 0.000190),
+        (160.0 / H, 224.0 / H, 0.000190),
+        (224.0 / H, 320.0 / H, 0.000218),
+        (320.0 / H, 448.0 / H, 0.000233),
+        (448.0 / H, 640.0 / H, 0.000287),
+        (640.0 / H, 900.0 / H, 0.000107),
+    ]
+};
+
+/// The share of the light Bevy's `Bloom::NATURAL` leaves in place.
+pub const BLOOM_KEEP: f32 = 0.848;
+
 /// A radially symmetric kernel for an `n` by `n` FFT grid, the same for every channel, from
-/// rings `(inner, outer, share)` in screen pixels: each ring spreads `share` of the light evenly
-/// over its area. `pixels_per_texel` is the grid texel's size on screen. For measuring other
-/// blurs, such as Bevy's bloom, with the FFT.
-#[cfg(feature = "timing")]
-pub fn radial_kernel(rings: &[(f32, f32, f32)], pixels_per_texel: f32, n: usize) -> Kernels {
+/// rings `(inner, outer, share)` whose radii are fractions of the image's height:
+/// `texels_per_height` is the image region's height in grid texels. Its sum is that of the
+/// shares, divided by `scale`.
+pub fn radial_kernel(
+    rings: &[(f32, f32, f32)],
+    texels_per_height: f32,
+    scale: f32,
+    n: usize,
+) -> Kernels {
     const SUB: usize = 4;
     let mut grid = Grid::new(n);
     for y in 0..n {
@@ -504,8 +540,8 @@ pub fn radial_kernel(rings: &[(f32, f32, f32)], pixels_per_texel: f32, n: usize)
             let mut value = 0.0;
             for sy in 0..SUB {
                 for sx in 0..SUB {
-                    let px = (dx + (sx as f32 + 0.5) / SUB as f32 - 0.5) * pixels_per_texel;
-                    let py = (dy + (sy as f32 + 0.5) / SUB as f32 - 0.5) * pixels_per_texel;
+                    let px = (dx + (sx as f32 + 0.5) / SUB as f32 - 0.5) / texels_per_height;
+                    let py = (dy + (sy as f32 + 0.5) / SUB as f32 - 0.5) / texels_per_height;
                     let r = px.hypot(py);
                     for &(inner, outer, share) in rings {
                         if r >= inner && r < outer {
@@ -515,7 +551,10 @@ pub fn radial_kernel(rings: &[(f32, f32, f32)], pixels_per_texel: f32, n: usize)
                     }
                 }
             }
-            grid.data[y * n + x].re = value * pixels_per_texel.powi(2) / (SUB * SUB) as f32;
+            // Each subsample stands for 1 / SUB² of a texel, whose area is 1 / texels_per_height²
+            // in height units.
+            grid.data[y * n + x].re =
+                value / (SUB * SUB) as f32 / texels_per_height.powi(2) / scale;
         }
     }
     let psf = grid.data.iter().map(|c| [c.re; 3]).collect();

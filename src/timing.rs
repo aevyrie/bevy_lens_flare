@@ -37,35 +37,6 @@ pub(crate) fn repeat() -> u32 {
     })
 }
 
-/// `LF_KERNEL`: a file of rings `inner outer share` (screen pixels), one per line, after a
-/// line `# keep <share>`: the light left in place. The glare kernel is then that radial blur,
-/// for measuring other blurs, such as Bevy's bloom, with the FFT.
-pub(crate) fn radial_profile() -> Option<&'static (f32, Vec<(f32, f32, f32)>)> {
-    static PROFILE: std::sync::OnceLock<Option<(f32, Vec<(f32, f32, f32)>)>> =
-        std::sync::OnceLock::new();
-    PROFILE
-        .get_or_init(|| {
-            let text = std::fs::read_to_string(std::env::var("LF_KERNEL").ok()?).ok()?;
-            let mut keep = 1.0;
-            let mut rings = Vec::new();
-            for line in text.lines() {
-                if let Some(v) = line.strip_prefix("# keep ") {
-                    keep = v.trim().parse().ok()?;
-                    continue;
-                }
-                let v: Vec<f32> = line
-                    .split_whitespace()
-                    .filter_map(|t| t.parse().ok())
-                    .collect();
-                if let [inner, outer, share] = v[..] {
-                    rings.push((inner, outer, share / (1.0 - keep)));
-                }
-            }
-            Some((keep, rings))
-        })
-        .as_ref()
-}
-
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU8, Ordering},
