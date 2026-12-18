@@ -24,6 +24,10 @@
 //    gets the glare and the ghosts added. `intensity` here is the glare's share of the light,
 //    set from the lens's diffraction.
 //
+// The grids are stored column by column: element (x, y) is at `x * size + y`. The passes over
+// every column then read and write memory in order, and only the passes over the image region's
+// rows, a fraction of the grid, read across it.
+//
 // Each FFT is one workgroup per line, held in workgroup memory, transformed with radix-2
 // Cooley-Tukey butterflies after a bit-reversed load. The multiplies, the downsample and the
 // copies into textures are done in the FFT passes' loads and stores, so that the grid makes as
@@ -149,7 +153,7 @@ fn fft_rows_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invo
     }
     butterflies(-1.0, thread, N);
     for (var x = thread; x < N; x += THREADS) {
-        data[y * N + x] = line[x];
+        data[x * N + y] = line[x];
     }
 }
 
@@ -160,13 +164,13 @@ fn fft_columns_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
     for (var y = thread; y < N; y += THREADS) {
         var value = vec4(0.0);
         if y < params.region.y {
-            value = data[y * N + x];
+            value = data[x * N + y];
         }
         line[slot(y, LOG2_N)] = value;
     }
     butterflies(-1.0, thread, N);
     for (var y = thread; y < N; y += THREADS) {
-        data[y * N + x] = line[y];
+        data[x * N + y] = line[y];
     }
 }
 
@@ -177,9 +181,9 @@ fn fft_columns_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
 //   R K_r + i G K_g = X (K_r + K_g) / 2 + X' (K_r - K_g) / 2
 @if(COMPUTE)
 fn times_glare(x: u32, y: u32) -> vec4<f32> {
-    let i = y * N + x;
+    let i = x * N + y;
     let s = spectrum[i];
-    let sm = spectrum[((N - y) % N) * N + (N - x) % N];
+    let sm = spectrum[((N - x) % N) * N + (N - y) % N];
     let conj_sm = vec2(sm.x, -sm.y);
     let k = glare_kernel[i];
     let rg = s.xy * (k.r + k.g) * 0.5 + conj_sm * (k.r - k.g) * 0.5;
@@ -196,7 +200,7 @@ fn fft_columns_inverse_glare(@builtin(workgroup_id) group: vec3<u32>, @builtin(l
     butterflies(1.0, thread, N);
     // Only the image region's rows are transformed back.
     for (var y = thread; y < params.region.y; y += THREADS) {
-        data[y * N + x] = line[y] * (1.0 / f32(N));
+        data[x * N + y] = line[y] * (1.0 / f32(N));
     }
 }
 
@@ -205,7 +209,7 @@ fn fft_columns_inverse_glare(@builtin(workgroup_id) group: vec3<u32>, @builtin(l
 fn fft_rows_inverse_glare(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
     let y = group.x;
     for (var x = thread; x < N; x += THREADS) {
-        line[slot(x, LOG2_N)] = data[y * N + x];
+        line[slot(x, LOG2_N)] = data[x * N + y];
     }
     butterflies(1.0, thread, N);
     for (var x = thread; x < params.region.x; x += THREADS) {
@@ -221,7 +225,7 @@ fn fft_rows_inverse_glare(@builtin(workgroup_id) group: vec3<u32>, @builtin(loca
 fn full_frequency(x: u32, y: u32) -> u32 {
     let fx = select(x, x + N - H, x >= H / 2u);
     let fy = select(y, y + N - H, y >= H / 2u);
-    return fy * N + fx;
+    return fx * N + fy;
 }
 
 // Transforms back column `x` of the low frequencies of the spectrum times one aperture-disk
@@ -239,7 +243,7 @@ fn columns_inverse_disk(x: u32, thread: u32, swap: bool) {
     }
     butterflies(1.0, thread, H);
     for (var y = thread; y < H; y += THREADS) {
-        data[y * H + x] = line[y] * (1.0 / f32(H));
+        data[x * H + y] = line[y] * (1.0 / f32(H));
     }
 }
 
@@ -260,7 +264,7 @@ fn fft_columns_inverse_disk_b(@builtin(workgroup_id) group: vec3<u32>, @builtin(
 fn fft_rows_inverse_blur(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
     let y = group.x;
     for (var x = thread; x < H; x += THREADS) {
-        line[slot(x, LOG2_N - 1u)] = data[y * H + x];
+        line[slot(x, LOG2_N - 1u)] = data[x * H + y];
     }
     butterflies(1.0, thread, H);
     for (var x = thread; x < H; x += THREADS) {

@@ -16,9 +16,9 @@ use bevy::{
     math::Vec2,
     reflect::{Reflect, std_traits::ReflectDefault},
 };
-use std::sync::Arc;
 use rustfft::{FftPlanner, num_complex::Complex32};
 use std::f32::consts::{PI, TAU};
+use std::sync::Arc;
 
 /// The wavelength the monochrome pattern is computed at, in nanometres.
 const REFERENCE_WAVELENGTH: f32 = 550.0;
@@ -119,7 +119,11 @@ pub enum Obstruction {
     /// `count` thin opaque lines pointing outwards from radius `inner` to the edge, each
     /// covering `coverage` of its share of the circle: a radial grating, which spreads light
     /// into a coloured ring around a source, as the fibres of the eye's lens do.
-    RadialLines { count: u32, inner: f32, coverage: f32 },
+    RadialLines {
+        count: u32,
+        inner: f32,
+        coverage: f32,
+    },
 }
 
 impl Default for Aperture {
@@ -215,7 +219,8 @@ impl Aperture {
         self.obstructions
             .retain(|o| !matches!(o, Obstruction::Dust { .. }));
         if amount > 0.0 {
-            self.obstructions.push(Obstruction::Dust { amount, seed: 0 });
+            self.obstructions
+                .push(Obstruction::Dust { amount, seed: 0 });
         }
         self
     }
@@ -342,7 +347,8 @@ impl Mask {
         self.shapes.iter().any(|shape| match *shape {
             Obstruction::Line { start, end, width } => {
                 let along = end - start;
-                let t = ((p - start).dot(along) / along.length_squared().max(1e-12)).clamp(0.0, 1.0);
+                let t =
+                    ((p - start).dot(along) / along.length_squared().max(1e-12)).clamp(0.0, 1.0);
                 p.distance(start + along * t) < width * 0.5
             }
             Obstruction::Disk { center, radius } => p.distance(center) < radius,
@@ -699,7 +705,10 @@ mod tests {
             let values: Vec<f32> = half.data.iter().map(|c| c.re).collect();
             let max = values.iter().copied().fold(f32::MIN, f32::max);
             let min = values.iter().copied().fold(f32::MAX, f32::min);
-            assert!(min > -0.01 * max, "disk {slot}: ripple {min} against peak {max}");
+            assert!(
+                min > -0.01 * max,
+                "disk {slot}: ripple {min} against peak {max}"
+            );
         }
     }
 

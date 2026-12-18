@@ -25,18 +25,18 @@ use bevy::{
     ecs::{
         component::Component,
         entity::{Entity, EntityHashMap},
+        message::MessageReader,
         query::{QueryItem, With},
         reflect::ReflectComponent,
         resource::Resource,
         schedule::IntoScheduleConfigs,
-        message::MessageReader,
         system::{Commands, Query, Res, ResMut},
     },
     image::Image,
-    log::warn,
-    platform::collections::{HashMap, HashSet},
     log::info,
+    log::warn,
     math::UVec2,
+    platform::collections::{HashMap, HashSet},
     reflect::{Reflect, std_traits::ReflectDefault},
     render::{
         Render, RenderApp, RenderStartup, RenderSystems,
@@ -513,10 +513,13 @@ fn prepare_kernels(
             entity,
             ViewKernels {
                 key,
-                glare: storage("lens_flare_glare_kernel", &kernels.glare),
+                glare: storage(
+                    "lens_flare_glare_kernel",
+                    &column_major(&kernels.glare, n as usize),
+                ),
                 disks: disks
                     .iter()
-                    .map(|pair| storage("lens_flare_disk_kernels", pair))
+                    .map(|pair| storage("lens_flare_disk_kernels", &column_major(pair, n as usize)))
                     .collect(),
                 bin_count: ghosts.radii.len() as u32,
                 ghosts: ghosts.ghosts,
@@ -525,6 +528,11 @@ fn prepare_kernels(
             },
         );
     }
+}
+
+/// A row-major `n` x `n` grid stored column by column, as the shader keeps its grids.
+fn column_major(grid: &[[f32; 4]], n: usize) -> Vec<[f32; 4]> {
+    (0..n * n).map(|i| grid[(i % n) * n + i / n]).collect()
 }
 
 fn prepare_textures(

@@ -338,8 +338,9 @@ fn read_back(timing: Option<Res<Timing>>) {
                             sorted.sort_by(f64::total_cmp);
                             let pct = |p: usize| sorted[(sorted.len() - 1) * p / 100];
                             info!(
-                                "lens flare timing, {name}: GPU ms over {} frames: p10 {:.3}, median {:.3}, p90 {:.3}, max {:.3}",
+                                "lens flare timing, {name}: GPU ms over {} frames: min {:.3}, p10 {:.3}, median {:.3}, p90 {:.3}, max {:.3}",
                                 sorted.len(),
+                                pct(0),
                                 pct(10),
                                 pct(50),
                                 pct(90),
