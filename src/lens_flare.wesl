@@ -9,7 +9,8 @@
 //    channels.
 // 2. `fft_columns_forward`: the grid becomes its spectrum.
 // 3. Glare: `fft_columns_inverse_glare` multiplies each column of the spectrum by the glare
-//    kernel's spectrum as it loads it, and keeps only the image region's rows;
+//    kernel's spectrum as it loads it, and keeps only the image region's rows. Each workgroup
+//    does a pair of opposite columns, whose spectra both of them need;
 //    `fft_rows_inverse_glare` transforms those rows back and writes the image region into a
 //    texture.
 // 4. Ghost blurs, for each blur radius: `fft_columns_inverse_disk_a` / `_b` multiply the
@@ -102,22 +103,55 @@ fn slot(i: u32, log2: u32) -> u32 {
     return reverseBits(i) >> (32u - log2);
 }
 
+// Both complex numbers of `v` times `w`.
+@if(COMPUTE)
+fn times(w: vec2<f32>, v: vec4<f32>) -> vec4<f32> {
+    return vec4(complex_mul(w, v.xy), complex_mul(w, v.zw));
+}
+
 // Transforms `line`, whose first `len` (`1 << log2`, at most `N`) elements were loaded in
 // bit-reversed order. `sign` is -1 for the forward transform and 1 for the inverse; the inverse's
 // 1 / len scale is left to the caller's store.
+//
+// Radix-2 stages are done two at a time, as one radix-4 stage: each thread loads four elements,
+// does both stages' butterflies on them in registers, and stores them back. That halves the trips
+// through workgroup memory and the barriers between them. An odd last stage is done alone.
 @if(COMPUTE)
 fn butterflies(sign: f32, thread: u32, len: u32) {
     workgroupBarrier();
-    for (var half = 1u; half < len; half <<= 1u) {
+    var half = 1u;
+    for (; (half << 1u) < len; half <<= 2u) {
+        // The stages of span `half` and `2 * half`, over blocks of `4 * half` elements.
+        for (var g = thread; g < len / 4u; g += THREADS) {
+            let k = g & (half - 1u);
+            let i = ((g - k) << 2u) + k;
+            let angle = sign * PI * f32(k) / f32(half << 1u);
+            let w2 = vec2(cos(angle), sin(angle));
+            let w1 = complex_mul(w2, w2);
+            let a0 = line[i];
+            let a1 = times(w1, line[i + half]);
+            let a2 = line[i + 2u * half];
+            let a3 = times(w1, line[i + 3u * half]);
+            let b0 = a0 + a1;
+            let b1 = a0 - a1;
+            let b2 = times(w2, a2 + a3);
+            // The second pair's twiddle is a quarter turn further on.
+            let b3 = times(complex_mul(w2, vec2(0.0, sign)), a2 - a3);
+            line[i] = b0 + b2;
+            line[i + 2u * half] = b0 - b2;
+            line[i + half] = b1 + b3;
+            line[i + 3u * half] = b1 - b3;
+        }
+        workgroupBarrier();
+    }
+    if half < len {
         for (var b = thread; b < len / 2u; b += THREADS) {
             let k = b & (half - 1u);
             let i0 = ((b - k) << 1u) + k;
             let i1 = i0 + half;
             let angle = sign * PI * f32(k) / f32(half);
-            let w = vec2(cos(angle), sin(angle));
+            let wc = times(vec2(cos(angle), sin(angle)), line[i1]);
             let a = line[i0];
-            let c = line[i1];
-            let wc = vec4(complex_mul(w, c.xy), complex_mul(w, c.zw));
             line[i0] = a + wc;
             line[i1] = a - wc;
         }
@@ -174,33 +208,54 @@ fn fft_columns_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
     }
 }
 
-// The spectrum at `i` times the glare kernel's spectrum. The red and green channels share one
-// complex FFT, but have different kernels. Both kernels are real and symmetric, so with X the
-// packed spectrum and X' = conj(X(-k)):
+// The spectrum `s` at a frequency times the glare kernel's spectrum `k` there, given the spectrum
+// `sm` at the opposite frequency. The red and green channels share one complex FFT, but have
+// different kernels. Both kernels are real and symmetric, so with X the packed spectrum and
+// X' = conj(X(-k)):
 //   R(k) = (X + X') / 2,   G(k) = (X - X') / 2i
 //   R K_r + i G K_g = X (K_r + K_g) / 2 + X' (K_r - K_g) / 2
 @if(COMPUTE)
-fn times_glare(x: u32, y: u32) -> vec4<f32> {
-    let i = x * N + y;
-    let s = spectrum[i];
-    let sm = spectrum[((N - x) % N) * N + (N - y) % N];
+fn times_glare(s: vec4<f32>, sm: vec4<f32>, k: vec4<f32>) -> vec4<f32> {
     let conj_sm = vec2(sm.x, -sm.y);
-    let k = glare_kernel[i];
     let rg = s.xy * (k.r + k.g) * 0.5 + conj_sm * (k.r - k.g) * 0.5;
     return vec4(rg, s.zw * k.b);
 }
 
+// Transforms back column `x` and its opposite, column `N - x`, which each need the other's
+// spectrum. Doing both in one workgroup reads each column of the spectrum once; the kernel, the
+// same at opposite frequencies, is read once for both.
 @if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn fft_columns_inverse_glare(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
     let x = group.x;
-    for (var y = thread; y < N; y += THREADS) {
-        line[slot(y, LOG2_N)] = times_glare(x, y);
+    let xm = (N - x) % N;
+    // The opposite column's values, held until the first column is done.
+    var opposite: array<vec4<f32>, N / THREADS>;
+    for (var j = 0u; j < N / THREADS; j++) {
+        let y = thread + j * THREADS;
+        let s = spectrum[x * N + y];
+        let sm = spectrum[xm * N + (N - y) % N];
+        let k = glare_kernel[x * N + y];
+        line[slot(y, LOG2_N)] = times_glare(s, sm, k);
+        opposite[j] = times_glare(sm, s, k);
     }
     butterflies(1.0, thread, N);
     // Only the image region's rows are transformed back.
     for (var y = thread; y < params.region.y; y += THREADS) {
         data[x * N + y] = line[y] * (1.0 / f32(N));
+    }
+    // Columns 0 and N / 2 are their own opposites.
+    if xm == x {
+        return;
+    }
+    workgroupBarrier();
+    for (var j = 0u; j < N / THREADS; j++) {
+        let y = thread + j * THREADS;
+        line[slot((N - y) % N, LOG2_N)] = opposite[j];
+    }
+    butterflies(1.0, thread, N);
+    for (var y = thread; y < params.region.y; y += THREADS) {
+        data[xm * N + y] = line[y] * (1.0 / f32(N));
     }
 }
 

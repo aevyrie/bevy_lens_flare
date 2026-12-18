@@ -24,6 +24,19 @@ use bevy::{
         renderer::{RenderDevice, RenderQueue},
     },
 };
+/// How many times the transforms run per frame: `LF_REPEAT`, or 1. The compute pass's logged
+/// time is divided by it.
+pub(crate) fn repeat() -> u32 {
+    static REPEAT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
+    *REPEAT.get_or_init(|| {
+        std::env::var("LF_REPEAT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(1)
+            .max(1)
+    })
+}
+
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicU8, Ordering},
@@ -321,7 +334,7 @@ fn read_back(timing: Option<Res<Timing>>) {
                             * timing.period_ns as f64
                             * 1e-6
                     };
-                    let (compute, total) = (ms(1, 2), ms(0, 3));
+                    let (compute, total) = (ms(1, 2) / repeat() as f64, ms(0, 3));
                     let valid = |ms: f64| ms > 0.0 && ms < 1000.0;
                     if valid(compute) && valid(total) {
                         state.samples.push((compute, total));
