@@ -603,7 +603,7 @@ fn setup_camera(
         Msaa::Off,
     ));
     // Temporal antialiasing, which smooths the sparkle of thin chrome and highlights. The lens
-    // flare runs before it, so its glare keeps the light (see `LensFlare`). The point sources
+    // flare runs after it, on the smoothed image (see `LensFlare::after_taa`). The point sources
     // are measured, so they are left exact.
     if *scene != Scene::Points {
         camera.insert(bevy::anti_alias::taa::TemporalAntiAliasing::default());
