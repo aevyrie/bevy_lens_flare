@@ -41,8 +41,7 @@ select{background:#0d0e12;color:#ecebe6;border:1px solid #2a2b33;border-radius:6
     <label><span>Intensity <output id="intensity-out"></output></span><input id="intensity" type="range" min="-2" max="2" step="0.05" value="0"></label>
     <label><span>Halo <output id="halo-out"></output></span><input id="halo" type="range" min="0" max="0.6" step="0.01" value="0.15"></label>
     <label><span>Ghosts <output id="ghosts-out"></output></span><input id="ghosts" type="range" min="0" max="10" step="0.1" value="0"></label>
-    <label><span>Lens</span><select id="lens"><option value="0" selected>Double-Gauss 50 mm</option><option value="1">Cooke triplet</option><option value="2">Tessar</option><option value="3">Wide angle 24 mm</option><option value="4">Telephoto 180 mm</option><option value="5">Human eye</option></select></label>
-    <label id="blades-row"><span>Aperture</span><select id="blades"></select></label>
+    <label><span>Camera</span><select id="camera"></select></label>
     <label><span>f-number <output id="fnum-out"></output></span><input id="fnum" type="range" min="1.4" max="22" step="0.1" value="8"></label>
     <label><span>FFT grid</span><select id="res"><option>256</option><option selected>512</option><option>1024</option></select></label>
   </div>
@@ -54,8 +53,21 @@ const params=new URLSearchParams(location.search);
 const current=params.get('scene')||'studio';
 if(!params.get('scene'))history.replaceState(null,'','?scene=studio');
 document.getElementById('scenes').innerHTML=scenes.map(([id,name])=>`<a class="scene" href="?scene=${id}"${id===current?' aria-current="page"':''}>${name}</a>`).join(' ');
-const blades=document.getElementById('blades');
-blades.innerHTML='<option value="0">Round</option>'+[3,4,5,6,7,8,9,10,12,14,16].map(n=>`<option value="${n}"${n===(current==='studio'?6:3)?' selected':''}>${n} blades</option>`).join('')+'<option value="101">Reflecting telescope</option>';
+// Each preset is a whole camera: a lens design and the aperture it comes with.
+// blades: fewer than 3 is round, 100 the human pupil, 101 a reflecting telescope's mirrors.
+// lens: 0 double-Gauss, 1 Cooke triplet, 2 Tessar, 3 24 mm wide angle, 4 180 mm telephoto, 5 eye.
+const presets=[
+  {name:'50 mm double-Gauss, 6 blades',lens:0,blades:6,f:8,halo:0.15},
+  {name:'Cooke triplet, 10 blades',lens:1,blades:10,f:8,halo:0.15},
+  {name:'Tessar, 5 blades',lens:2,blades:5,f:8,halo:0.15},
+  {name:'24 mm wide angle, 7 blades',lens:3,blades:7,f:8,halo:0.15},
+  {name:'180 mm telephoto, 9 blades',lens:4,blades:9,f:8,halo:0.15},
+  {name:'Human eye',lens:5,blades:100,f:4,halo:0.4},
+  // Mirrors make no ghosts, so this one starts with none.
+  {name:'Reflecting telescope',lens:4,blades:101,f:8,halo:0.15,ghosts:0},
+];
+const camera=document.getElementById('camera');
+camera.innerHTML=presets.map((p,i)=>`<option value="${i}">${p.name}</option>`).join('');
 const $=id=>document.getElementById(id);
 // The showroom's own default, as in the example: less ghosting.
 let mode=0;
@@ -70,20 +82,17 @@ else{
     $('ghosts-out').value=(+$('ghosts').value).toFixed(1)+'×';
     $('fnum-out').value='f/'+(+$('fnum').value).toFixed(1);
     $('flare-only').hidden=mode!==0;
-    try{wasm.set_controls(mode,intensity,+$('halo').value,+$('ghosts').value,+blades.value,+$('fnum').value,+$('res').value,+$('lens').value);}catch(e){}
+    try{wasm.set_controls(mode,intensity,+$('halo').value,+$('ghosts').value,+presets[camera.value].blades,+$('fnum').value,+$('res').value,+presets[camera.value].lens);}catch(e){}
   };
   for(const b of document.querySelectorAll('#mode button'))b.onclick=()=>{mode=+b.dataset.mode;for(const o of document.querySelectorAll('#mode button'))o.setAttribute('aria-pressed',o===b);send();};
   for(const id of ['intensity','halo','ghosts','fnum'])$(id).oninput=send;
-  for(const id of ['blades','res'])$(id).onchange=send;
-  // The lens shapes only the ghosts, so picking one turns them on.
-  // The eye is a whole preset: its own lens, the pupil for an aperture, f/4 and more halo.
-  let cameraBlades=blades.value;
-  $('lens').onchange=()=>{
-    const eye=$('lens').value==='5';
-    if(eye&&blades.value!=='100'){cameraBlades=blades.value;blades.add(new Option('Human pupil','100'));blades.value='100';$('fnum').value=4;$('halo').value=0.4;}
-    if(!eye&&blades.value==='100'){blades.remove(blades.options.length-1);blades.value=cameraBlades;$('fnum').value=8;$('halo').value=0.15;}
-    $('blades-row').hidden=eye;
-    if(+$('ghosts').value===0)$('ghosts').value=1;
+  $('res').onchange=send;
+  // A preset sets the f-number and halo too. The lens shapes only the ghosts, so picking a
+  // camera turns them on at their physical strength.
+  camera.onchange=()=>{
+    const p=presets[camera.value];
+    $('fnum').value=p.f;$('halo').value=p.halo;
+    $('ghosts').value=p.ghosts??Math.max(+$('ghosts').value,1);
     send();
   };
   send();
