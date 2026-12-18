@@ -299,10 +299,18 @@ mod gpu_queue {
 
     fn post(path: &str) -> std::io::Result<(u32, String)> {
         let mut stream = TcpStream::connect(addr())?;
-        write!(stream, "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", addr())?;
+        write!(
+            stream,
+            "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            addr()
+        )?;
         let mut response = String::new();
         stream.read_to_string(&mut response)?;
-        let code = response.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        let code = response
+            .split(' ')
+            .nth(1)
+            .and_then(|c| c.parse().ok())
+            .unwrap_or(0);
         Ok((code, response))
     }
 
@@ -316,7 +324,8 @@ mod gpu_queue {
     fn request() -> std::io::Result<Option<Slot>> {
         let exclusive = std::env::var("LF_TIMING").is_ok();
         let label = std::env::var("LF_TAG").unwrap_or_else(|_| "lens flare".into());
-        let label = format!("lens flare {label}").replace(|c: char| !c.is_ascii_alphanumeric(), "+");
+        let label =
+            format!("lens flare {label}").replace(|c: char| !c.is_ascii_alphanumeric(), "+");
         let mut stream = TcpStream::connect(addr())?;
         write!(
             stream,
@@ -408,12 +417,11 @@ mod gpu_queue {
         // Loading (shader compiles, kernels) has frames that take seconds. Once it's done,
         // start the scene's frames on a fresh slot, so none of those lands at a slot's end.
         static LOADED: Mutex<bool> = Mutex::new(false);
-        let fresh = frame.started.is_some() && !std::mem::replace(&mut *LOADED.lock().unwrap(), true);
-        let left = SLOT
-            .lock()
-            .unwrap()
-            .as_ref()
-            .map_or(Duration::ZERO, |s| s.length.saturating_sub(s.start.elapsed()));
+        let fresh =
+            frame.started.is_some() && !std::mem::replace(&mut *LOADED.lock().unwrap(), true);
+        let left = SLOT.lock().unwrap().as_ref().map_or(Duration::ZERO, |s| {
+            s.length.saturating_sub(s.start.elapsed())
+        });
         let debug = std::env::var("LF_GPUQ_DEBUG").is_ok();
         if debug {
             eprintln!("gpuq frame, {:.2} s left", left.as_secs_f32());
@@ -961,7 +969,11 @@ fn animate(
     mut cameras: Query<&mut Transform, With<Camera3d>>,
 ) {
     let Some(f) = frame.scene_frame() else { return };
-    let t = f as f32 / 60.0 + std::env::var("LF_T0").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    let t = f as f32 / 60.0
+        + std::env::var("LF_T0")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0.0);
     if let Some(pan) = pan_env() {
         for mut transform in &mut cameras {
             let yaw = pan.yaw_at(t).to_radians();
@@ -1022,8 +1034,15 @@ fn pan_env() -> Option<Pan> {
         .split(',')
         .map(|x| x.trim().parse().ok())
         .collect::<Option<_>>()?;
-    let [from, to, seconds, pitch] = v[..] else { return None };
-    Some(Pan { from, to, seconds, pitch })
+    let [from, to, seconds, pitch] = v[..] else {
+        return None;
+    };
+    Some(Pan {
+        from,
+        to,
+        seconds,
+        pitch,
+    })
 }
 
 /// The sun scene's camera at `t` seconds: it walks left past the colonnade, so the sun passes
