@@ -24,7 +24,13 @@
 //! - `LF_HEADLESS=1`: no window.
 //! - `LF_INTENSITY`, `LF_BLADES`, `LF_GHOSTS` (ghost brightness), `LF_FNUMBER`, `LF_RES`,
 //!   `LF_STARBURST`, `LF_HALO`, `LF_ROUNDNESS`, `LF_DUST`: settings.
-//! - `LF_SIZE=WxH`: offscreen size, 1920x1080 by default.
+//! - `LF_SIZE=WxH`: offscreen size, 1920x1080 by default. `LF_FOV`: vertical field of view in
+//!   degrees, 40 by default.
+//! - `LF_LENS=triplet|tessar|wide|tele|eye`, `LF_UNCOATED=1`, `LF_APERTURE=pupil|reflector`,
+//!   `LF_EYE=1` (the human eye preset), `LF_MASK=path` (an aperture mask image under `assets/`).
+//! - `LF_PAN=from,to,seconds,pitch`: turns the camera from one yaw to another (degrees), for
+//!   clips of lights passing through the frame. `LF_T0=seconds` starts the animation that far in,
+//!   so a long clip can be rendered in short pieces.
 //! - `LF_TIMING=1`: log the GPU time of the lens flare's compute pass every 120 frames.
 
 use bevy::{
@@ -43,7 +49,7 @@ use bevy::{
         view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
     },
 };
-use bevy_lens_flare::{LensFlare, LensFlarePlugin};
+use bevy_lens_flare::{Aperture, Coating, LensDesign, LensFlare, LensFlarePlugin};
 
 #[derive(Resource, Clone, Copy, PartialEq, Eq, Debug)]
 enum Scene {
@@ -205,6 +211,11 @@ fn main() {
             ..default()
         });
     }
+    // Offscreen runs take turns on a shared GPU, if this machine queues it (see `gpu_queue`).
+    #[cfg(not(target_arch = "wasm32"))]
+    if headless {
+        gpu_queue::acquire();
+    }
     let mut app = App::new();
     app.add_plugins((
         plugins,
@@ -230,8 +241,185 @@ fn main() {
             .add_systems(Update, (apply_controls, report_frame_time, fly));
     } else {
         app.add_systems(Update, capture);
+        #[cfg(not(target_arch = "wasm32"))]
+        app.add_systems(First, gpu_queue::take_turns);
     }
     app.run();
+    #[cfg(not(target_arch = "wasm32"))]
+    gpu_queue::release();
+}
+
+/// Turns on a shared GPU, through the machine's `gpuq` daemon if one answers on
+/// `GPUQ_ADDR` (127.0.0.1:47474 by default): the GPU is lent in slots of at most 15 s, and a
+/// program still using it at the end of its slot is killed. A run takes a slot before it
+/// touches the GPU, and between frames, when the slot is nearly over, waits for the GPU to
+/// finish, gives the slot back and queues for the next one. Timed runs (`LF_TIMING`) take
+/// exclusive slots, others shared ones. Without a daemon, nothing changes.
+#[cfg(not(target_arch = "wasm32"))]
+mod gpu_queue {
+    use bevy::prelude::*;
+    use bevy::render::renderer::RenderDevice;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::TcpStream;
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    /// Time left in a slot at which a run hands it back: a few slow frames, and the GPU
+    /// finishing.
+    const MARGIN: Duration = Duration::from_millis(3000);
+
+    struct Slot {
+        token: String,
+        /// The request's stream: the slot is held while it is open.
+        _stream: BufReader<TcpStream>,
+        start: Instant,
+        length: Duration,
+    }
+
+    static SLOT: Mutex<Option<Slot>> = Mutex::new(None);
+    /// Whether a daemon answered: if not, the run goes on unqueued.
+    static QUEUED: Mutex<bool> = Mutex::new(false);
+
+    fn addr() -> String {
+        std::env::var("GPUQ_ADDR").unwrap_or_else(|_| "127.0.0.1:47474".into())
+    }
+
+    fn post(path: &str) -> std::io::Result<(u32, String)> {
+        let mut stream = TcpStream::connect(addr())?;
+        write!(stream, "POST {path} HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n", addr())?;
+        let mut response = String::new();
+        stream.read_to_string(&mut response)?;
+        let code = response.split(' ').nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+        Ok((code, response))
+    }
+
+    fn field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
+        let rest = &json[json.find(&format!("\"{key}\":"))? + key.len() + 3..];
+        let rest = rest.trim_start().trim_start_matches('"');
+        let end = rest.find(['"', ',', '}']).unwrap_or(rest.len());
+        Some(&rest[..end])
+    }
+
+    fn request() -> std::io::Result<Option<Slot>> {
+        let exclusive = std::env::var("LF_TIMING").is_ok();
+        let label = std::env::var("LF_TAG").unwrap_or_else(|_| "lens flare".into());
+        let label = format!("lens flare {label}").replace(|c: char| !c.is_ascii_alphanumeric(), "+");
+        let mut stream = TcpStream::connect(addr())?;
+        write!(
+            stream,
+            "POST /request?pid={}&label={label}&exclusive={} HTTP/1.1\r\nHost: {}\r\nContent-Length: 0\r\n\r\n",
+            std::process::id(),
+            exclusive as u8,
+            addr()
+        )?;
+        let mut reader = BufReader::new(stream);
+        let mut event = String::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            if reader.read_line(&mut line)? == 0 {
+                return Ok(None);
+            }
+            // The daemon answered but refused: never run unqueued then.
+            if line.starts_with("HTTP/") && !line.contains(" 200 ") {
+                panic!("gpuq refused the request: {}", line.trim());
+            }
+            let line = line.trim();
+            if std::env::var("LF_GPUQ_DEBUG").is_ok() {
+                eprintln!("gpuq< {line}");
+            }
+            if let Some(name) = line.strip_prefix("event:") {
+                event = name.trim().to_string();
+            } else if let Some(data) = line.strip_prefix("data:") {
+                match event.as_str() {
+                    "grant" => {
+                        let token = field(data, "token").unwrap_or_default().to_string();
+                        let (code, body) = post(&format!("/ack?token={token}"))?;
+                        if code != 200 {
+                            if std::env::var("LF_GPUQ_DEBUG").is_ok() {
+                                eprintln!("gpuq ack {code}: {body}");
+                            }
+                            return Ok(None);
+                        }
+                        let ms = body
+                            .rsplit_once("\r\n\r\n")
+                            .and_then(|(_, b)| field(b, "slot_ms")?.parse().ok())
+                            .unwrap_or(15_000);
+                        return Ok(Some(Slot {
+                            token,
+                            _stream: reader,
+                            start: Instant::now(),
+                            length: Duration::from_millis(ms),
+                        }));
+                    }
+                    "missed" => return Ok(None),
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Waits for a slot. Inside `gpuq run`, the enclosing slot is this run's: nothing to do.
+    pub fn acquire() {
+        if std::env::var("GPUQ_SLOT_DEADLINE").is_ok() {
+            return;
+        }
+        for _ in 0..20 {
+            match request() {
+                Ok(Some(slot)) => {
+                    *SLOT.lock().unwrap() = Some(slot);
+                    *QUEUED.lock().unwrap() = true;
+                    return;
+                }
+                // A grant acknowledged too late: queue again.
+                Ok(None) => continue,
+                // No daemon: run unqueued.
+                Err(_) => return,
+            }
+        }
+        panic!("gpuq: no slot after 20 attempts");
+    }
+
+    pub fn release() {
+        if let Some(slot) = SLOT.lock().unwrap().take() {
+            let _ = post(&format!("/done?token={}", slot.token));
+        }
+    }
+
+    /// Between frames: near the end of the slot, lets the GPU finish, hands the slot back
+    /// and waits for the next one.
+    pub fn take_turns(device: Option<Res<RenderDevice>>, frame: Res<super::Frame>) {
+        if !*QUEUED.lock().unwrap() {
+            return;
+        }
+        // Loading (shader compiles, kernels) has frames that take seconds. Once it's done,
+        // start the scene's frames on a fresh slot, so none of those lands at a slot's end.
+        static LOADED: Mutex<bool> = Mutex::new(false);
+        let fresh = frame.started.is_some() && !std::mem::replace(&mut *LOADED.lock().unwrap(), true);
+        let left = SLOT
+            .lock()
+            .unwrap()
+            .as_ref()
+            .map_or(Duration::ZERO, |s| s.length.saturating_sub(s.start.elapsed()));
+        let debug = std::env::var("LF_GPUQ_DEBUG").is_ok();
+        if debug {
+            eprintln!("gpuq frame, {:.2} s left", left.as_secs_f32());
+        }
+        if left > MARGIN && !fresh {
+            return;
+        }
+        if debug {
+            eprintln!("gpuq handing back");
+        }
+        // The render thread may still be drawing the last frame: let it submit, then wait
+        // for the GPU.
+        std::thread::sleep(Duration::from_millis(100));
+        if let Some(device) = device {
+            let _ = device.poll(bevy::render::render_resource::PollType::wait_indefinitely());
+        }
+        release();
+        acquire();
+    }
 }
 
 /// Frames since every asset loaded and pipelines compiled.
@@ -281,6 +469,33 @@ fn lens_flare_from_env(scene: Scene) -> LensFlare {
     if scene == Scene::Studio {
         flare.aperture.blades = 6;
     }
+    // `LF_EYE=1`: the human eye's preset, before the settings below.
+    if flag("LF_EYE") {
+        flare = LensFlare {
+            resolution: flare.resolution,
+            ..LensFlare::human_eye()
+        };
+    }
+    if let Ok(name) = std::env::var("LF_APERTURE") {
+        flare.aperture = match name.as_str() {
+            "pupil" => Aperture::human_pupil(),
+            "reflector" => Aperture::reflector(),
+            _ => flare.aperture,
+        };
+    }
+    if let Ok(name) = std::env::var("LF_LENS") {
+        flare.lens = match name.as_str() {
+            "triplet" => LensDesign::cooke_triplet(),
+            "tessar" => LensDesign::tessar(),
+            "wide" => LensDesign::wide_angle_24mm(),
+            "tele" => LensDesign::telephoto_180mm(),
+            "eye" => LensDesign::human_eye(),
+            _ => LensDesign::double_gauss(),
+        };
+    }
+    if flag("LF_UNCOATED") {
+        flare.lens.coating = Coating::None;
+    }
     if let Some(v) = env("LF_INTENSITY") {
         flare.intensity = v;
     }
@@ -291,7 +506,7 @@ fn lens_flare_from_env(scene: Scene) -> LensFlare {
         flare.aperture.roundness = v;
     }
     if let Some(v) = env("LF_DUST") {
-        flare.aperture.dust = v;
+        flare.aperture = flare.aperture.clone().with_dust(v);
     }
     if let Some(v) = env("LF_GHOSTS") {
         flare.ghost_intensity = v;
@@ -332,7 +547,12 @@ fn shot_list() -> Vec<u32> {
     shots
 }
 
-fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<Assets<Image>>) {
+fn setup_camera(
+    mut commands: Commands,
+    scene: Res<Scene>,
+    mut images: ResMut<Assets<Image>>,
+    asset_server: Res<AssetServer>,
+) {
     let hdr = flag("LF_HDR");
     let mut camera = commands.spawn((
         Camera3d::default(),
@@ -342,7 +562,11 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
             Tonemapping::AcesFitted
         },
         Projection::Perspective(PerspectiveProjection {
-            fov: 40f32.to_radians(),
+            fov: std::env::var("LF_FOV")
+                .ok()
+                .and_then(|v| v.parse::<f32>().ok())
+                .unwrap_or(40.0)
+                .to_radians(),
             ..default()
         }),
         Msaa::Off,
@@ -356,7 +580,12 @@ fn setup_camera(mut commands: Commands, scene: Res<Scene>, mut images: ResMut<As
     if flag("LF_BLOOM") {
         camera.insert(Bloom::NATURAL);
     } else if !flag("LF_OFF") {
-        camera.insert(lens_flare_from_env(*scene));
+        let mut flare = lens_flare_from_env(*scene);
+        // `LF_MASK=path`: an image under `assets/` as the aperture's mask.
+        if let Ok(path) = std::env::var("LF_MASK") {
+            flare.aperture.mask = Some(asset_server.load(path));
+        }
+        camera.insert(flare);
     }
     match *scene {
         Scene::Points => {
@@ -722,10 +951,18 @@ fn animate(
     mut cameras: Query<&mut Transform, With<Camera3d>>,
 ) {
     let Some(f) = frame.scene_frame() else { return };
+    let t = f as f32 / 60.0 + std::env::var("LF_T0").ok().and_then(|v| v.parse().ok()).unwrap_or(0.0);
+    if let Some(pan) = pan_env() {
+        for mut transform in &mut cameras {
+            let yaw = pan.yaw_at(t).to_radians();
+            let direction = Vec3::new(yaw.sin(), pan.pitch.to_radians().tan(), -yaw.cos());
+            transform.look_to(direction, Vec3::Y);
+        }
+        return;
+    }
     if !flag("LF_ANIMATE") {
         return;
     }
-    let t = f as f32 / 60.0;
     match *scene {
         Scene::Points => {
             for (mut transform, swing) in &mut swings {
@@ -750,6 +987,33 @@ fn animate(
         }
         Scene::Night => {}
     }
+}
+
+/// A camera pan from `LF_PAN=from,to,seconds,pitch`: the camera stays where the scene puts it
+/// and turns from yaw `from` to `to` (degrees, clockwise from looking down -z) at a steady rate,
+/// starting half a second in, while temporal antialiasing settles.
+struct Pan {
+    from: f32,
+    to: f32,
+    seconds: f32,
+    pitch: f32,
+}
+
+impl Pan {
+    fn yaw_at(&self, t: f32) -> f32 {
+        let s = ((t - 0.5) / self.seconds).clamp(0.0, 1.0);
+        self.from + (self.to - self.from) * s
+    }
+}
+
+fn pan_env() -> Option<Pan> {
+    let v: Vec<f32> = std::env::var("LF_PAN")
+        .ok()?
+        .split(',')
+        .map(|x| x.trim().parse().ok())
+        .collect::<Option<_>>()?;
+    let [from, to, seconds, pitch] = v[..] else { return None };
+    Some(Pan { from, to, seconds, pitch })
 }
 
 /// The sun scene's camera at `t` seconds: it walks left past the colonnade, so the sun passes

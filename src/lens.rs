@@ -17,126 +17,256 @@
 
 use bevy::{
     math::{UVec2, Vec4},
-    reflect::Reflect,
+    reflect::{Reflect, std_traits::ReflectDefault},
 };
 
 use crate::GpuGhost;
 
-/// One refracting surface of a lens prescription.
-#[derive(Clone, Copy, Debug)]
-struct Surface {
+/// One refracting surface of a lens, listed front to back in a [`LensDesign`].
+#[derive(Clone, Copy, Debug, PartialEq, Reflect)]
+pub struct LensSurface {
     /// Radius of curvature in mm, positive when the centre of curvature is behind the surface.
     /// `0.0` is flat.
-    radius: f32,
-    /// Distance to the next surface, in mm.
-    thickness: f32,
+    pub radius: f32,
+    /// Distance to the next surface along the axis, in mm.
+    pub thickness: f32,
     /// Refractive index (d line, 587.6 nm) of the medium after the surface. `1.0` is air.
-    n_d: f32,
-    /// Abbe number of that medium.
-    v_d: f32,
+    pub n_d: f32,
+    /// Abbe number of that medium, which sets how its index changes with wavelength. `0.0`
+    /// for none.
+    pub v_d: f32,
     /// Clear diameter, in mm.
-    diameter: f32,
+    pub diameter: f32,
 }
 
-/// A lens design whose internal reflections make the ghosts.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash, Reflect)]
-pub enum LensDesign {
-    /// A 50 mm f/2 double-Gauss, the classic normal lens: six elements in four groups, from
-    /// US patent 2,673,491.
-    #[default]
-    DoubleGauss,
-}
-
-impl LensDesign {
-    /// The surfaces in order from the front, and the index of the aperture stop. The stop is
-    /// listed as a flat surface of air.
-    fn prescription(self) -> (&'static [Surface], usize) {
-        match self {
-            LensDesign::DoubleGauss => (&DOUBLE_GAUSS, 5),
+impl LensSurface {
+    /// A surface followed by glass (or another medium) of index `n_d` and Abbe number `v_d`.
+    pub const fn new(radius: f32, thickness: f32, n_d: f32, v_d: f32, diameter: f32) -> Self {
+        Self {
+            radius,
+            thickness,
+            n_d,
+            v_d,
+            diameter,
         }
+    }
+
+    /// A surface followed by air.
+    pub const fn air(radius: f32, thickness: f32, diameter: f32) -> Self {
+        Self::new(radius, thickness, 1.0, 0.0, diameter)
+    }
+
+    /// The aperture stop: a flat opening in air, `diameter` across at its widest.
+    pub const fn stop(thickness: f32, diameter: f32) -> Self {
+        Self::air(0.0, thickness, diameter)
     }
 }
 
-/// US 2,673,491 (Tronnier), as tabulated in Smith, *Modern Lens Design*, scaled to 50 mm.
-const DOUBLE_GAUSS: [Surface; 11] = [
-    Surface {
-        radius: 29.475,
-        thickness: 3.76,
-        n_d: 1.670,
-        v_d: 47.1,
-        diameter: 25.2,
+/// The anti-reflection coating on a lens's air-glass surfaces, which sets how bright its ghosts
+/// are and tints them.
+#[derive(Clone, Copy, Debug, PartialEq, Reflect)]
+pub enum Coating {
+    /// Bare glass, as on lenses before the 1940s: about 4 to 6% reflected at each air-glass
+    /// surface, so the ghosts are bright and untinted.
+    None,
+    /// A single layer a quarter of a wavelength thick, which reflects least at `wavelength`
+    /// (nm) and tints the ghosts with the colours it reflects most.
+    QuarterWave {
+        /// The coating's refractive index.
+        index: f32,
+        /// The wavelength it is designed for, in nm.
+        wavelength: f32,
     },
-    Surface {
-        radius: 84.83,
-        thickness: 0.12,
-        n_d: 1.0,
-        v_d: 0.0,
-        diameter: 25.2,
-    },
-    Surface {
-        radius: 19.275,
-        thickness: 4.025,
-        n_d: 1.670,
-        v_d: 47.1,
-        diameter: 23.0,
-    },
-    Surface {
-        radius: 40.77,
-        thickness: 3.275,
-        n_d: 1.699,
-        v_d: 30.1,
-        diameter: 23.0,
-    },
-    Surface {
-        radius: 12.75,
-        thickness: 5.705,
-        n_d: 1.0,
-        v_d: 0.0,
-        diameter: 18.0,
-    },
-    Surface {
-        radius: 0.0,
-        thickness: 4.5,
-        n_d: 1.0,
-        v_d: 0.0,
-        diameter: 17.1,
-    },
-    Surface {
-        radius: -14.495,
-        thickness: 1.18,
-        n_d: 1.603,
-        v_d: 38.0,
-        diameter: 17.0,
-    },
-    Surface {
-        radius: 40.77,
-        thickness: 6.065,
-        n_d: 1.658,
-        v_d: 57.3,
-        diameter: 20.0,
-    },
-    Surface {
-        radius: -20.385,
-        thickness: 0.19,
-        n_d: 1.0,
-        v_d: 0.0,
-        diameter: 20.0,
-    },
-    Surface {
-        radius: 437.065,
-        thickness: 3.22,
-        n_d: 1.717,
-        v_d: 48.0,
-        diameter: 20.0,
-    },
-    Surface {
-        radius: -39.73,
-        thickness: 0.0,
-        n_d: 1.0,
-        v_d: 0.0,
-        diameter: 20.0,
-    },
-];
+}
+
+impl Coating {
+    /// Magnesium fluoride designed for 550 nm, the classic single coating: purple and amber
+    /// ghosts.
+    pub const MGF2: Self = Self::QuarterWave {
+        index: 1.38,
+        wavelength: 550.0,
+    };
+}
+
+/// A lens whose internal reflections make the ghosts: its surfaces from front to back, which of
+/// them is the aperture stop, and the coating on its air-glass surfaces.
+///
+/// Use one of the built-in designs, or describe your own from a prescription, for example from
+/// a lens patent:
+///
+/// ```
+/// # use bevy_lens_flare::{Coating, LensDesign, LensSurface};
+/// let singlet = LensDesign {
+///     surfaces: vec![
+///         LensSurface::new(51.7, 5.0, 1.517, 64.2, 25.0),
+///         LensSurface::air(0.0, 5.0, 25.0),
+///         LensSurface::stop(0.0, 12.0),
+///     ],
+///     stop: 2,
+///     coating: Coating::None,
+/// };
+/// ```
+#[derive(Clone, Debug, PartialEq, Reflect)]
+#[reflect(Default, Clone)]
+pub struct LensDesign {
+    /// The refracting surfaces in order from the front, including the stop.
+    pub surfaces: Vec<LensSurface>,
+    /// The index in [`surfaces`](Self::surfaces) of the aperture stop. The stop reflects
+    /// nothing.
+    pub stop: usize,
+    /// The coating on every surface between air and glass.
+    pub coating: Coating,
+}
+
+impl Default for LensDesign {
+    fn default() -> Self {
+        Self::double_gauss()
+    }
+}
+
+impl LensDesign {
+    /// A 50 mm f/2 double-Gauss, the classic normal lens: six elements in four groups, from
+    /// US patent 2,673,491 (Tronnier) as tabulated in Smith, *Modern Lens Design*, scaled to
+    /// 50 mm. MgF₂ coated.
+    pub fn double_gauss() -> Self {
+        Self::coated(
+            vec![
+                LensSurface::new(29.475, 3.76, 1.670, 47.1, 25.2),
+                LensSurface::air(84.83, 0.12, 25.2),
+                LensSurface::new(19.275, 4.025, 1.670, 47.1, 23.0),
+                LensSurface::new(40.77, 3.275, 1.699, 30.1, 23.0),
+                LensSurface::air(12.75, 5.705, 18.0),
+                LensSurface::stop(4.5, 17.1),
+                LensSurface::new(-14.495, 1.18, 1.603, 38.0, 17.0),
+                LensSurface::new(40.77, 6.065, 1.658, 57.3, 20.0),
+                LensSurface::air(-20.385, 0.19, 20.0),
+                LensSurface::new(437.065, 3.22, 1.717, 48.0, 20.0),
+                LensSurface::air(-39.73, 0.0, 20.0),
+            ],
+            5,
+        )
+    }
+
+    /// A 50 mm f/5 Cooke triplet (Taylor, 1893): three elements, the simplest lens that
+    /// corrects most aberrations, and so few ghosts. The SK16 / F2 example from the Optiland
+    /// lens gallery; its diameters are estimated from its 10 mm entrance pupil. MgF₂ coated.
+    pub fn cooke_triplet() -> Self {
+        Self::coated(
+            vec![
+                LensSurface::new(22.01359, 3.25896, 1.62041, 60.32, 14.0),
+                LensSurface::air(-435.76044, 6.00755, 14.0),
+                LensSurface::new(-22.21328, 0.99997, 1.62004, 36.37, 11.0),
+                LensSurface::air(20.29192, 0.0, 11.0),
+                LensSurface::stop(4.75041, 10.0),
+                LensSurface::new(79.68360, 2.95208, 1.62041, 60.32, 12.0),
+                LensSurface::air(-18.39533, 0.0, 12.0),
+            ],
+            4,
+        )
+    }
+
+    /// A 50 mm f/3.5 Zeiss Tessar: four elements in three groups. Swiss patent 314,381,
+    /// example 1, as transcribed by photonstophotos.net with its diameters. MgF₂ coated.
+    pub fn tessar() -> Self {
+        Self::coated(
+            vec![
+                LensSurface::new(15.1503, 3.059, 1.62041, 60.3, 15.64),
+                LensSurface::air(380.5595, 3.174, 14.76),
+                LensSurface::new(-34.9072, 0.889, 1.59551, 39.2, 13.48),
+                LensSurface::air(12.7472, 2.050, 12.76),
+                LensSurface::stop(0.417, 11.586),
+                LensSurface::new(329.5515, 0.861, 1.58144, 40.8, 12.66),
+                LensSurface::new(10.8812, 6.214, 1.67003, 47.2, 13.50),
+                LensSurface::air(-24.3596, 0.0, 13.50),
+            ],
+            4,
+        )
+    }
+
+    /// A 24 mm f/2.8 retrofocus wide-angle, the Nikkor-N Auto 24mm: nine elements, so many
+    /// ghosts. US patent 3,622,227, example 1, scaled to 24 mm, with the diameters and stop
+    /// position of the photonstophotos.net transcription. MgF₂ coated.
+    pub fn wide_angle_24mm() -> Self {
+        Self::coated(
+            vec![
+                LensSurface::new(60.00, 2.7, 1.62041, 60.3, 41.70),
+                LensSurface::air(21.50, 6.3, 31.86),
+                LensSurface::new(90.00, 5.5, 1.62041, 60.3, 31.19),
+                LensSurface::air(-90.00, 0.1, 29.51),
+                LensSurface::new(30.00, 2.7, 1.62041, 60.3, 23.74),
+                LensSurface::air(11.00, 9.8, 17.00),
+                LensSurface::new(25.25, 4.0, 1.62004, 36.3, 14.34),
+                LensSurface::new(-18.58, 3.0, 1.51823, 59.0, 14.34),
+                LensSurface::air(-34.90, 1.0, 14.34),
+                LensSurface::stop(1.5, 13.236),
+                LensSurface::new(-85.00, 5.3, 1.78470, 26.1, 14.30),
+                LensSurface::air(32.40, 2.35, 14.30),
+                LensSurface::new(-120.00, 1.0, 1.78470, 26.1, 19.76),
+                LensSurface::new(28.496, 5.4, 1.62041, 60.3, 19.76),
+                LensSurface::air(-20.00, 0.1, 19.76),
+                LensSurface::new(192.00, 3.5, 1.74400, 44.9, 22.68),
+                LensSurface::air(-46.6152, 0.0, 22.68),
+            ],
+            9,
+        )
+    }
+
+    /// A 180 mm f/2.8 telephoto, the AI Nikkor 180mm ED: five elements, a large front group
+    /// far ahead of the stop. US patent 4,338,001, example 2, scaled to 180 mm, with the
+    /// diameters and stop position of the photonstophotos.net transcription. MgF₂ coated.
+    pub fn telephoto_180mm() -> Self {
+        Self::coated(
+            vec![
+                LensSurface::new(99.022, 11.5, 1.50032, 81.9, 64.94),
+                LensSurface::air(-140.839, 2.1, 64.94),
+                LensSurface::new(-138.056, 3.7, 1.7495, 35.0, 64.94),
+                LensSurface::air(373.000, 6.3, 64.94),
+                LensSurface::new(77.774, 9.2, 1.65844, 50.8, 61.00),
+                LensSurface::air(239.999, 58.1, 61.00),
+                LensSurface::stop(32.8, 31.503),
+                LensSurface::new(-35.500, 1.8, 1.51454, 54.6, 31.36),
+                LensSurface::air(-550.001, 0.5, 31.36),
+                LensSurface::new(220.000, 5.0, 1.79668, 45.4, 31.36),
+                LensSurface::air(-162.193, 0.0, 31.36),
+            ],
+            6,
+        )
+    }
+
+    /// The human eye, as the Navarro, Santamaría and Bescós (1985) schematic eye: cornea,
+    /// aqueous humour, the iris, the crystalline lens and the vitreous humour, which holds the
+    /// retina. Nothing is coated, and the indices inside the eye are close together, so its
+    /// ghosts (the Purkinje images) are far too faint to see. Pair it with
+    /// [`Aperture::human_pupil`](crate::Aperture::human_pupil).
+    pub fn human_eye() -> Self {
+        Self {
+            surfaces: vec![
+                LensSurface::new(7.72, 0.55, 1.376, 56.5, 12.0),
+                LensSurface::new(6.50, 2.45, 1.3374, 49.61, 12.0),
+                // The iris, in the aqueous humour: up to 8 mm open.
+                LensSurface::new(0.0, 0.6, 1.3374, 49.61, 8.0),
+                LensSurface::new(10.20, 4.0, 1.42, 48.0, 9.8),
+                LensSurface::new(-6.00, 16.40, 1.336, 50.9, 9.8),
+            ],
+            stop: 2,
+            coating: Coating::None,
+        }
+    }
+
+    fn coated(surfaces: Vec<LensSurface>, stop: usize) -> Self {
+        Self {
+            surfaces,
+            stop,
+            coating: Coating::MGF2,
+        }
+    }
+
+    /// Whether the design can be traced: a stop within the list and at least one surface on
+    /// each side of it.
+    fn is_valid(&self) -> bool {
+        self.stop < self.surfaces.len() && self.surfaces.len() >= 2
+    }
+}
 
 /// Refractive index at `wavelength` (nm), from the d-line index and Abbe number with a Cauchy
 /// fit `n = a + b / λ²`.
@@ -149,18 +279,25 @@ fn index(n_d: f32, v_d: f32, wavelength: f32) -> f32 {
     n_d + b * (1.0 / (wavelength * wavelength) - 1.0 / (d * d))
 }
 
-/// Reflectance at normal incidence of the boundary between media `n1` and `n2`. Air-glass
-/// boundaries have a quarter-wave MgF₂ coating, designed for 550 nm.
-fn reflectance(n1: f32, n2: f32, wavelength: f32) -> f32 {
-    let coated = (n1 - 1.0).abs() < 1e-4 || (n2 - 1.0).abs() < 1e-4;
-    if !coated {
+/// Reflectance at normal incidence of the boundary between media `n1` and `n2`. Boundaries
+/// between air and another medium carry `coating`.
+fn reflectance(n1: f32, n2: f32, wavelength: f32, coating: Coating) -> f32 {
+    let air = (n1 - 1.0).abs() < 1e-4 || (n2 - 1.0).abs() < 1e-4;
+    let Coating::QuarterWave {
+        index: coating,
+        wavelength: design,
+    } = coating
+    else {
+        return ((n1 - n2) / (n1 + n2)).powi(2);
+    };
+    if !air {
         return ((n1 - n2) / (n1 + n2)).powi(2);
     }
-    let coating = 1.38f32;
     let r01 = (n1 - coating) / (n1 + coating);
     let r12 = (coating - n2) / (coating + n2);
-    // The film is a quarter wave thick at 550 nm, so its round trip phase is π there.
-    let delta = std::f32::consts::PI * 550.0 / wavelength;
+    // The film is a quarter wave thick at its design wavelength, so its round trip phase is π
+    // there.
+    let delta = std::f32::consts::PI * design / wavelength;
     let (cos, sin) = (delta.cos(), delta.sin());
     // |r01 + r12 e^{-iδ}|² / |1 + r01 r12 e^{-iδ}|²
     let num = (r01 + r12 * cos).powi(2) + (r12 * sin).powi(2);
@@ -215,12 +352,14 @@ struct Layout {
     /// Index before and after each surface, at one wavelength.
     n_before: Vec<f32>,
     n_after: Vec<f32>,
+    /// Each surface's clear radius.
+    semi_diameter: Vec<f32>,
     stop: usize,
 }
 
 impl Layout {
-    fn new(design: LensDesign, wavelength: f32) -> Self {
-        let (surfaces, stop) = design.prescription();
+    fn new(design: &LensDesign, wavelength: f32) -> Self {
+        let (surfaces, stop) = (&design.surfaces, design.stop);
         let mut z = Vec::new();
         let mut position = 0.0;
         let mut n_before = Vec::new();
@@ -243,23 +382,35 @@ impl Layout {
             curvature,
             n_before,
             n_after,
+            semi_diameter: surfaces.iter().map(|s| s.diameter * 0.5).collect(),
             stop,
         }
     }
 
     /// Traces the path that reflects off surface `first`, then off the earlier surface `second`
     /// (or no reflections, for `None`), to the plane `z_sensor`. Returns the heights at the stop
-    /// on the first pass through it, and at the sensor.
-    fn trace(&self, reflections: Option<(usize, usize)>, z_sensor: f32) -> ([f32; 2], [f32; 2]) {
+    /// on the first pass through it, and at the sensor, and the largest height at the front
+    /// surface of light from straight ahead that clears every surface on the path.
+    fn trace(
+        &self,
+        reflections: Option<(usize, usize)>,
+        z_sensor: f32,
+    ) -> ([f32; 2], [f32; 2], f32) {
         let count = self.z.len();
         let mut basis = Basis::identity();
         let mut at_stop = None;
         let mut z = self.z[0];
+        let entry = std::cell::Cell::new(f32::MAX);
         let visit = |basis: &mut Basis, at_stop: &mut Option<[f32; 2]>, z: &mut f32, i: usize| {
             basis.translate(self.z[i] - *z);
             *z = self.z[i];
             if i == self.stop && at_stop.is_none() {
                 *at_stop = Some(basis.heights());
+            }
+            // The stop is limited by the f-number, by the caller.
+            if i != self.stop {
+                let height = basis.0[0].y.abs().max(1e-6);
+                entry.set(entry.get().min(self.semi_diameter[i] / height));
             }
         };
         match reflections {
@@ -289,7 +440,7 @@ impl Layout {
             }
         }
         basis.translate(z_sensor - z);
-        (at_stop.unwrap_or([1.0, 0.0]), basis.heights())
+        (at_stop.unwrap_or([1.0, 0.0]), basis.heights(), entry.get())
     }
 
     /// The paraxial focus of light from infinity: where a ray entering parallel to the axis
@@ -297,8 +448,8 @@ impl Layout {
     fn focus(&self) -> f32 {
         let last = *self.z.last().unwrap();
         // The parallel ray's height at the last surface, and one millimetre further.
-        let (_, [height, _]) = self.trace(None, last);
-        let (_, [further, _]) = self.trace(None, last + 1.0);
+        let (_, [height, _], _) = self.trace(None, last);
+        let (_, [further, _], _) = self.trace(None, last + 1.0);
         last - height / (further - height)
     }
 }
@@ -339,7 +490,7 @@ const BIN_COUNT: usize = 6;
 impl GhostSetup {
     pub fn key(&self) -> GhostKey {
         GhostKey(
-            self.lens,
+            self.lens.clone(),
             [
                 self.f_number.to_bits(),
                 self.vertical_fov.to_bits(),
@@ -350,11 +501,17 @@ impl GhostSetup {
     }
 
     pub fn ghosts(&self) -> Ghosts {
-        let (surfaces, _) = self.lens.prescription();
-        let green = Layout::new(self.lens, CHANNEL_WAVELENGTHS[1]);
+        if !self.lens.is_valid() {
+            return Ghosts {
+                ghosts: Vec::new(),
+                radii: Vec::new(),
+            };
+        }
+        let surfaces = &self.lens.surfaces;
+        let green = Layout::new(&self.lens, CHANNEL_WAVELENGTHS[1]);
         let z_sensor = green.focus();
         // The main image: where a ray at angle θ lands, per unit θ (the focal length).
-        let (stop, sensor) = green.trace(None, z_sensor);
+        let (stop, sensor, _) = green.trace(None, z_sensor);
         let (_, focal_length) = stop_to_sensor(stop, sensor);
         // The stop radius for this f-number: the entrance pupil is focal length / f-number
         // across, and the stop is that, magnified by the front group. Never larger than the
@@ -366,7 +523,7 @@ impl GhostSetup {
         let texels_per_mm =
             self.region.y as f32 * 0.5 / (focal_length.abs() * (self.vertical_fov * 0.5).tan());
 
-        let layouts = CHANNEL_WAVELENGTHS.map(|w| Layout::new(self.lens, w));
+        let layouts = CHANNEL_WAVELENGTHS.map(|w| Layout::new(&self.lens, w));
         // Coating reflectance is averaged over each channel's band.
         let band = |channel: usize| -> [f32; 3] {
             let center = CHANNEL_WAVELENGTHS[channel];
@@ -398,18 +555,28 @@ impl GhostSetup {
                 };
                 for c in 0..3 {
                     let layout = &layouts[c];
-                    let (stop, sensor) = layout.trace(Some((first, second)), z_sensor);
+                    let (stop, sensor, entry) = layout.trace(Some((first, second)), z_sensor);
                     let (a, b) = stop_to_sensor(stop, sensor);
                     candidate.scale[c] = b / focal_length;
-                    candidate.radius[c] = (a * stop_radius * texels_per_mm).abs();
+                    // The stop limits the beam, unless the path squeezes it through the stop:
+                    // then the lens elements on the path limit it. `reach` is the largest height
+                    // at the stop that the beam reaches.
+                    let reach = stop_radius.min(entry * stop[0].abs());
+                    candidate.radius[c] = (a * reach * texels_per_mm).abs();
                     let mut reflected = 0.0;
                     for wavelength in band(c) {
-                        let rf =
-                            reflectance(layout.n_before[first], layout.n_after[first], wavelength);
+                        let coating = self.lens.coating;
+                        let rf = reflectance(
+                            layout.n_before[first],
+                            layout.n_after[first],
+                            wavelength,
+                            coating,
+                        );
                         let rs = reflectance(
                             layout.n_before[second],
                             layout.n_after[second],
                             wavelength,
+                            coating,
                         );
                         reflected += rf * rs;
                     }
@@ -418,7 +585,7 @@ impl GhostSetup {
                     // times the area of the entrance bundle that passes the stop on this path,
                     // relative to the main image's. And the ghost of the image is the image
                     // scaled by `m`, which spreads its energy over m² times the area.
-                    let bundle = (p / stop[0]).powi(2);
+                    let bundle = (reach * p / (stop[0] * stop_radius)).powi(2);
                     candidate.gain[c] =
                         reflected * bundle / (candidate.scale[c] * candidate.scale[c]).max(1e-6);
                 }
@@ -482,9 +649,9 @@ mod tests {
 
     #[test]
     fn double_gauss_focal_length() {
-        let layout = Layout::new(LensDesign::DoubleGauss, 587.56);
+        let layout = Layout::new(&LensDesign::double_gauss(), 587.56);
         let z_sensor = layout.focus();
-        let (stop, sensor) = layout.trace(None, z_sensor);
+        let (stop, sensor, _) = layout.trace(None, z_sensor);
         let (a, f) = stop_to_sensor(stop, sensor);
         // In focus: every ray from one direction lands at one point, whatever its stop height.
         assert!(a.abs() < 1e-3, "{a}");
@@ -492,8 +659,52 @@ mod tests {
     }
 
     #[test]
+    fn designs_focus_near_their_focal_lengths() {
+        for (design, focal_length) in [
+            (LensDesign::double_gauss(), 50.0),
+            (LensDesign::cooke_triplet(), 50.0),
+            (LensDesign::tessar(), 50.0),
+            (LensDesign::wide_angle_24mm(), 24.0),
+            (LensDesign::telephoto_180mm(), 180.0),
+        ] {
+            let layout = Layout::new(&design, 587.56);
+            let (stop, sensor, _) = layout.trace(None, layout.focus());
+            let (_, f) = stop_to_sensor(stop, sensor);
+            assert!((f / focal_length - 1.0).abs() < 0.08, "{f} for {focal_length}");
+        }
+        // The eye's focal length in air terms is about 17 mm; its image lands in the vitreous.
+        let eye = Layout::new(&LensDesign::human_eye(), 587.56);
+        let (stop, sensor, _) = eye.trace(None, eye.focus());
+        let (_, f) = stop_to_sensor(stop, sensor);
+        assert!((15.0..18.5).contains(&f), "eye {f}");
+        // In focus about on the retina, 24 mm behind the cornea.
+        assert!((eye.focus() - 24.0).abs() < 1.0, "retina at {}", eye.focus());
+    }
+
+    #[test]
+    fn every_design_has_ghosts() {
+        for design in [
+            LensDesign::double_gauss(),
+            LensDesign::cooke_triplet(),
+            LensDesign::tessar(),
+            LensDesign::wide_angle_24mm(),
+            LensDesign::telephoto_180mm(),
+            LensDesign::human_eye(),
+        ] {
+            let ghosts = GhostSetup {
+                lens: design,
+                f_number: 4.0,
+                vertical_fov: 40f32.to_radians(),
+                region: UVec2::new(512, 288),
+            }
+            .ghosts();
+            assert!(!ghosts.ghosts.is_empty());
+        }
+    }
+
+    #[test]
     fn coating_reflects_least_at_design_wavelength() {
-        let at = |w| reflectance(1.0, 1.67, w);
+        let at = |w| reflectance(1.0, 1.67, w, Coating::MGF2);
         assert!(at(550.0) < 0.01);
         assert!(at(550.0) < at(450.0) && at(550.0) < at(650.0));
         // Uncoated glass reflects about 6%.
@@ -509,21 +720,31 @@ mod print {
     #[test]
     #[ignore]
     fn print_ghosts() {
-        let setup = GhostSetup {
-            lens: LensDesign::DoubleGauss,
-            f_number: 8.0,
-            vertical_fov: 40f32.to_radians(),
-            region: UVec2::new(512, 288),
-        };
-        let ghosts = setup.ghosts();
-        println!("radii {:?}", ghosts.radii);
-        for g in &ghosts.ghosts {
-            println!(
-                "scale {:?} bin {:?} gain {:?}",
-                g.scale.truncate().to_array(),
-                g.bin.truncate().to_array(),
-                g.gain.truncate().to_array()
-            );
+        for (name, lens) in [
+            ("dg", LensDesign::double_gauss()),
+            ("triplet", LensDesign::cooke_triplet()),
+            ("tessar", LensDesign::tessar()),
+            ("wide", LensDesign::wide_angle_24mm()),
+            ("tele", LensDesign::telephoto_180mm()),
+        ] {
+            let setup = GhostSetup {
+                lens,
+                f_number: 8.0,
+                vertical_fov: 40f32.to_radians(),
+                region: UVec2::new(1024, 576),
+            };
+            let ghosts = setup.ghosts();
+            let lo = ghosts.radii.first().copied().unwrap_or(0.0);
+            let hi = ghosts.radii.last().copied().unwrap_or(0.0);
+            let mut total = 0.0;
+            println!("== {name}: blur radii {lo:.1}..{hi:.1}");
+            for g in &ghosts.ghosts {
+                let blur = lo * (hi / lo).powf(g.bin.y / 5.0);
+                let energy = g.gain.y * g.scale.y * g.scale.y;
+                total += energy;
+                println!("  scale {:7.3} blur {:6.1} gain {:9.2e} energy {:9.2e}", g.scale.y, blur, g.gain.y, energy);
+            }
+            println!("  total energy {total:.2e}");
         }
     }
 }

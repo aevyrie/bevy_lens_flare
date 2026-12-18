@@ -8,11 +8,15 @@ replaces Bevy's `Bloom`.
 The [report](https://aevyrie.github.io/bevy_lens_flare/) covers the method, its accuracy and its
 cost, with comparisons to Bloom. It is built from `report/` on every push to `main`.
 
-- **Glare**: the PSF is computed from an n-blade iris, with dust and scratches, summed over
-  wavelength, plus a power-law halo for scatter in the glass.
-- **Ghosts**: paraxial ray-transfer matrices through a double-Gauss 50 mm lens, with coated-glass
+- **Glare**: the PSF is computed from the aperture, summed over wavelength, plus a power-law halo
+  for scatter in the glass. An `Aperture` is an n-blade iris plus any `Obstruction`s (dust, lines,
+  disks, radial fibres) and an optional mask image.
+- **Ghosts**: paraxial ray-transfer matrices through the camera's `LensDesign`, with coated-glass
   reflectance, give each ghost's position, size and colour. Each ghost is the image scaled
   about its centre and blurred by the aperture's shape.
+- **Lenses**: `LensDesign` is a list of glass surfaces you can write yourself. It has presets for a
+  double-Gauss 50 mm (the default), a Cooke triplet, a Tessar, a 24 mm wide angle, a 180 mm
+  telephoto and the human eye. `LensFlare::human_eye()` pairs the eye with a pupil aperture.
 - Energy is conserved: glare moves light and adds none. Use physical light units and exposure.
 
 ```rust
@@ -32,15 +36,16 @@ supported.
 
 ## Example
 
-`examples/lens_flare_eval.rs` renders three scenes: point sources, a sunlit colonnade and a night
-street. It can run interactively or capture frames headless. Its environment variables are listed
+`examples/lens_flare_eval.rs` renders several scenes: point sources, a sunlit colonnade, a night
+street and a car showroom, among others. It can run interactively or capture frames headless. Its environment variables are listed
 at the top of the file.
 
 ```sh
 LF_PLAY=1 LF_SCENE=sun cargo run --release --example lens_flare_eval --features timing
 ```
 
-With `LF_TIMING=1`, the `timing` feature logs the GPU time of the plugin's compute pass.
+With `LF_TIMING=1`, the `timing` feature logs the GPU time of the whole effect. On a machine that
+shares its GPU through a `gpuq` daemon, headless runs queue for slots on their own.
 
 ## Checking accuracy
 
