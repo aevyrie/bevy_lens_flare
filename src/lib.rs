@@ -8,12 +8,15 @@ mod psf;
 #[cfg(feature = "timing")]
 pub mod timing;
 
-pub use lens::LensDesign;
-pub use psf::Aperture;
+pub use lens::{Coating, LensDesign, LensSurface};
+pub use psf::{Aperture, Obstruction};
+use std::sync::Arc;
 
 use bevy::{
-    app::{App, Plugin},
-    asset::{AssetServer, Handle, embedded_asset, load_embedded_asset},
+    app::{App, Plugin, PostUpdate},
+    asset::{
+        AssetEvent, AssetId, AssetServer, Assets, Handle, embedded_asset, load_embedded_asset,
+    },
     camera::{Camera, Hdr, Projection},
     core_pipeline::{
         FullscreenShader,
@@ -26,8 +29,12 @@ use bevy::{
         reflect::ReflectComponent,
         resource::Resource,
         schedule::IntoScheduleConfigs,
+        message::MessageReader,
         system::{Commands, Query, Res, ResMut},
     },
+    image::Image,
+    log::warn,
+    platform::collections::{HashMap, HashSet},
     log::info,
     math::UVec2,
     reflect::{Reflect, std_traits::ReflectDefault},
@@ -35,6 +42,7 @@ use bevy::{
         Render, RenderApp, RenderStartup, RenderSystems,
         diagnostic::RecordDiagnostics,
         extract_component::{ExtractComponent, ExtractComponentPlugin},
+        extract_resource::{ExtractResource, ExtractResourcePlugin},
         render_resource::{
             BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer,
             BufferInitDescriptor, BufferUsages, CachedComputePipelineId, CachedRenderPipelineId,
@@ -152,6 +160,23 @@ impl Default for LensFlare {
     }
 }
 
+impl LensFlare {
+    /// Glare as a human eye sees it, rather than a camera: a round pupil about 4 mm across,
+    /// with eyelashes, lens fibres and particles in the eye
+    /// ([`Aperture::human_pupil`]), and the eye's optics ([`LensDesign::human_eye`]). The eye
+    /// scatters more light than glass, so the halo is stronger. Open the pupil at night by
+    /// lowering [`f_number`](Self::f_number): about f/2.4 for a 7 mm pupil.
+    pub fn human_eye() -> Self {
+        Self {
+            aperture: Aperture::human_pupil(),
+            lens: LensDesign::human_eye(),
+            f_number: 4.0,
+            halo: 0.4,
+            ..Self::default()
+        }
+    }
+}
+
 /// [`LensFlare`] and the camera's vertical field of view, in the render world.
 #[derive(Component, Clone)]
 pub struct ExtractedLensFlare {
@@ -180,6 +205,78 @@ impl ExtractComponent<RenderApp> for LensFlare {
     }
 }
 
+/// Each aperture mask's pixels, read on the CPU when its image loads or changes, for the
+/// render world's kernel builds.
+#[derive(Resource, Default, Clone)]
+struct ApertureMasks(HashMap<AssetId<Image>, Arc<psf::MaskPixels>>);
+
+impl ExtractResource<RenderApp> for ApertureMasks {
+    type Source = Self;
+
+    fn extract_resource(source: &Self) -> Self {
+        source.clone()
+    }
+}
+
+/// Reads the pixels of every [`Aperture::mask`] in use, again when its image changes, and
+/// forgets those no longer in use.
+fn update_aperture_masks(
+    mut events: MessageReader<AssetEvent<Image>>,
+    images: Option<Res<Assets<Image>>>,
+    flares: Query<&LensFlare>,
+    mut masks: ResMut<ApertureMasks>,
+) {
+    let changed: HashSet<AssetId<Image>> = events
+        .read()
+        .filter_map(|event| match *event {
+            AssetEvent::Added { id }
+            | AssetEvent::Modified { id }
+            | AssetEvent::LoadedWithDependencies { id } => Some(id),
+            _ => None,
+        })
+        .collect();
+    let wanted: HashSet<AssetId<Image>> = flares
+        .iter()
+        .filter_map(|flare| flare.aperture.mask.as_ref().map(Handle::id))
+        .collect();
+    if masks.0.keys().any(|id| !wanted.contains(id)) {
+        masks.0.retain(|id, _| wanted.contains(id));
+    }
+    let Some(images) = images else { return };
+    for id in wanted {
+        if masks.0.contains_key(&id) && !changed.contains(&id) {
+            continue;
+        }
+        let Some(image) = images.get(id) else {
+            continue;
+        };
+        match psf::MaskPixels::from_image(image) {
+            Some(pixels) => {
+                masks.0.insert(id, Arc::new(pixels));
+            }
+            None => warn!(
+                "lens flare: can't read the aperture mask's pixels; keep them on the CPU \
+                 (RenderAssetUsages::MAIN_WORLD) and use an uncompressed format"
+            ),
+        }
+    }
+}
+
+/// An aperture mask's pixels in a [`KernelKey`], compared by identity: a changed image is a new
+/// allocation.
+#[derive(Clone, Default)]
+struct MaskKey(Option<Arc<psf::MaskPixels>>);
+
+impl PartialEq for MaskKey {
+    fn eq(&self, other: &Self) -> bool {
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
 /// Adds [`LensFlare`] support to the app.
 #[derive(Default)]
 pub struct LensFlarePlugin {
@@ -195,6 +292,11 @@ impl Plugin for LensFlarePlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "lens_flare.wesl");
         app.add_plugins(ExtractComponentPlugin::<LensFlare>::default());
+        if app.get_sub_app(RenderApp).is_some() {
+            app.init_resource::<ApertureMasks>()
+                .add_systems(PostUpdate, update_aperture_masks)
+                .add_plugins(ExtractResourcePlugin::<ApertureMasks>::default());
+        }
 
         let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
             return;
@@ -248,6 +350,7 @@ struct KernelKey {
     aperture: Aperture,
     starburst_size: f32,
     halo: f32,
+    mask: MaskKey,
     ghosts: lens::GhostKey,
 }
 
@@ -299,12 +402,17 @@ fn image_region(n: u32, size: UVec2) -> UVec2 {
     }
 }
 
-fn glare_settings(settings: &LensFlare, region: UVec2) -> psf::GlareSettings {
+fn glare_settings(
+    settings: &LensFlare,
+    region: UVec2,
+    mask: Option<Arc<psf::MaskPixels>>,
+) -> psf::GlareSettings {
     psf::GlareSettings {
-        aperture: settings.aperture,
+        aperture: settings.aperture.clone(),
         airy_radius: settings.starburst_size * region.y as f32,
         halo: settings.halo,
         halo_falloff: 2.5,
+        mask,
     }
 }
 
@@ -336,16 +444,22 @@ fn fft_size(settings: &LensFlare) -> u32 {
 fn prepare_kernels(
     mut cache: ResMut<KernelCache>,
     render_device: Res<RenderDevice>,
+    masks: Option<Res<ApertureMasks>>,
     views: Query<(Entity, &ExtractedView, &ExtractedLensFlare)>,
 ) {
     cache.0.retain(|entity, _| views.contains(*entity));
     for (entity, view, extracted) in &views {
         let settings = &extracted.settings;
+        let mask = settings
+            .aperture
+            .mask
+            .as_ref()
+            .and_then(|handle| masks.as_ref()?.0.get(&handle.id()).cloned());
         let n = fft_size(settings);
         let size = UVec2::new(view.viewport.z, view.viewport.w).max(UVec2::ONE);
         let region = image_region(n, size);
         let ghost_setup = lens::GhostSetup {
-            lens: settings.lens,
+            lens: settings.lens.clone(),
             f_number: settings.f_number,
             vertical_fov: extracted.vertical_fov,
             region,
@@ -353,9 +467,10 @@ fn prepare_kernels(
         let key = KernelKey {
             n,
             region,
-            aperture: settings.aperture,
+            aperture: settings.aperture.clone(),
             starburst_size: settings.starburst_size,
             halo: settings.halo,
+            mask: MaskKey(mask.clone()),
             ghosts: ghost_setup.key(),
         };
         if cache.0.get(&entity).is_some_and(|k| k.key == key) {
@@ -364,7 +479,7 @@ fn prepare_kernels(
         }
 
         let start = bevy::platform::time::Instant::now();
-        let kernels = psf::glare_kernel(&glare_settings(settings, region), n as usize);
+        let kernels = psf::glare_kernel(&glare_settings(settings, region, mask), n as usize);
         let ghosts = ghost_setup.ghosts();
         let disks = psf::disk_kernels(&settings.aperture, &ghosts.radii, n as usize);
         info!(
@@ -951,7 +1066,17 @@ mod tests {
     #[test]
     #[ignore]
     fn dump_psf() {
-        let mut settings = LensFlare::default();
+        let mut settings = if std::env::var("LF_EYE").is_ok() {
+            LensFlare::human_eye()
+        } else {
+            LensFlare::default()
+        };
+        if let Some(v) = std::env::var("LF_RES").ok().and_then(|v| v.parse().ok()) {
+            settings.resolution = v;
+        }
+        if std::env::var("LF_APERTURE").as_deref() == Ok("reflector") {
+            settings.aperture = Aperture::reflector();
+        }
         // Overrides, for comparing settings.
         let env = |key: &str| std::env::var(key).ok().and_then(|v| v.parse::<f32>().ok());
         if let Some(v) = env("LF_ROUNDNESS") {
@@ -964,14 +1089,14 @@ mod tests {
             settings.aperture.blades = v as u32;
         }
         if let Some(v) = env("LF_DUST") {
-            settings.aperture.dust = v;
+            settings.aperture = settings.aperture.clone().with_dust(v);
         }
         if let Some(v) = env("LF_FNUMBER") {
             settings.f_number = v;
         }
         let n = fft_size(&settings);
         let region = image_region(n, UVec2::new(1920, 1080));
-        let kernels = psf::glare_kernel(&glare_settings(&settings, region), n as usize);
+        let kernels = psf::glare_kernel(&glare_settings(&settings, region, None), n as usize);
         let mut bytes = Vec::new();
         for v in [n, region.x, region.y] {
             bytes.extend_from_slice(&v.to_le_bytes());
