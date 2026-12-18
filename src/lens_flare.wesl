@@ -67,6 +67,9 @@ struct Params {
     intensity: f32,
     // The grid's size.
     grid: u32,
+    // Fireflies: 0 off, 1 clamped to their neighbours (`clamp_fireflies`), 2 dimmed as Bevy
+    // bloom does (`bloom_compress`).
+    compress: u32,
     ghosts: array<Ghost, MAX_GHOSTS>,
 }
 
@@ -159,6 +162,53 @@ fn butterflies(sign: f32, thread: u32, len: u32) {
     }
 }
 
+// Bevy bloom's first downsample weights each group of taps by 1 / (1 + luminance / 4), after
+// scaling the centre group by 1/2 and the others by 1/8, so a group's light stops growing near
+// luminance 8 or 32.
+fn bloom_compress(color: vec3<f32>) -> vec3<f32> {
+    let l = luminance(color);
+    return color * (0.5 / (1.0 + l / 8.0) + 0.5 / (1.0 + l / 32.0));
+}
+
+fn luminance(color: vec3<f32>) -> f32 {
+    return dot(color, vec3(0.2126, 0.7152, 0.0722));
+}
+
+// Each pixel's luminance in a 16 x 16 block of pixels and a border of one around it.
+@if(COMPUTE)
+var<workgroup> tile: array<f32, 324>;
+
+// Writes the source with each pixel's luminance limited to that of the brightest of its eight
+// neighbours. A lone bright pixel, a firefly, drops to its surroundings' level. The pixels of a
+// light more than a pixel across keep theirs.
+@if(COMPUTE)
+@compute @workgroup_size(256, 1, 1)
+fn clamp_fireflies(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
+    let size = vec2<i32>(textureDimensions(source));
+    let origin = vec2<i32>(group.xy) * 16 - 1;
+    for (var i = thread; i < 324u; i += 256u) {
+        let q = clamp(origin + vec2(i32(i % 18u), i32(i / 18u)), vec2(0), size - 1);
+        tile[i] = luminance(textureLoad(source, q, 0).rgb);
+    }
+    workgroupBarrier();
+    let local = vec2(i32(thread % 16u), i32(thread / 16u));
+    let p = origin + 1 + local;
+    if any(p >= size) {
+        return;
+    }
+    var brightest = 0.0;
+    for (var y = 0; y < 3; y++) {
+        for (var x = 0; x < 3; x++) {
+            if x != 1 || y != 1 {
+                brightest = max(brightest, tile[(local.y + y) * 18 + local.x + x]);
+            }
+        }
+    }
+    let l = tile[(local.y + 1) * 18 + local.x + 1];
+    let color = textureLoad(source, p, 0);
+    textureStore(output, p, vec4(color.rgb * min(1.0, brightest / max(l, 1e-6)), color.a));
+}
+
 // The image averaged over grid texel `texel` of the image region, with a 4 x 4 grid of bilinear
 // taps.
 @if(COMPUTE)
@@ -168,7 +218,12 @@ fn downsample(texel: vec2<u32>) -> vec4<f32> {
     for (var j = 0u; j < 4u; j++) {
         for (var i = 0u; i < 4u; i++) {
             let uv = (vec2<f32>(texel) + (vec2(f32(i), f32(j)) + 0.5) * 0.25) * size;
-            color += textureSampleLevel(source, linear_sampler, uv, 0.0).rgb;
+            // With fireflies clamped, `source` is already the clamped image.
+            var tap = textureSampleLevel(source, linear_sampler, uv, 0.0).rgb;
+            if params.compress == 2u {
+                tap = bloom_compress(tap);
+            }
+            color += tap;
         }
     }
     return vec4(color * (1.0 / 16.0), 0.0);

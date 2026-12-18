@@ -490,71 +490,76 @@ pub fn effective_airy_radius(airy_radius: f32, n: usize) -> f32 {
     1.22 * n as f32 / diameter
 }
 
-/// Bevy's `Bloom::NATURAL` as a radial blur, fitted to its output at 1920 x 1080: rings
-/// `(inner, outer, share)`, with radii as fractions of the image's height and `share` the
-/// fraction of each pixel's light the ring spreads evenly over its area. Bloom leaves
-/// [`BLOOM_KEEP`] of the light in place; the rings spread under 1%, and the rest is lost.
-pub const BLOOM_RINGS: [(f32, f32, f32); 19] = {
-    const H: f32 = 1080.0;
-    [
-        (0.5 / H, 1.5 / H, 0.000670),
-        (1.5 / H, 2.5 / H, 0.000755),
-        (2.5 / H, 3.5 / H, 0.000929),
-        (3.5 / H, 5.0 / H, 0.000738),
-        (5.0 / H, 7.0 / H, 0.001023),
-        (7.0 / H, 10.0 / H, 0.000621),
-        (10.0 / H, 14.0 / H, 0.000600),
-        (14.0 / H, 20.0 / H, 0.000442),
-        (20.0 / H, 28.0 / H, 0.000412),
-        (28.0 / H, 40.0 / H, 0.000312),
-        (40.0 / H, 56.0 / H, 0.000263),
-        (56.0 / H, 80.0 / H, 0.000237),
-        (80.0 / H, 112.0 / H, 0.000199),
-        (112.0 / H, 160.0 / H, 0.000190),
-        (160.0 / H, 224.0 / H, 0.000190),
-        (224.0 / H, 320.0 / H, 0.000218),
-        (320.0 / H, 448.0 / H, 0.000233),
-        (448.0 / H, 640.0 / H, 0.000287),
-        (640.0 / H, 900.0 / H, 0.000107),
-    ]
+/// The blur of Bevy's `Bloom::NATURAL`, as a sum of Gaussians `(sigma, weight)`, with `sigma` a
+/// fraction of the image's height. Bloom blurs through a chain of mips whose first is 512 texels
+/// tall at any screen size, so its blur scales with the screen's height. This is a fit, within 2.4%,
+/// to that chain simulated from Bevy's shaders without its firefly weighting. The weights sum to 1.
+pub const BLOOM_GAUSSIANS: [(f32, f32); 14] = {
+    // Fitted weights, normalized below to sum to 1.
+    const FIT: [(f32, f32); 14] = [
+        (0.002222, 0.295178),
+        (0.003143, 0.087321),
+        (0.006285, 0.164641),
+        (0.008889, 0.033751),
+        (0.012571, 0.055219),
+        (0.017778, 0.073206),
+        (0.025142, 0.020581),
+        (0.035556, 0.054771),
+        (0.050283, 0.025788),
+        (0.071111, 0.017536),
+        (0.100566, 0.048759),
+        (0.142222, 0.000286),
+        (0.284444, 0.117606),
+        (0.402265, 0.038663),
+    ];
+    let mut total = 0.0;
+    let mut i = 0;
+    while i < FIT.len() {
+        total += FIT[i].1;
+        i += 1;
+    }
+    let mut out = FIT;
+    let mut i = 0;
+    while i < FIT.len() {
+        out[i].1 = FIT[i].1 / total;
+        i += 1;
+    }
+    out
 };
 
-/// The share of the light Bevy's `Bloom::NATURAL` leaves in place.
-pub const BLOOM_KEEP: f32 = 0.848;
+/// The share of the image Bevy's `Bloom::NATURAL` replaces with its blur.
+pub const BLOOM_INTENSITY: f32 = 0.15;
 
-/// A radially symmetric kernel for an `n` by `n` FFT grid, the same for every channel, from
-/// rings `(inner, outer, share)` whose radii are fractions of the image's height:
-/// `texels_per_height` is the image region's height in grid texels. Its sum is that of the
-/// shares, divided by `scale`.
-pub fn radial_kernel(
-    rings: &[(f32, f32, f32)],
-    texels_per_height: f32,
-    scale: f32,
-    n: usize,
-) -> Kernels {
-    const SUB: usize = 4;
+/// A kernel for an `n` by `n` grid from a sum of Gaussians `(sigma, weight)` whose
+/// sigmas are fractions of the image's height: `texels_per_height` is the image region's height
+/// in grid texels. Each Gaussian is averaged over each texel and normalized on the grid, so ones
+/// narrower than a texel become a single texel.
+pub fn gaussian_kernel(gaussians: &[(f32, f32)], texels_per_height: f32, n: usize) -> Kernels {
+    const SUB: usize = 8;
+    let profile = |sigma: f32| -> Vec<f32> {
+        let sigma = sigma * texels_per_height;
+        let mut row: Vec<f32> = (0..n)
+            .map(|x| {
+                let d = wrapped(x, n);
+                (0..SUB)
+                    .map(|s| {
+                        let t = d + (s as f32 + 0.5) / SUB as f32 - 0.5;
+                        (-t * t / (2.0 * sigma * sigma)).exp()
+                    })
+                    .sum::<f32>()
+            })
+            .collect();
+        let total: f32 = row.iter().sum();
+        row.iter_mut().for_each(|v| *v /= total);
+        row
+    };
     let mut grid = Grid::new(n);
-    for y in 0..n {
-        for x in 0..n {
-            let (dx, dy) = (wrapped(x, n), wrapped(y, n));
-            let mut value = 0.0;
-            for sy in 0..SUB {
-                for sx in 0..SUB {
-                    let px = (dx + (sx as f32 + 0.5) / SUB as f32 - 0.5) / texels_per_height;
-                    let py = (dy + (sy as f32 + 0.5) / SUB as f32 - 0.5) / texels_per_height;
-                    let r = px.hypot(py);
-                    for &(inner, outer, share) in rings {
-                        if r >= inner && r < outer {
-                            let area = std::f32::consts::PI * (outer * outer - inner * inner);
-                            value += share / area;
-                        }
-                    }
-                }
+    for &(sigma, weight) in gaussians {
+        let row = profile(sigma);
+        for y in 0..n {
+            for x in 0..n {
+                grid.data[y * n + x].re += weight * row[x] * row[y];
             }
-            // Each subsample stands for 1 / SUB² of a texel, whose area is 1 / texels_per_height²
-            // in height units.
-            grid.data[y * n + x].re =
-                value / (SUB * SUB) as f32 / texels_per_height.powi(2) / scale;
         }
     }
     let psf = grid.data.iter().map(|c| [c.re; 3]).collect();
