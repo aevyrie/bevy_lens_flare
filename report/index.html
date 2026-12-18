@@ -92,8 +92,15 @@ li::marker{color:var(--red)}
 .code{position:relative;margin:12px 0 22px}
 .code button{position:absolute;top:8px;right:8px;font:500 13px "Public Sans",sans-serif;min-height:32px;padding:0 12px;border-radius:4px;border:1px solid var(--line);background:var(--panel);color:var(--ink);cursor:pointer}
 .why{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:28px 48px;margin-top:32px}
-.why div{border-top:3px solid var(--red);padding-top:16px}
+.why>div{border-top:3px solid var(--red);padding-top:16px}
 .why p{color:var(--dim);margin:0}
+.why figure{margin:0 0 16px}
+.why img{width:100%;border-radius:3px;background:#000}
+.g2{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:3px}
+.labs{display:grid;gap:3px;font-size:13px;color:var(--dim);margin-top:6px}
+.lab{display:block;font-size:13px;color:var(--dim);margin:4px 0 6px}
+.labs.l2{grid-template-columns:repeat(2,minmax(0,1fr))}
+.labs.l4{grid-template-columns:repeat(4,minmax(0,1fr))}
 .limits{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:28px 36px;margin-top:24px}
 .limits div{border-top:1px solid var(--line);padding-top:14px}
 .limits h3{font-size:16px;margin-bottom:.35em}
@@ -119,22 +126,22 @@ footer a{color:#fff}
   </div>
   <video src="studio-shots.mp4" poster="studio-flare.jpg" autoplay loop muted playsinline aria-label="A red Porsche 911 in a white showroom, the camera moving around it; the spotlights overhead throw six-point stars"></video>
   <div class="figs">
-    <div><b class="r">1.6–2.6× faster</b><span>than Bevy's built-in Bloom at default settings</span></div>
-    <div><b>0.7–1.1 ms</b><span>GPU time at 1080p on an Apple M5. Bloom takes 1.75 ms on the same machine.</span></div>
+    <div><b class="r">2.2× faster</b><span>than Bevy's built-in Bloom at default settings</span></div>
+    <div><b>0.8 ms</b><span>GPU time at 1080p on a base MacBook Air (M5, 10-core GPU). Bloom takes 1.75 ms on the same machine.</span></div>
   </div>
 </div></header>
 
-<nav><div class="scroll"><a href="#why">Why</a><a href="#compare">Comparison</a><a href="#method">Method</a><a href="#optics">Glare and ghosts</a><a href="#accuracy">Accuracy</a><a href="#cost">Performance</a><a href="#use">Usage</a><a href="#limits">Limits</a><a href="#refs">References</a></div></nav>
+<nav><div class="scroll"><a href="#why">Why</a><a href="#compare">Comparison</a><a href="#method">Method</a><a href="#optics">Glare and ghosts</a><a href="#lenses">Lenses</a><a href="#accuracy">Accuracy</a><a href="#cost">Performance</a><a href="#use">Usage</a><a href="#limits">Limits</a><a href="#refs">References</a></div></nav>
 
 <section class="band alt" id="why"><div class="wrap">
   <h2>Why replace Bloom</h2>
   <p class="lede">Bloom imitates something that happens inside a camera lens. A lens cannot focus all of the light from a bright source onto one point. Diffraction at the edge of the aperture spreads some of it into a starburst. Scattering in the glass spreads more of it into a wide glow, and reflections between the lens elements form ghost images of the source. Bloom approximates all of this with a blur, so every light gets the same soft glow whatever the camera.</p>
   <p class="lede"><code>bevy_lens_flare</code> simulates these effects from the geometry of the camera, using published methods. The glare follows Ritschel et al. (2009), which computes the glare pattern of the camera's aperture and spreads each pixel's light by it. The ghosts follow Lee and Eisemann (2013) and Hullin et al. (2011), which model the reflections between the glass elements of a real lens. Other engines use the same approach, for example Unreal Engine's convolution bloom. At default settings this implementation runs faster than Bevy's Bloom.</p>
   <div class="why">
-    <div><h3>Based on the camera</h3><p>The starburst comes from the shape of the aperture. The number of iris blades sets the number of spikes, and curved blades soften them. The f-number sets how large and how bright the pattern is. Dust and scratches on the front element add fine streaks and a faint haze.</p></div>
-    <div><h3>Ghosts</h3><p>Light that reflects back and forth between lens elements forms ghosts, which are dim copies of bright sources mirrored across the centre of the frame. The plugin traces these reflections through a model of a real 50 mm lens. Each ghost takes the shape of the aperture and the tint of the lens coatings.</p></div>
-    <div><h3>Artist control</h3><p>Each setting is a camera property that an artist can reason about, such as blade count, blade rotation and curvature, f-number, halo and dust. Glare and ghost brightness default to physical values and can be pushed past them for a stylised look. Both can change every frame at no extra cost.</p></div>
-    <div><h3>Image-based</h3><p>Like Bloom, the effect works on the rendered image. Lamps, the sun, emissive materials and highlights on glossy paint all flare without any setup, and a light hidden behind an object stops flaring. The methods it implements are listed under <a href="#refs">References</a>.</p></div>
+    <div><figure><img src="why-apertures.jpg" alt="Four glare patterns: six thin spikes, six spikes from six blades, a soft eighteen-point star, and six spikes with fine streaks from dust"><div class="labs l4"><span>3 blades</span><span>6 blades</span><span>9 blades</span><span>6 blades, dust</span></div></figure><h3>Based on the camera</h3><p>The starburst comes from the shape of the aperture. The number of iris blades sets the number of spikes, and curved blades soften them. The f-number sets how large and how bright the pattern is. Dust and scratches on the front element add fine streaks and a faint haze.</p></div>
+    <div><figure><img src="why-ghosts.jpg" alt="The showroom with ghosts boosted twenty times: purple six-sided ghosts in a line from the spotlights through the centre of the frame"><div class="labs"><span>Ghosts at 20 times their physical strength, so they are easy to see.</span></div></figure><h3>Ghosts</h3><p>Light that reflects back and forth between lens elements forms ghosts, which are dim copies of bright sources mirrored across the centre of the frame. The plugin traces these reflections through a model of a real lens, which you can swap for another or write yourself. Each ghost takes the shape of the aperture and the tint of the lens coatings.</p></div>
+    <div><figure><div class="g2"><div><img src="why-ctl-a.jpg" alt="Default settings: six-point stars"><span class="lab">6 blades, f/8</span></div><div><img src="why-ctl-b.jpg" alt="Four blades at f/16: long four-point stars"><span class="lab">4 blades, f/16</span></div><div><img src="why-ctl-c.jpg" alt="Intensity 4 with a strong halo: a bright haze"><span class="lab">Intensity 4, halo 0.5</span></div><div><img src="why-ctl-d.jpg" alt="Nine rounded blades with dust: soft stars with streaks"><span class="lab">9 rounded blades, dust</span></div></div></figure><h3>Artist control</h3><p>Each setting is a camera property that an artist can reason about, such as blade count, blade rotation and curvature, f-number, halo and dust. Glare brightness defaults to its physical value. Ghosts are off by default, and a <code>ghost_intensity</code> of 1.0 is physical. Both can be pushed further for a stylised look. Both can change every frame at no extra cost.</p></div>
+    <div><figure><div class="g2"><img src="why-occ-1.jpg" alt="The low sun between two pillars, with a starburst"><img src="why-occ-2.jpg" alt="A moment later the sun is behind a pillar and the starburst is gone"></div><div class="labs l2"><span>Sun between the pillars</span><span>Behind a pillar</span></div></figure><h3>Image-based</h3><p>Like Bloom, the effect works on the rendered image. Lamps, the sun, emissive materials and highlights on glossy paint all flare without any setup, and a light hidden behind an object stops flaring. The methods it implements are listed under <a href="#refs">References</a>.</p></div>
   </div>
 </div></section>
 
@@ -183,7 +190,7 @@ footer a{color:#fff}
   <div class="split" style="margin-top:clamp(32px,5vw,64px)">
     <div>
       <h3>Ghosts</h3>
-      <p>The ghosts follow Lee and Eisemann (2013) and Hullin et al. (2011). Inside a camera lens, a small part of the light reflects off one glass surface, travels back, reflects off another surface and then reaches the sensor. Each such pair of reflections forms a ghost. A ghost is a faint, out-of-focus copy of the image, larger or smaller than the original and usually flipped through the centre of the frame. The plugin models a classic 50 mm camera lens with six glass elements. It works out the size and position of each ghost from the shapes and spacing of the glass surfaces. The anti-reflection coating on the glass sets each ghost's brightness and tint, and each ghost's blur has the shape of the aperture.</p>
+      <p>The ghosts follow Lee and Eisemann (2013) and Hullin et al. (2011). Inside a camera lens, a small part of the light reflects off one glass surface, travels back, reflects off another surface and then reaches the sensor. Each such pair of reflections forms a ghost. A ghost is a faint, out-of-focus copy of the image, larger or smaller than the original and usually flipped through the centre of the frame. By default the plugin models a classic 50 mm camera lens with six glass elements. Other lenses are covered under <a href="#lenses">Lenses</a>. It works out the size and position of each ghost from the shapes and spacing of the glass surfaces. The anti-reflection coating on the glass sets each ghost's brightness and tint, and each ghost's blur has the shape of the aperture.</p>
       <p>Ghosts are off by default. They roughly double the cost of the effect, and with coated glass they are faint, as they are on real cameras.</p>
     </div>
     <div>
@@ -193,7 +200,31 @@ footer a{color:#fff}
   </div>
 </div></section>
 
-<section class="band alt" id="accuracy"><div class="wrap">
+<section class="band alt" id="lenses"><div class="wrap">
+  <h2>Lenses and apertures</h2>
+  <p class="lede">The ghosts come from a lens design. A design is a list of glass surfaces, each with a curvature, a thickness, a type of glass and a diameter. Each camera's <code>LensFlare</code> holds its own design, so you can write one for any lens. The plugin includes six: the double-Gauss 50 mm used by default, a Cooke triplet, a Tessar, a 24 mm wide angle, a 180 mm telephoto and the human eye.</p>
+  <video src="lenses.mp4" poster="lenses.jpg" style="aspect-ratio:8/3" autoplay loop muted playsinline aria-label="Six views of the same camera turning past a row of spotlights, one per lens: purple ghost haze from the double-Gauss, almost none from the triplet and Tessar, soft purple from the wide angle, a lavender ghost from the telephoto, and rainbow rings around each lamp for the human eye"></video>
+  <p class="cap">The same camera turn through each lens, with ghosts at their physical strength. The double-Gauss, wide angle and telephoto each throw their own purple ghosts. The triplet and Tessar have fewer glass surfaces and stay nearly clean. The eye has almost no ghosts, but the edge of its pupil puts rainbow rings around each lamp.</p>
+  <div class="split" style="margin-top:clamp(32px,5vw,64px)">
+    <div>
+      <h3>Apertures</h3>
+      <p>The aperture is set separately from the lens. It is an iris with a number of blades, plus optional obstructions: dust, thin lines, disks and the radial fibres of the eye's lens. An aperture can also take a mask image, whose brightness sets how much light passes at each point. Presets cover a camera iris, the human pupil and a reflecting telescope, whose mirror supports give the four-point cross seen in astronomy photos.</p>
+      <p><code>LensFlare::human_eye()</code> pairs the eye's lens with the pupil. The eye model is from Navarro et al. (1985).</p>
+      <div class="code"><button type="button" data-copy="lens1">Copy</button><pre><code id="lens1">LensFlare {
+    lens: LensDesign::telephoto_180mm(),
+    aperture: Aperture::iris(9),
+    ghost_intensity: 1.0,
+    ..default()
+}</code></pre></div>
+    </div>
+    <div>
+      <img src="apertures-eye.jpg" alt="Three glare patterns on a log scale: the eye's soft rainbow ring with fine spokes, the telescope's four-point cross, and the camera iris's six-point star">
+      <p class="cap">Glare patterns on a log scale, left to right: the human eye, a reflecting telescope and a 3-blade camera iris.</p>
+    </div>
+  </div>
+</div></section>
+
+<section class="band" id="accuracy"><div class="wrap">
   <div class="split">
     <div>
       <h2>Accuracy</h2>
@@ -216,13 +247,13 @@ footer a{color:#fff}
   </div>
 </div></section>
 
-<section class="band" id="cost"><div class="wrap">
+<section class="band alt" id="cost"><div class="wrap">
   <div class="split rev">
     <div>
       <h2>Performance</h2>
-      <p>These are GPU times for the whole effect at 1920×1080 on an Apple M5. Each value is the median of 600 frames. Every setting was run twice, and the pale part of each bar shows the difference between the two runs. At default settings the effect costs less than Bloom.</p>
+      <p>These are GPU times for the whole effect at 1920×1080 on a base MacBook Air with an M5 and its 10-core GPU. Each run renders 600 frames and reports the median of every 120. A value is the lowest of those medians, since higher ones come from other work on the machine. Every setting was run twice, and the pale part of each bar shows the difference between the two runs. At default settings the effect costs less than Bloom.</p>
       <div class="bars" id="bars"></div>
-      <p class="cap">These were measured on Bevy 0.20.1, before the plugin moved to Bevy's main branch. Bloom was timed in Bevy's <code>bloom_3d</code> example with the same timing code. Its cost does not depend on the scene. The lens flare was timed in the sun scene.</p>
+      <p class="cap">Bloom was timed in Bevy's <code>bloom_3d</code> example with the same timing code. Its cost does not depend on the scene. The lens flare was timed in the sun scene.</p>
     </div>
     <div>
       <img src="grids.jpg" alt="The same point source at the 1024, 512 and 256 grids">
@@ -235,7 +266,7 @@ footer a{color:#fff}
   </div>
 </div></section>
 
-<section class="band alt" id="use"><div class="wrap">
+<section class="band" id="use"><div class="wrap">
   <div class="split">
     <div>
       <h2>Usage</h2>
@@ -266,19 +297,20 @@ App::new()
   </div>
 </div></section>
 
-<section class="band" id="limits"><div class="wrap">
+<section class="band alt" id="limits"><div class="wrap">
   <h2>Limits</h2>
   <div class="limits" id="lim"></div>
 </div></section>
 
-<section class="band alt" id="refs"><div class="wrap">
+<section class="band" id="refs"><div class="wrap">
   <h2>References</h2>
   <ul>
     <li>Tobias Ritschel, Matthias Ihrke, Jeppe Revall Frisvad, Joris Coppens, Karol Myszkowski and Hans-Peter Seidel. <em>Temporal Glare: Real-Time Dynamic Simulation of the Scattering in the Human Eye.</em> Eurographics 2009. The glare PSF from the Fourier transform of the pupil, and the sum of wavelength-scaled copies.</li>
     <li>Sungkil Lee and Elmar Eisemann. <em>Practical Real-Time Lens-Flare Rendering.</em> EGSR 2013. The ray-transfer matrices that place and size the ghosts.</li>
     <li>Matthias Hullin, Elmar Eisemann, Hans-Peter Seidel and Sungkil Lee. <em>Physically-Based Real-Time Lens Flare Rendering.</em> SIGGRAPH 2011. The anti-reflection coating model that sets each ghost's brightness and tint.</li>
     <li>Chris Wyman, Peter-Pike Sloan and Peter Shirley. <em>Simple Analytic Approximations to the CIE XYZ Color Matching Functions.</em> JCGT 2013. The colour weights for each wavelength.</li>
-    <li>US patent 2,673,491. The double-Gauss 50 mm lens whose surfaces produce the ghosts.</li>
+    <li>Lens prescriptions: US patent 2,673,491 (double-Gauss 50 mm), US 3,622,227 (24 mm wide angle), US 4,338,001 (180 mm telephoto), CH 314381 (Tessar), and the Cooke triplet example from Optiland.</li>
+    <li>R. Navarro, J. Santamaría, J. Bescós. Accommodation-dependent model of the human eye with aspherics. <i>JOSA A</i> 2(8), 1985. The eye model.</li>
   </ul>
 </div></section>
 
@@ -304,11 +336,11 @@ const pipe=[
 ];
 const acc=[['Point sources','3.3%','3.0%','0.999'],['Sun','3.2%','3.6%','0.999']];
 const bars=[
-  ['Lens flare, 512','default, no ghosts',0.66,1.08,'me'],
-  ['Bevy Bloom','NATURAL',1.74,1.77,'ref'],
-  ['Lens flare, 512','with ghosts',2.45,2.48,''],
-  ['Lens flare, 1024','no ghosts',3.08,3.09,''],
-  ['Lens flare, 1024','with ghosts',6.04,6.13,'']
+  ['Lens flare, 512','default, no ghosts',0.81,0.90,'me'],
+  ['Bevy Bloom','NATURAL',1.75,1.75,'ref'],
+  ['Lens flare, 512','with ghosts',1.79,1.95,''],
+  ['Lens flare, 1024','no ghosts',2.39,2.39,''],
+  ['Lens flare, 1024','with ghosts',4.97,5.01,'']
 ];
 const wins=[
   'Ghosts are drawn at a low resolution and then scaled up, instead of once per screen pixel. This cut the effect from 6.9 to 2.5 ms with the 512 grid. Even with ghosts at 30 times their normal brightness, the average change in the image was 0.014 on a 0–255 scale.',
@@ -317,21 +349,22 @@ const wins=[
 ];
 const settings=[
   ['intensity','1.0','Glare strength. 1.0 matches a real lens at this f-number.'],
-  ['aperture','3 blades','A round iris or 3 to 16 blades. It sets the spikes and the ghost shape.'],
+  ['aperture','3 blades','A round iris or 3 to 16 blades, plus optional obstructions and a mask image. It sets the spikes and the ghost shape.'],
   ['starburst_size','0.004','Size of each star, as a fraction of the image height.'],
   ['halo','0.15','Fraction of the glare that goes into the smooth halo.'],
   ['f_number','8','Lower values give larger, dimmer ghosts and weaker spikes.'],
-  ['lens','double-Gauss 50 mm','The lens design whose reflections produce the ghosts.'],
+  ['lens','double-Gauss 50 mm','The lens design whose reflections produce the ghosts. Six presets, or your own list of surfaces.'],
   ['ghost_intensity','0.0','Ghost brightness. 1.0 matches the coated lens.'],
   ['resolution','512','FFT grid size, 256, 512 or 1024.']
 ];
 const lim=[
   ['Off-screen lights','Lights outside the view produce no glare or ghosts.'],
   ['Grid resolution','Glare is computed on the grid, so the first few pixels of each spike are smooth instead of pixel-sharp.'],
-  ['Simplified ghosts','Ghost sizes and positions come from a simplified optics model. The lens barrel does not cut off parts of the ghosts, and the ghosts are not distorted as they are in a real lens.'],
+  ['Simplified ghosts','Ghost sizes and positions come from a simplified optics model. The lens barrel does not cut off parts of the ghosts, and the ghosts are not distorted as they are in a real lens. Ghost blurs take the outline of the iris and ignore obstructions and mask images.'],
+  ['Round lenses only','Lens designs are rotationally symmetric, so the horizontal streaks and oval ghosts of anamorphic lenses are not modelled.'],
   ['Veiling glare','Sources much brighter than the exposure wash out the frame through the halo, as they do with a real lens. Lowering the halo or intensity reduces it.'],
   ['Compute shaders','The effect needs compute shaders. It runs on WebGPU but not on WebGL2.'],
-  ['One GPU measured','All timings come from an Apple M5. Bloom\'s many small passes may be relatively cheaper on discrete GPUs.']
+  ['One GPU measured','All timings come from a base M5 MacBook Air, a fanless laptop. Bloom\'s many small passes may be relatively cheaper on discrete GPUs.']
 ];
 const $=id=>document.getElementById(id);
 const max=Math.max(...bars.map(b=>b[3]));
