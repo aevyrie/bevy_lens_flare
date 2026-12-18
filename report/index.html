@@ -21,9 +21,9 @@ h3{font-size:19px;font-stretch:112%;font-weight:600;letter-spacing:0}
 p{margin:0 0 1em;max-width:66ch}
 a{color:var(--red)}
 img,video{max-width:100%;display:block}
-code{font:14px/1.5 "JetBrains Mono",ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
+code{font:.88em/1.5 "JetBrains Mono",ui-monospace,Menlo,monospace;overflow-wrap:anywhere}
 pre{overflow-x:auto;background:var(--bg);border:1px solid var(--line);border-radius:6px;padding:16px 18px;margin:0}
-pre code{overflow-wrap:normal}
+pre code{overflow-wrap:normal;font-size:14px}
 .band{padding-block:clamp(36px,6vw,96px);padding-left:max(5vw,16px,env(safe-area-inset-left,0px));padding-right:max(5vw,16px,env(safe-area-inset-right,0px))}
 .wrap{max-width:1240px;margin:0 auto}
 .cap{color:var(--dim);font-size:14px;margin-top:10px}
@@ -129,7 +129,7 @@ footer a{color:#fff}
 <section class="band alt" id="why"><div class="wrap">
   <h2>Why replace Bloom</h2>
   <p class="lede">Bloom imitates something that happens inside a camera lens. A lens cannot focus all of the light from a bright source onto one point. Diffraction at the edge of the aperture spreads some of it into a starburst. Scattering in the glass spreads more of it into a wide glow, and reflections between the lens elements form ghost images of the source. Bloom approximates all of this with a blur, so every light gets the same soft glow whatever the camera.</p>
-  <p class="lede">bevy_lens_flare simulates these effects from the geometry of the camera, using published methods. The glare follows Ritschel et al. (2009), which computes the glare pattern of the camera's aperture and spreads each pixel's light by it. The ghosts follow Lee and Eisemann (2013) and Hullin et al. (2011), which model the reflections between the glass elements of a real lens. Other engines use the same approach, for example Unreal Engine's convolution bloom. At default settings this implementation runs faster than Bevy's Bloom.</p>
+  <p class="lede"><code>bevy_lens_flare</code> simulates these effects from the geometry of the camera, using published methods. The glare follows Ritschel et al. (2009), which computes the glare pattern of the camera's aperture and spreads each pixel's light by it. The ghosts follow Lee and Eisemann (2013) and Hullin et al. (2011), which model the reflections between the glass elements of a real lens. Other engines use the same approach, for example Unreal Engine's convolution bloom. At default settings this implementation runs faster than Bevy's Bloom.</p>
   <div class="why">
     <div><h3>Based on the camera</h3><p>The starburst comes from the shape of the aperture. The number of iris blades sets the number of spikes, and curved blades soften them. The f-number sets how large and how bright the pattern is. Dust and scratches on the front element add fine streaks and a faint haze.</p></div>
     <div><h3>Ghosts</h3><p>Light that reflects back and forth between lens elements forms ghosts, which are dim copies of bright sources mirrored across the centre of the frame. The plugin traces these reflections through a model of a real 50 mm lens. Each ghost takes the shape of the aperture and the tint of the lens coatings.</p></div>
