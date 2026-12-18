@@ -107,7 +107,8 @@ extern "C" {
 /// What the web page's controls ask for: see [`set_controls`].
 #[derive(Clone, Copy)]
 struct Controls {
-    /// 0: lens flare, 1: Bevy's bloom, 2: neither.
+    /// 0: lens flare, 1: Bevy's bloom, 2: neither, 3: Bevy's bloom's blur by FFT
+    /// ([`LensFlare::bevy_bloom`]).
     mode: u32,
     intensity: f32,
     halo: f32,
@@ -1933,6 +1934,9 @@ fn apply_controls(
         }
         1 => {
             entity.insert(Bloom::NATURAL);
+        }
+        3 => {
+            entity.insert(LensFlare::bevy_bloom());
         }
         _ => {}
     }
