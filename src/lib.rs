@@ -152,6 +152,27 @@ pub struct LensFlare {
     /// Run after temporal antialiasing (the default), as Bevy's bloom does, rather than before.
     /// See the type's docs for the difference.
     pub after_taa: bool,
+    /// How to keep "fireflies", single pixels of specular aliasing that flicker from frame to
+    /// frame, from making glare that flickers with them. Off by default: after temporal
+    /// antialiasing they are already averaged out.
+    pub fireflies: Fireflies,
+}
+
+/// How a [`LensFlare`] treats fireflies: pixels much brighter than those around them, which
+/// specular aliasing makes appear and vanish from frame to frame.
+#[derive(Reflect, Clone, Copy, Default, PartialEq, Debug)]
+pub enum Fireflies {
+    /// Spread every pixel's light alike, as a real lens does.
+    #[default]
+    Off,
+    /// Before spreading, limit each pixel's brightness to the brightest of its eight neighbours.
+    /// A lone bright pixel loses most of its glare. A light more than a pixel across keeps all of
+    /// it. For rendering without temporal antialiasing.
+    Clamp,
+    /// Dim every pixel as Bevy's bloom does, by about `1 / (1 + luminance / 4)`: everything
+    /// much brighter than 4 makes about the same, small glare, lamps and the sun included. For
+    /// matching Bloom.
+    Bloom,
 }
 
 /// What spreads the light in a [`LensFlare`].
@@ -161,8 +182,8 @@ pub enum Glare {
     /// [`halo`](LensFlare::halo) from scattering.
     #[default]
     Lens,
-    /// The same blur as Bevy's `Bloom::NATURAL`, fitted to its output. The aperture, halo,
-    /// starburst size and f-number don't apply. At [`intensity`](LensFlare::intensity) `1.0`,
+    /// The same blur as Bevy's `Bloom::NATURAL`, taken from its mip chain. With
+    /// [`Fireflies::Bloom`] it matches Bloom. The aperture, halo, starburst size and f-number don't apply. At [`intensity`](LensFlare::intensity) `1.0`,
     /// it matches Bloom's.
     Bloom,
 }
@@ -180,18 +201,19 @@ impl Default for LensFlare {
             resolution: 1024,
             glare: Glare::Lens,
             after_taa: true,
+            fireflies: Fireflies::Off,
         }
     }
 }
 
 impl LensFlare {
-    /// Bevy's `Bloom::NATURAL`, done by FFT: the same blur, on the smallest grid, which is enough for its smooth glow. No ghosts. Bloom also
-    /// suppresses single very bright pixels ("fireflies"); this doesn't, so a still, tiny,
-    /// very bright highlight glows more than in Bloom.
+    /// Bevy's `Bloom::NATURAL`, done by FFT: the same blur and the same dimming of bright pixels,
+    /// on the default 1024 grid, where even the blur's narrowest part is about two thirds of a
+    /// grid texel wide. No ghosts.
     pub fn bevy_bloom() -> Self {
         Self {
             glare: Glare::Bloom,
-            resolution: 256,
+            fireflies: Fireflies::Bloom,
             ..Self::default()
         }
     }
@@ -380,6 +402,8 @@ struct Params {
     ghost_count: u32,
     intensity: f32,
     grid: u32,
+    /// The [`Fireflies`] treatment: 0 off, 1 clamp, 2 Bevy bloom's.
+    compress: u32,
     ghosts: [GpuGhost; MAX_GHOSTS],
 }
 
@@ -426,6 +450,8 @@ pub struct LensFlareTextures {
     blurs: CachedTexture,
     /// Every ghost, drawn at [`GHOST_SCALE`] times the size of the image region.
     ghosts: CachedTexture,
+    /// The image with its fireflies clamped, at full size, for [`Fireflies::Clamp`].
+    clamped: Option<CachedTexture>,
 }
 
 /// The image region's size in an `n` grid: half the grid along the image's longer side.
@@ -469,9 +495,8 @@ fn real_airy_fraction(f_number: f32) -> f32 {
 /// lens's is weighted by `1 / k` to put the same light into its spikes. The halo is extra, on top
 /// of the diffraction.
 fn glare_fraction(settings: &LensFlare, n: u32, region: UVec2) -> f32 {
-    #[cfg(feature = "timing")]
     if settings.glare == Glare::Bloom {
-        return ((1.0 - psf::BLOOM_KEEP) * settings.intensity.max(0.0)).min(1.0);
+        return (psf::BLOOM_INTENSITY * settings.intensity.max(0.0)).min(1.0);
     }
     let airy = psf::effective_airy_radius(settings.starburst_size * region.y as f32, n as usize);
     let drawn = airy / region.y as f32;
@@ -528,14 +553,9 @@ fn prepare_kernels(
         let start = bevy::platform::time::Instant::now();
         let kernels = match settings.glare {
             Glare::Lens => psf::glare_kernel(&glare_settings(settings, region, mask), n as usize),
-            // Bloom keeps its share in place; the composite takes `1 - BLOOM_KEEP` for the
-            // glare, of which the rings are a small part: the rest of Bloom's light is lost.
-            Glare::Bloom => psf::radial_kernel(
-                &psf::BLOOM_RINGS,
-                region.y as f32,
-                1.0 - psf::BLOOM_KEEP,
-                n as usize,
-            ),
+            Glare::Bloom => {
+                psf::gaussian_kernel(&psf::BLOOM_GAUSSIANS, region.y as f32, n as usize)
+            }
         };
         let ghosts = ghost_setup.ghosts();
         let disks = psf::disk_kernels(&settings.aperture, &ghosts.radii, n as usize);
@@ -597,9 +617,9 @@ fn prepare_textures(
     render_device: Res<RenderDevice>,
     mut texture_cache: ResMut<TextureCache>,
     cache: Res<KernelCache>,
-    views: Query<(Entity, &ExtractedLensFlare)>,
+    views: Query<(Entity, &ExtractedView, &ExtractedLensFlare)>,
 ) {
-    for (entity, _) in &views {
+    for (entity, view, extracted) in &views {
         let Some(kernels) = cache.0.get(&entity) else {
             continue;
         };
@@ -628,7 +648,10 @@ fn prepare_textures(
         let half = kernels.key.n / 2;
         // Two layers at least, so the view is always an array.
         let blur_layers = kernels.bin_count.max(2);
+        let clamped = (extracted.settings.fireflies == Fireflies::Clamp)
+            .then(|| texture("lens_flare_clamped", view.viewport.z, view.viewport.w, 1));
         commands.entity(entity).insert(LensFlareTextures {
+            clamped,
             glare: texture("lens_flare_glare", region.x, region.y, 1),
             blurs: texture("lens_flare_blurs", half, half, blur_layers),
             ghosts: texture(
@@ -668,6 +691,7 @@ struct ComputePipelines {
     columns_inverse_disk_a: CachedComputePipelineId,
     columns_inverse_disk_b: CachedComputePipelineId,
     rows_inverse_blur: CachedComputePipelineId,
+    clamp_fireflies: CachedComputePipelineId,
 }
 
 fn init_pipeline(
@@ -785,6 +809,7 @@ fn prepare_pipelines(
             columns_inverse_disk_a: queue("fft_columns_inverse_disk_a", false),
             columns_inverse_disk_b: queue("fft_columns_inverse_disk_b", false),
             rows_inverse_blur: queue("fft_rows_inverse_blur", true),
+            clamp_fireflies: queue("clamp_fireflies", true),
         };
         pipeline.compute.push((n, pipelines));
     }
@@ -862,6 +887,7 @@ pub fn lens_flare<const AFTER_TAA: bool>(
         Some(columns_inverse_disk_a),
         Some(columns_inverse_disk_b),
         Some(rows_inverse_blur),
+        Some(clamp_fireflies),
         Some(composite),
         Some(ghosts),
     ) = (
@@ -872,6 +898,7 @@ pub fn lens_flare<const AFTER_TAA: bool>(
         get(ids.columns_inverse_disk_a),
         get(ids.columns_inverse_disk_b),
         get(ids.rows_inverse_blur),
+        get(ids.clamp_fireflies),
         pipeline
             .composite
             .iter()
@@ -898,6 +925,11 @@ pub fn lens_flare<const AFTER_TAA: bool>(
         ghost_count: kernels.ghosts.len().min(MAX_GHOSTS) as u32,
         intensity: glare_fraction(settings, n, kernels.key.region),
         grid: n,
+        compress: match settings.fireflies {
+            Fireflies::Off => 0,
+            Fireflies::Clamp => 1,
+            Fireflies::Bloom => 2,
+        },
         ..default()
     };
     for (slot, ghost) in params.ghosts.iter_mut().zip(&kernels.ghosts) {
@@ -917,13 +949,16 @@ pub fn lens_flare<const AFTER_TAA: bool>(
     let compute_layout = pipeline_cache.get_bind_group_layout(&pipeline.compute_layout);
     let output_layout = pipeline_cache.get_bind_group_layout(&pipeline.output_layout);
     let grid_size = NonZeroU64::new((n as u64) * (n as u64) * 16);
-    let compute_group = |data: &Buffer, spectrum: &Buffer, disks: &Buffer| {
+    let compute_group_from = |source: &bevy::render::render_resource::TextureView,
+                              data: &Buffer,
+                              spectrum: &Buffer,
+                              disks: &Buffer| {
         render_device.create_bind_group(
             Some("lens_flare_compute_bind_group"),
             &compute_layout,
             &BindGroupEntries::sequential((
                 uniform.clone(),
-                post_process.source,
+                source,
                 &pipeline.sampler,
                 bevy::render::render_resource::BufferBinding {
                     buffer: data,
@@ -936,15 +971,6 @@ pub fn lens_flare<const AFTER_TAA: bool>(
             )),
         )
     };
-    // The forward passes transform `spectrum` in place. `scratch` is bound in the read-only
-    // slots only because they can't be left empty.
-    let forward = compute_group(&kernels.spectrum, &kernels.scratch, &kernels.glare);
-    let inverse_glare = compute_group(&kernels.scratch, &kernels.spectrum, &kernels.glare);
-    let inverse_disks: Vec<_> = kernels
-        .disks
-        .iter()
-        .map(|disks| compute_group(&kernels.scratch, &kernels.spectrum, disks))
-        .collect();
     let output = |texture: &CachedTexture, layer: u32| {
         let view = texture.texture.create_view(&TextureViewDescriptor {
             label: Some("lens_flare_layer"),
@@ -959,6 +985,37 @@ pub fn lens_flare<const AFTER_TAA: bool>(
             &BindGroupEntries::single(&view),
         )
     };
+    let compute_group = |data: &Buffer, spectrum: &Buffer, disks: &Buffer| {
+        compute_group_from(post_process.source, data, spectrum, disks)
+    };
+    // The forward passes transform `spectrum` in place. `scratch` is bound in the read-only
+    // slots only because they can't be left empty. With fireflies clamped, they read the clamped
+    // image, which the clamp pass writes from the source.
+    let clamped = textures
+        .clamped
+        .as_ref()
+        .filter(|_| settings.fireflies == Fireflies::Clamp);
+    let clamp = clamped.map(|texture| {
+        (
+            compute_group(&kernels.spectrum, &kernels.scratch, &kernels.glare),
+            output(texture, 0),
+        )
+    });
+    let forward = match clamped {
+        Some(texture) => compute_group_from(
+            &texture.default_view,
+            &kernels.spectrum,
+            &kernels.scratch,
+            &kernels.glare,
+        ),
+        None => compute_group(&kernels.spectrum, &kernels.scratch, &kernels.glare),
+    };
+    let inverse_glare = compute_group(&kernels.scratch, &kernels.spectrum, &kernels.glare);
+    let inverse_disks: Vec<_> = kernels
+        .disks
+        .iter()
+        .map(|disks| compute_group(&kernels.scratch, &kernels.spectrum, disks))
+        .collect();
     let glare_output = output(&textures.glare, 0);
     let blur_outputs: Vec<_> = (0..kernels.bin_count)
         .map(|layer| output(&textures.blurs, layer))
@@ -1016,6 +1073,13 @@ pub fn lens_flare<const AFTER_TAA: bool>(
         #[cfg(not(feature = "timing"))]
         let repeat = 1;
         for _ in 0..repeat {
+            if let Some((group, output)) = &clamp {
+                let size = post_process.source_texture.size();
+                pass.set_bind_group(0, group, &[]);
+                pass.set_bind_group(1, output, &[]);
+                pass.set_pipeline(clamp_fireflies);
+                pass.dispatch_workgroups(size.width.div_ceil(16), size.height.div_ceil(16), 1);
+            }
             // Forward: rows below the image region are zero, so they are skipped.
             pass.set_bind_group(0, &forward, &[]);
             pass.set_pipeline(rows_forward);

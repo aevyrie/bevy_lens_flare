@@ -29,6 +29,9 @@
 //!   degrees, 40 by default.
 //! - `LF_LENS=triplet|tessar|wide|tele|eye`, `LF_UNCOATED=1`, `LF_APERTURE=pupil|reflector`,
 //!   `LF_GLARE=bloom` (Bevy's bloom by FFT), `LF_AFTER_TAA=0|1` (run after TAA),
+//!   `LF_FIREFLY=off|clamp|bloom` (firefly treatment),
+//!   `LF_TAA=0` (no temporal antialiasing), `LF_SPARKLE=1` (the night street's ground glints
+//!   in single pixels, to test firefly suppression),
 //!   `LF_EYE=1` (the human eye preset), `LF_MASK=path` (an aperture mask image under `assets/`).
 //! - `LF_PAN=from,to,seconds,pitch`: turns the camera from one yaw to another (degrees), for
 //!   clips of lights passing through the frame. `LF_T0=seconds` starts the animation that far in,
@@ -51,7 +54,7 @@ use bevy::{
         view::screenshot::{Screenshot, ScreenshotCaptured, save_to_disk},
     },
 };
-use bevy_lens_flare::{Aperture, Coating, LensDesign, LensFlare, LensFlarePlugin};
+use bevy_lens_flare::{Aperture, Coating, Fireflies, LensDesign, LensFlare, LensFlarePlugin};
 
 #[derive(Resource, Clone, Copy, PartialEq, Eq, Debug)]
 enum Scene {
@@ -497,6 +500,14 @@ fn lens_flare_from_env(scene: Scene) -> LensFlare {
     if std::env::var("LF_GLARE").as_deref() == Ok("bloom") {
         flare = LensFlare::bevy_bloom();
     }
+    // `LF_FIREFLY=off|clamp|bloom`: how to treat fireflies.
+    if let Ok(v) = std::env::var("LF_FIREFLY") {
+        flare.fireflies = match v.as_str() {
+            "clamp" => Fireflies::Clamp,
+            "bloom" => Fireflies::Bloom,
+            _ => Fireflies::Off,
+        };
+    }
     // `LF_AFTER_TAA=0|1`: run before or after temporal antialiasing.
     if let Ok(v) = std::env::var("LF_AFTER_TAA") {
         flare.after_taa = v == "1";
@@ -606,7 +617,8 @@ fn setup_camera(
     // Temporal antialiasing, which smooths the sparkle of thin chrome and highlights. The lens
     // flare runs after it, on the smoothed image (see `LensFlare::after_taa`). The point sources
     // are measured, so they are left exact.
-    if *scene != Scene::Points {
+    // `LF_TAA=0` leaves it off.
+    if *scene != Scene::Points && std::env::var("LF_TAA").as_deref() != Ok("0") {
         camera.insert(bevy::anti_alias::taa::TemporalAntiAliasing::default());
     }
     if flag("LF_BLOOM") {
@@ -783,6 +795,48 @@ fn fly(
 #[derive(Component)]
 struct Swing(f32);
 
+/// A tiling normal map with a random tilt, up to about 25 degrees, in each of its 512 x 512
+/// texels, sampled without filtering or mipmaps.
+fn sparkle_normals() -> Image {
+    use bevy::image::{ImageAddressMode, ImageFilterMode, ImageSampler, ImageSamplerDescriptor};
+    const SIZE: u32 = 512;
+    let hash = |mut x: u32| {
+        x ^= x >> 16;
+        x = x.wrapping_mul(0x7feb_352d);
+        x ^= x >> 15;
+        x = x.wrapping_mul(0x846c_a68b);
+        x ^= x >> 16;
+        x as f32 / u32::MAX as f32
+    };
+    let mut data = Vec::with_capacity((SIZE * SIZE * 4) as usize);
+    for i in 0..SIZE * SIZE {
+        let nx = (hash(2 * i) - 0.5) * 0.85;
+        let ny = (hash(2 * i + 1) - 0.5) * 0.85;
+        let nz = (1.0 - nx * nx - ny * ny).sqrt();
+        data.extend([nx, ny, nz].map(|v| ((v * 0.5 + 0.5) * 255.0).round() as u8));
+        data.push(255);
+    }
+    let mut image = Image::new(
+        bevy::render::render_resource::Extent3d {
+            width: SIZE,
+            height: SIZE,
+            depth_or_array_layers: 1,
+        },
+        bevy::render::render_resource::TextureDimension::D2,
+        data,
+        TextureFormat::Rgba8Unorm,
+        bevy::asset::RenderAssetUsages::RENDER_WORLD,
+    );
+    image.sampler = ImageSampler::Descriptor(ImageSamplerDescriptor {
+        address_mode_u: ImageAddressMode::Repeat,
+        address_mode_v: ImageAddressMode::Repeat,
+        mag_filter: ImageFilterMode::Nearest,
+        min_filter: ImageFilterMode::Nearest,
+        ..default()
+    });
+    image
+}
+
 fn setup_scene(
     mut commands: Commands,
     scene: Res<Scene>,
@@ -790,6 +844,7 @@ fn setup_scene(
     mut meshes: ResMut<Assets<Mesh>>,
     mut materials: ResMut<Assets<StandardMaterial>>,
     mut media: ResMut<Assets<ScatteringMedium>>,
+    mut images: ResMut<Assets<Image>>,
 ) {
     let emissive = |materials: &mut Assets<StandardMaterial>, color: LinearRgba| {
         materials.add(StandardMaterial {
@@ -924,15 +979,37 @@ fn setup_scene(
             ));
         }
         Scene::Night => {
-            let ground = materials.add(StandardMaterial {
-                base_color: Color::srgb(0.12, 0.12, 0.13),
-                perceptual_roughness: 0.35,
-                ..default()
-            });
-            commands.spawn((
-                Mesh3d(meshes.add(Plane3d::default().mesh().size(200.0, 200.0))),
-                MeshMaterial3d(ground),
-            ));
+            // `LF_SPARKLE=1`: glossy metal with a random normal in every texel and no mipmaps, so
+            // the lamps glint in single pixels that change from frame to frame: specular
+            // aliasing, to test firefly suppression.
+            let (ground, mesh) = if flag("LF_SPARKLE") {
+                let material = StandardMaterial {
+                    base_color: Color::srgb(0.9, 0.9, 0.9),
+                    metallic: 1.0,
+                    perceptual_roughness: 0.08,
+                    normal_map_texture: Some(images.add(sparkle_normals())),
+                    uv_transform: bevy::math::Affine2::from_scale(Vec2::splat(400.0)),
+                    ..default()
+                };
+                let mesh = Plane3d::default()
+                    .mesh()
+                    .size(200.0, 200.0)
+                    .build()
+                    .with_generated_tangents()
+                    .expect("a plane has normals and UVs");
+                (materials.add(material), meshes.add(mesh))
+            } else {
+                let material = StandardMaterial {
+                    base_color: Color::srgb(0.12, 0.12, 0.13),
+                    perceptual_roughness: 0.35,
+                    ..default()
+                };
+                (
+                    materials.add(material),
+                    meshes.add(Plane3d::default().mesh().size(200.0, 200.0)),
+                )
+            };
+            commands.spawn((Mesh3d(mesh), MeshMaterial3d(ground)));
             let post = meshes.add(Cylinder::new(0.06, 4.0));
             let bulb = meshes.add(Sphere::new(0.12).mesh().uv(24, 12));
             let metal = materials.add(StandardMaterial {
