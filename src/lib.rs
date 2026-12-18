@@ -943,8 +943,9 @@ mod tests {
         assert!((0.02..0.04).contains(&at_f8), "{at_f8}");
     }
 
-    /// Writes the default glare PSF (or with `LF_ROUNDNESS` and `LF_HALO` set) for a 1920 x 1080
-    /// view, for checking the convolution against a reference: `out/psf-<n>.f32` holds `n`, the
+    /// Writes the default glare PSF (or with `LF_ROUNDNESS`, `LF_HALO`, `LF_BLADES`, `LF_DUST` or
+    /// `LF_FNUMBER` set) for a 1920 x 1080 view, for checking the convolution against a reference
+    /// and for the report's figures: `out/psf-<LF_TAG or n>.f32` holds `n`, the
     /// image region's width and height as little-endian u32, then `n * n` RGB f32 texels with the
     /// PSF's centre at texel 0.
     #[test]
@@ -959,6 +960,15 @@ mod tests {
         if let Some(v) = env("LF_HALO") {
             settings.halo = v;
         }
+        if let Some(v) = env("LF_BLADES") {
+            settings.aperture.blades = v as u32;
+        }
+        if let Some(v) = env("LF_DUST") {
+            settings.aperture.dust = v;
+        }
+        if let Some(v) = env("LF_FNUMBER") {
+            settings.f_number = v;
+        }
         let n = fft_size(&settings);
         let region = image_region(n, UVec2::new(1920, 1080));
         let kernels = psf::glare_kernel(&glare_settings(&settings, region), n as usize);
@@ -968,6 +978,7 @@ mod tests {
         }
         bytes.extend_from_slice(bytemuck::cast_slice(&kernels.psf));
         std::fs::create_dir_all("out").unwrap();
-        std::fs::write(format!("out/psf-{n}.f32"), bytes).unwrap();
+        let tag = std::env::var("LF_TAG").unwrap_or_else(|_| n.to_string());
+        std::fs::write(format!("out/psf-{tag}.f32"), bytes).unwrap();
     }
 }
