@@ -110,10 +110,13 @@ struct Controls {
     intensity: f32,
     halo: f32,
     ghosts: f32,
-    /// Fewer than 3 is a round aperture.
+    /// Fewer than 3 is a round aperture. 100 is the human pupil, 101 a reflecting telescope.
     blades: u32,
     f_number: f32,
     resolution: u32,
+    /// 0 double-Gauss, 1 Cooke triplet, 2 Tessar, 3 24 mm wide angle, 4 180 mm telephoto,
+    /// 5 human eye.
+    lens: u32,
 }
 
 /// The page's latest controls, not yet applied.
@@ -131,6 +134,7 @@ pub fn set_controls(
     blades: u32,
     f_number: f32,
     resolution: u32,
+    lens: u32,
 ) {
     *CONTROLS.lock().unwrap() = Some(Controls {
         mode,
@@ -140,6 +144,7 @@ pub fn set_controls(
         blades,
         f_number,
         resolution,
+        lens,
     });
 }
 
@@ -1847,7 +1852,19 @@ fn apply_controls(
             flare.intensity = c.intensity;
             flare.halo = c.halo;
             flare.ghost_intensity = c.ghosts;
-            flare.aperture.blades = c.blades;
+            match c.blades {
+                100 => flare.aperture = Aperture::human_pupil(),
+                101 => flare.aperture = Aperture::reflector(),
+                n => flare.aperture.blades = n,
+            }
+            flare.lens = match c.lens {
+                1 => LensDesign::cooke_triplet(),
+                2 => LensDesign::tessar(),
+                3 => LensDesign::wide_angle_24mm(),
+                4 => LensDesign::telephoto_180mm(),
+                5 => LensDesign::human_eye(),
+                _ => LensDesign::double_gauss(),
+            };
             flare.f_number = c.f_number;
             flare.resolution = c.resolution;
             entity.insert(flare);
