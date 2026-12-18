@@ -119,6 +119,8 @@ struct Controls {
     lens: u32,
     /// Dust on the front element, from 0 (clean) to 1.
     dust: f32,
+    /// Screen-space reflections, in the showroom: 0 off, 1 on.
+    ssr: u32,
 }
 
 /// The page's latest controls, not yet applied.
@@ -138,6 +140,7 @@ pub fn set_controls(
     resolution: u32,
     lens: u32,
     dust: f32,
+    ssr: u32,
 ) {
     *CONTROLS.lock().unwrap() = Some(Controls {
         mode,
@@ -149,6 +152,7 @@ pub fn set_controls(
         resolution,
         lens,
         dust,
+        ssr,
     });
 }
 
@@ -628,19 +632,12 @@ fn setup_camera(
                 environment,
                 // Sharpens the spotlights' shadows where the tyres meet the floor.
                 bevy::pbr::ContactShadows::default(),
+                // Shaded deferred whether or not the screen-space reflections are on.
+                bevy::core_pipeline::prepass::DepthPrepass,
+                bevy::core_pipeline::prepass::DeferredPrepass,
                 // Shadows' detail is chosen around this camera, which renders offscreen when
                 // headless.
                 bevy::camera::ShadowLodOrigin,
-                // The floor's blurred reflections of the car and the room. Not on the paint,
-                // smoother, where the lamps' reflections sparkle.
-                bevy::pbr::ScreenSpaceReflections {
-                    min_perceptual_roughness: 0.15..0.2,
-                    max_perceptual_roughness: 0.4..0.5,
-                    // Deep enough that rays from the floor into the car's hidden underside
-                    // hit the body, rather than missing and reflecting the light ceiling.
-                    thickness: 5.0,
-                    ..default()
-                },
                 // Darkens the room's light where the car meets the floor and in its creases. Its
                 // radius in metres: about the gap under the car.
                 bevy::pbr::ScreenSpaceAmbientOcclusion {
@@ -648,6 +645,10 @@ fn setup_camera(
                     ..default()
                 },
             ));
+            // On the web they start off: the page turns them on.
+            if !cfg!(target_arch = "wasm32") {
+                camera.insert(studio_reflections());
+            }
         }
         Scene::Night => {
             camera.insert((
@@ -1840,6 +1841,19 @@ fn capture(
 }
 
 /// Applies the page's controls to the camera.
+/// The showroom floor's blurred reflections of the car and the room. Not on the paint,
+/// smoother, where the lamps' reflections sparkle.
+fn studio_reflections() -> bevy::pbr::ScreenSpaceReflections {
+    bevy::pbr::ScreenSpaceReflections {
+        min_perceptual_roughness: 0.15..0.2,
+        max_perceptual_roughness: 0.4..0.5,
+        // Deep enough that rays from the floor into the car's hidden underside hit the body,
+        // rather than missing and reflecting the light ceiling.
+        thickness: 5.0,
+        ..default()
+    }
+}
+
 fn apply_controls(
     mut commands: Commands,
     camera: Single<Entity, With<Camera3d>>,
@@ -1850,6 +1864,14 @@ fn apply_controls(
     };
     let mut entity = commands.entity(*camera);
     entity.remove::<(LensFlare, Bloom)>();
+    // Only the showroom shades deferred, which screen-space reflections need.
+    if *scene == Scene::Studio {
+        if c.ssr == 1 {
+            entity.insert(studio_reflections());
+        } else {
+            entity.remove::<bevy::pbr::ScreenSpaceReflections>();
+        }
+    }
     match c.mode {
         0 => {
             let mut flare = lens_flare_from_env(*scene);
