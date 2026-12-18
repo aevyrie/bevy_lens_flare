@@ -18,11 +18,11 @@ cost, with comparisons to Bloom. It is built from `report/` on every push to `ma
   double-Gauss 50 mm (the default), a Cooke triplet, a Tessar, a 24 mm wide angle, a 180 mm
   telephoto and the human eye. `LensFlare::human_eye()` pairs the eye with a pupil aperture.
 - Energy is conserved: glare moves light and adds none. Use physical light units and exposure.
-- **Bloom's look**: `LensFlare::bevy_bloom()` is the blur of Bevy's `Bloom::NATURAL`, fitted to
-  its output, on the smallest FFT grid. It leaves out Bloom's firefly suppression, so a still,
-  tiny, very bright highlight glows more than in Bloom.
+- **Bloom's look**: `LensFlare::bevy_bloom()` reproduces Bevy's `Bloom::NATURAL` by FFT: its
+  blur, taken from Bloom's mip chain, and `Fireflies::Bloom`, Bloom's dimming of bright pixels.
 - It runs after temporal antialiasing by default, like Bloom, so shimmering highlights don't make
-  the glare flicker. `after_taa: false` runs it before.
+  the glare flicker. `after_taa: false` runs it before. Without TAA, `Fireflies::Clamp` keeps
+  single glinting pixels from flaring.
 
 ```rust
 use bevy::prelude::*;

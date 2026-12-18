@@ -171,6 +171,7 @@ footer a{color:#fff}
   <p>All of this runs on the GPU in one compute pass, followed by one full-screen pass that adds the glare to the image. The effect runs after TAA and motion blur, just before tonemapping, where Bevy's Bloom runs.</p>
   <div class="pipe" id="pipe"></div>
   <p style="margin-top:28px">Running after TAA means the glare is computed from the antialiased image. Specular highlights that shimmer from frame to frame then don't make the glare flicker, and the glare doesn't lag behind moving lights. The cost is a little light. To avoid flicker, TAA compresses very bright values before blending each frame with the ones before it, which dims small bright lights while the camera moves. In a pan past the showroom's lamps, their glare was 10 to 25% weaker than with the effect run before TAA. The <code>after_taa</code> setting can move it back.</p>
+  <p>Without TAA, specular highlights alias: single pixels glint and vanish from frame to frame. Spread by the glare, each glint becomes a glowing spot that flickers with it. The <code>fireflies</code> setting's <code>Clamp</code> option limits each pixel to the brightness of the brightest of its eight neighbours before the glare is computed. A lone glint drops to the level around it, and a light more than a pixel across keeps all of its glare. On a test floor that glints in single pixels, the image then flickers as much as with no flare at all, where without the clamp it flickered 28% more. The clamp costs about 0.26 ms at 1080p, and it is off by default.</p>
 </div></section>
 
 <section class="band" id="optics"><div class="wrap">
@@ -255,9 +256,10 @@ footer a{color:#fff}
       <div class="bars" id="bars"></div>
       <p class="cap">Bloom was timed in Bevy's <code>bloom_3d</code> example with the same timing code. Its cost does not depend on the scene. The lens flare was timed in the sun scene.</p>
       <h3 style="margin-top:22px">Bloom's look, for comparison</h3>
-      <p>The effect can also reproduce Bloom's own blur, for a like-for-like comparison. Rendering point lights with and without Bevy's <code>Bloom::NATURAL</code> and fitting the difference shows what Bloom does. It keeps 85% of each pixel's light in place and spreads under 1% of it over rings out to the size of the screen. The remaining 14% is lost. <code>LensFlare::bevy_bloom()</code> uses that blur as its glare pattern on the 256 grid, the smallest, which is enough for a glow this soft. It takes 0.15 ms, under a tenth of Bloom's time.</p>
+      <p>The effect can also reproduce Bloom itself, for a like-for-like comparison. Bloom keeps 85% of the image and replaces the other 15% with a blur, built by shrinking the image through a chain of ever smaller copies and blending them back up. The first copy is 512 pixels tall at any screen size, so the blur scales with the screen. Simulating that chain from Bevy's shaders gives its blur exactly. A sum of 14 Gaussians fits it within 2.4%, and <code>LensFlare::bevy_bloom()</code> uses that sum as its glare pattern. Most of the blur's light spreads wide, up to about half the screen.</p>
+      <p>Bloom also divides each small patch of the image by 1 + its brightness / 4 before blurring it, so everything much brighter than 4 makes about the same small glow, lamps and the sun included. <code>bevy_bloom()</code> does the same, with the <code>fireflies</code> setting below. It runs on the default 1024 grid. Bloom's narrowest blur is about 2.4 pixels wide at 1080p, and on smaller grids it shows as blocks. At 1080p the result usually takes 1.17 ms and at best 0.90, against Bloom's 1.75.</p>
       <img src="bloom-match.jpg" alt="Bevy's Bloom and bevy_bloom() side by side in three scenes">
-      <p class="cap">Bevy's Bloom (left) and <code>bevy_bloom()</code> (right). The broad glow matches. Bloom also weights its first downsample by 1 / (1 + brightness), which takes most of the light from tiny, very bright pixels. <code>bevy_bloom()</code> leaves that out, so the point lights and the spotlights glow more.</p>
+      <p class="cap">Bevy's Bloom (left) and <code>bevy_bloom()</code> (right). The average difference is 0.3 in the first two scenes and 1.0 in the showroom, on a 0–255 scale. It is about the same at 4K.</p>
     </div>
     <div>
       <img src="grids.jpg" alt="The same point source at the 1024, 512 and 256 grids">
@@ -342,7 +344,7 @@ const acc=[['Point sources','3.3%','3.0%','0.999'],['Sun','3.2%','3.6%','0.999']
 const bars=[
   ['Lens flare, 1024','default, no ghosts',0.87,1.17,'me'],
   ['Bevy Bloom','NATURAL',1.75,1.76,'ref'],
-  ['Bloom\'s look by FFT','bevy_bloom(), 256 grid',0.15,0.27,''],
+  ['Bloom\'s look by FFT','bevy_bloom(), 1024 grid',0.90,1.17,''],
   ['Lens flare, 512','no ghosts',0.50,0.80,''],
   ['Lens flare, 512','with ghosts',1.25,1.54,''],
   ['Lens flare, 1024','with ghosts',3.13,3.14,'']
@@ -364,7 +366,8 @@ const settings=[
   ['ghost_intensity','0.0','Ghost brightness. 1.0 matches the coated lens.'],
   ['resolution','1024','FFT grid size, 256, 512 or 1024.'],
   ['glare','Lens','The lens\'s diffraction and halo, or Bloom: the blur of Bevy\'s Bloom.'],
-  ['after_taa','true','Run after TAA, as Bloom does, or before it.']
+  ['after_taa','true','Run after TAA, as Bloom does, or before it.'],
+  ['fireflies','Off','Off; Clamp, which keeps single bright pixels from flaring when rendering without TAA; or Bloom, which dims all bright pixels as Bevy\'s Bloom does.']
 ];
 const lim=[
   ['Off-screen lights','Lights outside the view produce no glare or ghosts.'],
