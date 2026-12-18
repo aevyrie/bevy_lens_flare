@@ -42,6 +42,7 @@ select{background:#0d0e12;color:#ecebe6;border:1px solid #2a2b33;border-radius:6
     <label><span>Halo <output id="halo-out"></output></span><input id="halo" type="range" min="0" max="0.6" step="0.01" value="0.15"></label>
     <label><span>Ghosts <output id="ghosts-out"></output></span><input id="ghosts" type="range" min="0" max="10" step="0.1" value="0"></label>
     <label><span>Camera</span><select id="camera"></select></label>
+    <label><span>Dust <output id="dust-out"></output></span><input id="dust" type="range" min="0" max="1" step="0.05" value="0"></label>
     <label><span>f-number <output id="fnum-out"></output></span><input id="fnum" type="range" min="1.4" max="22" step="0.1" value="8"></label>
     <label><span>FFT grid</span><select id="res"><option>256</option><option selected>512</option><option>1024</option></select></label>
   </div>
@@ -62,7 +63,7 @@ const presets=[
   {name:'Tessar, 5 blades',lens:2,blades:5,f:8,halo:0.15},
   {name:'24 mm wide angle, 7 blades',lens:3,blades:7,f:8,halo:0.15},
   {name:'180 mm telephoto, 9 blades',lens:4,blades:9,f:8,halo:0.15},
-  {name:'Human eye',lens:5,blades:100,f:4,halo:0.4},
+  {name:'Human eye',lens:5,blades:100,f:4,halo:0.4,dust:0.5},
   // Mirrors make no ghosts, so this one starts with none.
   {name:'Reflecting telescope',lens:4,blades:101,f:8,halo:0.15,ghosts:0},
 ];
@@ -80,18 +81,19 @@ else{
     $('intensity-out').value=intensity.toFixed(2)+'×';
     $('halo-out').value=(+$('halo').value).toFixed(2);
     $('ghosts-out').value=(+$('ghosts').value).toFixed(1)+'×';
+    $('dust-out').value=(+$('dust').value).toFixed(2);
     $('fnum-out').value='f/'+(+$('fnum').value).toFixed(1);
     $('flare-only').hidden=mode!==0;
-    try{wasm.set_controls(mode,intensity,+$('halo').value,+$('ghosts').value,+presets[camera.value].blades,+$('fnum').value,+$('res').value,+presets[camera.value].lens);}catch(e){}
+    try{wasm.set_controls(mode,intensity,+$('halo').value,+$('ghosts').value,+presets[camera.value].blades,+$('fnum').value,+$('res').value,+presets[camera.value].lens,+$('dust').value);}catch(e){}
   };
   for(const b of document.querySelectorAll('#mode button'))b.onclick=()=>{mode=+b.dataset.mode;for(const o of document.querySelectorAll('#mode button'))o.setAttribute('aria-pressed',o===b);send();};
-  for(const id of ['intensity','halo','ghosts','fnum'])$(id).oninput=send;
+  for(const id of ['intensity','halo','ghosts','dust','fnum'])$(id).oninput=send;
   $('res').onchange=send;
   // A preset sets the f-number and halo too. The lens shapes only the ghosts, so picking a
   // camera turns them on at their physical strength.
   camera.onchange=()=>{
     const p=presets[camera.value];
-    $('fnum').value=p.f;$('halo').value=p.halo;
+    $('fnum').value=p.f;$('halo').value=p.halo;$('dust').value=p.dust??0;
     $('ghosts').value=p.ghosts??Math.max(+$('ghosts').value,1);
     send();
   };
