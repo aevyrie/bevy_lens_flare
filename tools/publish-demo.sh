@@ -4,7 +4,7 @@
 # repository; they are CC-BY 4.0, credited in the report.
 set -e
 cd "$(dirname "$0")/.."
-tools/build-web.sh
+[ -n "$SKIP_BUILD" ] || tools/build-web.sh
 stage=target-web/demo
 rm -rf "$stage" && mkdir -p "$stage/assets/scenes"
 cp -R target-web/site/index.html target-web/site/lens_flare_eval.js target-web/site/lens_flare_eval_bg.wasm target-web/site/snippets "$stage/"
