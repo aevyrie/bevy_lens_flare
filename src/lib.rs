@@ -948,21 +948,30 @@ pub fn lens_flare(
                 #[cfg(not(feature = "timing"))]
                 timestamp_writes: None,
             });
-        // Forward: rows below the image region are zero, so they are skipped.
-        pass.set_bind_group(0, &forward, &[]);
-        pass.set_pipeline(rows_forward);
-        pass.dispatch_workgroups(region.y, 1, 1);
-        pass.set_pipeline(columns_forward);
-        pass.dispatch_workgroups(n, 1, 1);
+        // For measuring, with the `timing` feature: `LF_REPEAT` runs the transforms that many
+        // times, which keeps the GPU's clock steady; the compute pass's time is then divided by it.
+        #[cfg(feature = "timing")]
+        let repeat = timing::repeat();
+        #[cfg(not(feature = "timing"))]
+        let repeat = 1;
+        for _ in 0..repeat {
+            // Forward: rows below the image region are zero, so they are skipped.
+            pass.set_bind_group(0, &forward, &[]);
+            pass.set_pipeline(rows_forward);
+            pass.dispatch_workgroups(region.y, 1, 1);
+            pass.set_pipeline(columns_forward);
+            pass.dispatch_workgroups(n, 1, 1);
 
-        // Inverse: the glare is only needed in the image region, so only its rows are
-        // transformed back. The blurs are kept for the whole grid, at half resolution.
-        pass.set_bind_group(0, &inverse_glare, &[]);
-        pass.set_bind_group(1, &glare_output, &[]);
-        pass.set_pipeline(columns_inverse_glare);
-        pass.dispatch_workgroups(n, 1, 1);
-        pass.set_pipeline(rows_inverse_glare);
-        pass.dispatch_workgroups(region.y, 1, 1);
+            // Inverse: the glare is only needed in the image region, so only its rows are
+            // transformed back. The blurs are kept for the whole grid, at half resolution.
+            pass.set_bind_group(0, &inverse_glare, &[]);
+            pass.set_bind_group(1, &glare_output, &[]);
+            // One workgroup per pair of opposite columns.
+            pass.set_pipeline(columns_inverse_glare);
+            pass.dispatch_workgroups(n / 2 + 1, 1, 1);
+            pass.set_pipeline(rows_inverse_glare);
+            pass.dispatch_workgroups(region.y, 1, 1);
+        }
         let half = n / 2;
         for bin in 0..bin_count as usize {
             let columns = if bin % 2 == 0 {
