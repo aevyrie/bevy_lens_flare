@@ -427,6 +427,10 @@ fn real_airy_fraction(f_number: f32) -> f32 {
 /// lens's is weighted by `1 / k` to put the same light into its spikes. The halo is extra, on top
 /// of the diffraction.
 fn glare_fraction(settings: &LensFlare, n: u32, region: UVec2) -> f32 {
+    #[cfg(feature = "timing")]
+    if let Some((keep, _)) = timing::radial_profile() {
+        return 1.0 - keep;
+    }
     let airy = psf::effective_airy_radius(settings.starburst_size * region.y as f32, n as usize);
     let drawn = airy / region.y as f32;
     let diffraction = real_airy_fraction(settings.f_number.max(0.5)) / drawn;
@@ -479,6 +483,14 @@ fn prepare_kernels(
         }
 
         let start = bevy::platform::time::Instant::now();
+        #[cfg(feature = "timing")]
+        let kernels = match timing::radial_profile() {
+            Some((_, rings)) => {
+                psf::radial_kernel(rings, size.y as f32 / region.y as f32, n as usize)
+            }
+            None => psf::glare_kernel(&glare_settings(settings, region, mask), n as usize),
+        };
+        #[cfg(not(feature = "timing"))]
         let kernels = psf::glare_kernel(&glare_settings(settings, region, mask), n as usize);
         let ghosts = ghost_setup.ghosts();
         let disks = psf::disk_kernels(&settings.aperture, &ghosts.radii, n as usize);
