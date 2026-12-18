@@ -670,7 +670,10 @@ mod tests {
             let layout = Layout::new(&design, 587.56);
             let (stop, sensor, _) = layout.trace(None, layout.focus());
             let (_, f) = stop_to_sensor(stop, sensor);
-            assert!((f / focal_length - 1.0).abs() < 0.08, "{f} for {focal_length}");
+            assert!(
+                (f / focal_length - 1.0).abs() < 0.08,
+                "{f} for {focal_length}"
+            );
         }
         // The eye's focal length in air terms is about 17 mm; its image lands in the vitreous.
         let eye = Layout::new(&LensDesign::human_eye(), 587.56);
@@ -678,7 +681,11 @@ mod tests {
         let (_, f) = stop_to_sensor(stop, sensor);
         assert!((15.0..18.5).contains(&f), "eye {f}");
         // In focus about on the retina, 24 mm behind the cornea.
-        assert!((eye.focus() - 24.0).abs() < 1.0, "retina at {}", eye.focus());
+        assert!(
+            (eye.focus() - 24.0).abs() < 1.0,
+            "retina at {}",
+            eye.focus()
+        );
     }
 
     #[test]
@@ -742,7 +749,10 @@ mod print {
                 let blur = lo * (hi / lo).powf(g.bin.y / 5.0);
                 let energy = g.gain.y * g.scale.y * g.scale.y;
                 total += energy;
-                println!("  scale {:7.3} blur {:6.1} gain {:9.2e} energy {:9.2e}", g.scale.y, blur, g.gain.y, energy);
+                println!(
+                    "  scale {:7.3} blur {:6.1} gain {:9.2e} energy {:9.2e}",
+                    g.scale.y, blur, g.gain.y, energy
+                );
             }
             println!("  total energy {total:.2e}");
         }
