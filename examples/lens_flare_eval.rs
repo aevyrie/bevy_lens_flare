@@ -117,6 +117,8 @@ struct Controls {
     /// 0 double-Gauss, 1 Cooke triplet, 2 Tessar, 3 24 mm wide angle, 4 180 mm telephoto,
     /// 5 human eye.
     lens: u32,
+    /// Dust on the front element, from 0 (clean) to 1.
+    dust: f32,
 }
 
 /// The page's latest controls, not yet applied.
@@ -135,6 +137,7 @@ pub fn set_controls(
     f_number: f32,
     resolution: u32,
     lens: u32,
+    dust: f32,
 ) {
     *CONTROLS.lock().unwrap() = Some(Controls {
         mode,
@@ -145,6 +148,7 @@ pub fn set_controls(
         f_number,
         resolution,
         lens,
+        dust,
     });
 }
 
@@ -1857,6 +1861,7 @@ fn apply_controls(
                 101 => flare.aperture = Aperture::reflector(),
                 n => flare.aperture.blades = n,
             }
+            flare.aperture = flare.aperture.clone().with_dust(c.dust);
             flare.lens = match c.lens {
                 1 => LensDesign::cooke_triplet(),
                 2 => LensDesign::tessar(),
