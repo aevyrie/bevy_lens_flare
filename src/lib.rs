@@ -99,11 +99,12 @@ const GHOST_SCALE: u32 = 2;
 ///
 /// This replaces [`Bloom`](bevy::post_process::bloom::Bloom); don't use both on one camera.
 ///
-/// By default it runs before temporal antialiasing. TAA averages frames after compressing them
-/// (`x / (1 + x)`), which takes light from small bright things that move, such as lamps seen
-/// from a moving camera: run after TAA, their glare is weaker while the camera moves. Run before,
-/// the glare holds that light, and since glare is linear, TAA's averaging of it is the glare of
-/// the averaged image. [`after_taa`](Self::after_taa) runs it after instead, as Bevy's bloom does.
+/// By default it runs after temporal antialiasing, as Bevy's bloom does, on the antialiased image:
+/// specular highlights that shimmer from frame to frame don't make the glare flicker, and the
+/// glare doesn't trail behind moving lights through TAA's history. TAA averages frames after
+/// compressing them (`x / (1 + x)`), which takes some light from small bright things that move,
+/// so their glare is weaker while the camera moves: in a pan past the showroom example's lamps,
+/// by 10 to 25%. Set [`after_taa`](Self::after_taa) to `false` to run before TAA and keep it.
 ///
 /// Limitations:
 /// - Only what is on screen flares: a light just outside the view casts no ghosts.
@@ -147,8 +148,8 @@ pub struct LensFlare {
     /// What spreads the light: a lens's diffraction and scattering (the default), or the same
     /// blur as Bevy's `Bloom`, for comparing.
     pub glare: Glare,
-    /// Run after temporal antialiasing rather than before, as Bevy's bloom does. Off by
-    /// default; on in [`bevy_bloom`](Self::bevy_bloom). See the type's docs for the difference.
+    /// Run after temporal antialiasing (the default), as Bevy's bloom does, rather than before.
+    /// See the type's docs for the difference.
     pub after_taa: bool,
 }
 
@@ -177,20 +178,18 @@ impl Default for LensFlare {
             ghost_intensity: 0.0,
             resolution: 512,
             glare: Glare::Lens,
-            after_taa: false,
+            after_taa: true,
         }
     }
 }
 
 impl LensFlare {
-    /// Bevy's `Bloom::NATURAL`, done by FFT: the same blur, after temporal antialiasing like
-    /// Bloom, on the smallest grid, which is enough for its smooth glow. No ghosts. Bloom also
+    /// Bevy's `Bloom::NATURAL`, done by FFT: the same blur, on the smallest grid, which is enough for its smooth glow. No ghosts. Bloom also
     /// suppresses single very bright pixels ("fireflies"); this doesn't, so a still, tiny,
     /// very bright highlight glows more than in Bloom.
     pub fn bevy_bloom() -> Self {
         Self {
             glare: Glare::Bloom,
-            after_taa: true,
             resolution: 256,
             ..Self::default()
         }
