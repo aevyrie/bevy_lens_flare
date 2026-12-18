@@ -20,6 +20,7 @@
 //!   (comma separated, ranges like `60-90`), then exits. `LF_TAG` names the files.
 //! - `LF_HDR=1`: saves the linear image before tonemapping as raw half floats
 //!   (`.hdr16`: width and height as little-endian u32, then RGBA f16 rows).
+//! - `LF_POINT_SCALE`: scales the point sources' brightness.
 //! - `LF_OFF=1`: no lens flare. `LF_BLOOM=1`: Bevy's `Bloom::NATURAL` instead.
 //! - `LF_HEADLESS=1`: no window.
 //! - `LF_INTENSITY`, `LF_BLADES`, `LF_GHOSTS` (ghost brightness), `LF_FNUMBER`, `LF_RES`,
@@ -813,10 +814,16 @@ fn setup_scene(
                     LinearRgba::rgb(0.3, 1.0, 0.4) * 1.0e5,
                 ),
             ];
+            // `LF_POINT_SCALE` scales the sources, to keep HDR captures below half float's
+            // largest value.
+            let scale: f32 = std::env::var("LF_POINT_SCALE")
+                .ok()
+                .and_then(|v| v.parse().ok())
+                .unwrap_or(1.0);
             for (i, (position, color)) in sources.into_iter().enumerate() {
                 commands.spawn((
                     Mesh3d(sphere.clone()),
-                    MeshMaterial3d(emissive(&mut materials, color)),
+                    MeshMaterial3d(emissive(&mut materials, color * scale)),
                     Transform::from_translation(position),
                     Swing(i as f32),
                 ));

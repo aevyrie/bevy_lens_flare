@@ -490,6 +490,40 @@ pub fn effective_airy_radius(airy_radius: f32, n: usize) -> f32 {
     1.22 * n as f32 / diameter
 }
 
+/// A radially symmetric kernel for an `n` by `n` FFT grid, the same for every channel, from
+/// rings `(inner, outer, share)` in screen pixels: each ring spreads `share` of the light evenly
+/// over its area. `pixels_per_texel` is the grid texel's size on screen. For measuring other
+/// blurs, such as Bevy's bloom, with the FFT.
+#[cfg(feature = "timing")]
+pub fn radial_kernel(rings: &[(f32, f32, f32)], pixels_per_texel: f32, n: usize) -> Kernels {
+    const SUB: usize = 4;
+    let mut grid = Grid::new(n);
+    for y in 0..n {
+        for x in 0..n {
+            let (dx, dy) = (wrapped(x, n), wrapped(y, n));
+            let mut value = 0.0;
+            for sy in 0..SUB {
+                for sx in 0..SUB {
+                    let px = (dx + (sx as f32 + 0.5) / SUB as f32 - 0.5) * pixels_per_texel;
+                    let py = (dy + (sy as f32 + 0.5) / SUB as f32 - 0.5) * pixels_per_texel;
+                    let r = px.hypot(py);
+                    for &(inner, outer, share) in rings {
+                        if r >= inner && r < outer {
+                            let area = std::f32::consts::PI * (outer * outer - inner * inner);
+                            value += share / area;
+                        }
+                    }
+                }
+            }
+            grid.data[y * n + x].re = value * pixels_per_texel.powi(2) / (SUB * SUB) as f32;
+        }
+    }
+    let psf = grid.data.iter().map(|c| [c.re; 3]).collect();
+    grid.fft(&mut FftPlanner::new(), false);
+    let glare = grid.data.iter().map(|c| [c.re, c.re, c.re, 0.0]).collect();
+    Kernels { glare, psf }
+}
+
 /// Computes the glare kernel for an `n` by `n` FFT grid.
 pub fn glare_kernel(settings: &GlareSettings, n: usize) -> Kernels {
     let mut planner = FftPlanner::new();
