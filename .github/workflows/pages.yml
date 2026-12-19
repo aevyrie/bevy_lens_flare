@@ -29,7 +29,8 @@ jobs:
       - name: Assemble the site
         run: |
           mkdir _site
-          cp report/*.html report/*.jpg report/*.png report/*.mp4 _site/
+          cp report/*.html report/*.js report/*.jpg report/*.png report/*.mp4 _site/
+          cp -r report/bench _site/
       - name: Add the WebGPU demo
         # Built locally by tools/publish-demo.sh: it needs the models, which aren't in the repository.
         env:
