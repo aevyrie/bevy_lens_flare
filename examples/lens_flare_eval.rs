@@ -30,7 +30,13 @@
 //! - `LF_LENS=triplet|tessar|wide|tele|eye`, `LF_UNCOATED=1`, `LF_APERTURE=pupil|reflector`,
 //!   `LF_GLARE=bloom` (Bevy's bloom by FFT), `LF_AFTER_TAA=0|1` (run after TAA),
 //!   `LF_FIREFLY=off|clamp|bloom` (firefly treatment),
-//!   `LF_TAA=0` (no temporal antialiasing), `LF_SPARKLE=1` (the night street's ground glints
+//!   `LF_TAA=0` (no temporal antialiasing), `LF_METALLIC=1` (metallic red paint on the car),
+//!   `LF_SUNCAR=1` (the showroom's
+//!   car parked in the sun scene, where `LF_GLINT` follows the sun), `LF_STOPS=n` (the showroom or
+//!   the sun scene exposed n stops brighter), `LF_GLINT=...` (the camera on a light's
+//!   reflection in the car, see `glint_camera`), `LF_DOLLY=x,y,z` and `LF_SINK=metres,degrees`
+//!   (its slide's direction, and sink and tilt),
+//!   `LF_SPARKLE=1` (the night street's ground glints
 //!   in single pixels, to test firefly suppression),
 //!   `LF_EYE=1` (the human eye preset), `LF_MASK=path` (an aperture mask image under `assets/`).
 //! - `LF_PAN=from,to,seconds,pitch`: turns the camera from one yaw to another (degrees), for
@@ -90,21 +96,32 @@ impl Scene {
     }
 }
 
+/// A setting: an environment variable, or on the web, the page address's query parameter of
+/// the same name, as in `?scene=sun&LF_SUNCAR=1`.
+fn setting(key: &str) -> Option<String> {
+    #[cfg(target_arch = "wasm32")]
+    return Some(query(key)).filter(|v| !v.is_empty());
+    #[cfg(not(target_arch = "wasm32"))]
+    std::env::var(key).ok()
+}
+
 fn env<T: std::str::FromStr>(key: &str) -> Option<T> {
-    std::env::var(key).ok().and_then(|v| v.parse().ok())
+    setting(key).and_then(|v| v.parse().ok())
 }
 
 fn flag(key: &str) -> bool {
-    std::env::var(key).is_ok_and(|v| !v.is_empty() && v != "0")
+    setting(key).is_some_and(|v| !v.is_empty() && v != "0")
 }
 
 /// The web page picks the scene with `?scene=<name>`; switching scenes reloads the page.
 #[cfg(target_arch = "wasm32")]
 #[wasm_bindgen::prelude::wasm_bindgen(inline_js = "
 export function scene_query() { return new URLSearchParams(location.search).get('scene') || ''; }
+export function query(key) { return new URLSearchParams(location.search).get(key) || ''; }
 ")]
 extern "C" {
     fn scene_query() -> String;
+    fn query(key: &str) -> String;
 }
 
 /// What the web page's controls ask for: see [`set_controls`].
@@ -127,6 +144,12 @@ struct Controls {
     dust: f32,
     /// Screen-space reflections, in the showroom: 0 off, 1 on.
     ssr: u32,
+    /// 0 off, 1 clamp, 2 Bevy bloom's dimming: see [`Fireflies`].
+    fireflies: u32,
+    /// 1 for temporal antialiasing.
+    taa: u32,
+    /// 1 for metallic red paint on the showroom car.
+    metallic: u32,
 }
 
 /// The page's latest controls, not yet applied.
@@ -147,8 +170,14 @@ pub fn set_controls(
     lens: u32,
     dust: f32,
     ssr: u32,
+    fireflies: u32,
+    taa: u32,
+    metallic: u32,
 ) {
     *CONTROLS.lock().unwrap() = Some(Controls {
+        fireflies,
+        taa,
+        metallic,
         mode,
         intensity,
         halo,
@@ -252,9 +281,22 @@ fn main() {
     })
     .insert_resource(ClearColor(Color::BLACK))
     .insert_resource(GlobalAmbientLight::NONE)
+    .insert_resource(CarPaint {
+        metallic: flag("LF_METALLIC"),
+        handle: None,
+    })
     .insert_resource(Frame::default())
     .add_systems(Startup, (setup_camera, setup_scene).chain())
-    .add_systems(Update, (count_frames, animate, scale_emissive, polish_car));
+    .add_systems(
+        Update,
+        (
+            count_frames,
+            animate,
+            glint_camera,
+            scale_emissive,
+            polish_car,
+        ),
+    );
     if play {
         app.add_plugins(bevy::diagnostic::FrameTimeDiagnosticsPlugin::default())
             .add_systems(Update, (apply_controls, report_frame_time, fly));
@@ -638,7 +680,9 @@ fn setup_camera(
         Scene::Sun => {
             camera.insert((
                 sun_camera(0.0),
-                Exposure { ev100: 14.0 },
+                Exposure {
+                    ev100: 14.0 - env::<f32>("LF_STOPS").unwrap_or(0.0),
+                },
                 AtmosphereSettings::default(),
                 AtmosphereEnvironmentMapLight::default(),
             ));
@@ -659,7 +703,10 @@ fn setup_camera(
                 studio_camera(0.0),
                 // Dark enough that the red paint, under the room and the spotlights, isn't lit
                 // so bright that the tonemapper bleaches it toward pink.
-                Exposure { ev100: 14.9 },
+                // `LF_STOPS=n` opens it up n stops, as for a shot exposed for a glint.
+                Exposure {
+                    ev100: 14.9 - env::<f32>("LF_STOPS").unwrap_or(0.0),
+                },
                 environment,
                 // Sharpens the spotlights' shadows where the tyres meet the floor.
                 bevy::pbr::ContactShadows::default(),
@@ -911,7 +958,7 @@ fn setup_scene(
                     ..default()
                 },
                 // Low, to the right of the view's centre.
-                Transform::default().looking_to(Vec3::new(-0.42, -0.09, 1.0), Vec3::Y),
+                Transform::default().looking_to(sun_direction(), Vec3::Y),
                 SunDisk::EARTH,
             ));
             let ground = materials.add(StandardMaterial {
@@ -923,6 +970,19 @@ fn setup_scene(
                 Mesh3d(meshes.add(Plane3d::default().mesh().size(400.0, 400.0))),
                 MeshMaterial3d(ground),
             ));
+            if flag("LF_SUNCAR") {
+                commands.spawn((
+                    WorldAssetRoot(
+                        asset_server.load(
+                            GltfAssetLabel::Scene(0)
+                                .from_asset("scenes/free_1975_porsche_911_930_turbo.glb"),
+                        ),
+                    ),
+                    Transform::from_translation(SUN_CAR - Vec3::Y * 0.1)
+                        .with_scale(Vec3::splat(0.83)),
+                    Loading,
+                ));
+            }
             let stone = materials.add(StandardMaterial {
                 base_color: Color::srgb(0.75, 0.72, 0.66),
                 perceptual_roughness: 0.6,
@@ -1105,6 +1165,278 @@ fn animate(
     }
 }
 
+/// `LF_GLINT=light,from,to,seconds[,cos[,slide]]`: a shot of a light's reflection in the car's
+/// paint, in the showroom (spotlight `light`, 0 to 7) or with `LF_SUNCAR=1`, the sun. A ray from
+/// the light finds the point it lights, and the camera sits on the reflected ray there, looking
+/// back at that point, so it sees the light in the paint at the centre of the frame. It moves
+/// along the reflected ray from `from` to `to` metres away over `seconds`.
+///
+/// With `cos`, it searches the light's rays for a glint instead: of the points on the paint
+/// whose reflection stays 0.15 m to 1 m (2.5 m in the sun) above the floor and unblocked out to
+/// the camera, and whose angle of incidence has a cosine from `cos` - 0.3 to `cos`, it takes the
+/// flattest. A curved panel spreads the reflected rays, which shrinks the light's image in the
+/// paint and the light in its glint, so the search measures how much nearby rays spread.
+///
+/// With `slide`, the camera instead slides that many metres along a straight line past the car
+/// (`LF_DOLLY`), at a steady pace and a fixed aim, through the glint's camera position halfway.
+/// The curved body moves the glint along it. `LF_SINK` adds a sink and tilt.
+fn glint_camera(
+    frame: Res<Frame>,
+    scene: Res<Scene>,
+    mut ray_cast: bevy::picking::mesh_picking::ray_cast::MeshRayCast,
+    mut cameras: Query<&mut Transform, With<Camera3d>>,
+    mut found: Local<Option<(Vec3, Vec3)>>,
+    // Every point the light reaches on the paint, and its reflected ray.
+    mut hits: Local<Vec<(Vec3, Vec3, Vec3)>>,
+    materials: Query<&MeshMaterial3d<StandardMaterial>>,
+    car_paint: Res<CarPaint>,
+) {
+    let sun = match *scene {
+        Scene::Studio => false,
+        Scene::Sun if flag("LF_SUNCAR") => true,
+        _ => return,
+    };
+    let Some(v) = std::env::var("LF_GLINT").ok() else {
+        return;
+    };
+    let v: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+    let (lamp, from, to, seconds, graze, slide) = match v[..] {
+        [lamp, from, to, seconds] => (lamp, from, to, seconds, None, 0.0),
+        [lamp, from, to, seconds, cos] => (lamp, from, to, seconds, Some(cos), 0.0),
+        [lamp, from, to, seconds, cos, slide] => (lamp, from, to, seconds, Some(cos), slide),
+        _ => return,
+    };
+    let Some(f) = frame.scene_frame() else { return };
+    let lamp = lamp as usize % 8;
+    let x = [-1.7, 1.7][lamp / 4];
+    let z = [-2.4, -0.8, 0.8, 2.4][lamp % 4];
+    // As `spawn_showroom_rig` places and aims them; in the sun, the sun's rays, aimed at the car.
+    let (position, direction) = if sun {
+        let direction = sun_direction().normalize();
+        (SUN_CAR + Vec3::Y * 0.6 - direction * 20.0, direction)
+    } else {
+        let position = Vec3::new(x, ROOM_HEIGHT - 0.6, z);
+        (
+            position,
+            (Vec3::new(-0.25 * x, 0.6, 0.7 * z) - position).normalize(),
+        )
+    };
+    // Every mesh that isn't hidden, whether or not the camera sees it yet.
+    let settings = bevy::picking::mesh_picking::ray_cast::MeshRayCastSettings::default()
+        .with_visibility(bevy::picking::mesh_picking::ray_cast::RayCastVisibility::Visible);
+    // A ray from the light: from the lamp, along `d`; or the sun's ray `d` metres to the side of
+    // the one through the car's middle.
+    let reflect = |ray_cast: &mut bevy::picking::mesh_picking::ray_cast::MeshRayCast, d: Vec3| {
+        let (origin, direction) = if sun {
+            (position + d, direction)
+        } else {
+            (position + d * 0.3, d)
+        };
+        let ray = Ray3d::new(origin, Dir3::new(direction).ok()?);
+        let (entity, hit) = ray_cast.cast_ray(ray, &settings).first()?.clone();
+        // Only the paint's glints.
+        let paint = car_paint.handle.as_ref()?;
+        if materials.get(entity).ok()?.0 != *paint {
+            return None;
+        }
+        // Not the ground; in the sun, only the car.
+        let local = hit.point - SUN_CAR;
+        if hit.point.y < 0.05
+            || sun && (local.x.abs() > 1.3 || local.z.abs() > 2.5 || local.y > 1.6)
+        {
+            return None;
+        }
+        let mut normal = hit.normal.normalize();
+        if normal.dot(direction) > 0.0 {
+            normal = -normal;
+        }
+        let reflected = direction - 2.0 * direction.dot(normal) * normal;
+        Some((hit.point, reflected, -direction.dot(normal)))
+    };
+    let (point, reflected) = if let Some(cos) = graze {
+        if found.is_none() {
+            // Directions spread evenly over the beam's bright core.
+            let rotation = Quat::from_rotation_arc(Vec3::Z, direction);
+            let mut best: Option<(f32, Vec3, Vec3)> = None;
+            let count = if sun { 12000 } else { 3000 };
+            for i in 0..count {
+                let u = ((i as f32 + 0.5) / count as f32).sqrt();
+                let a = i as f32 * 2.399_963;
+                let d = if sun {
+                    // Over a disc 2.6 m across, which covers the car.
+                    rotation * Vec3::new(2.6 * u * a.cos(), 2.6 * u * a.sin(), 0.0)
+                } else {
+                    let r = 0.28 * u;
+                    rotation * Vec3::new(r.tan() * a.cos(), r.tan() * a.sin(), 1.0).normalize()
+                };
+                let Some((point, reflected, incidence)) = reflect(&mut ray_cast, d) else {
+                    continue;
+                };
+                hits.push((d, point, reflected));
+                let top = if sun { 2.5 } else { 1.0 };
+                let low = |t: f32| (0.15..top).contains(&(point + reflected * t).y);
+                if !(low(from) && low(to) && low(0.5 * (from + to))) {
+                    continue;
+                }
+                let out = Ray3d::new(point + reflected * 0.02, Dir3::new(reflected).unwrap());
+                if ray_cast
+                    .cast_ray(out, &settings)
+                    .first()
+                    .is_some_and(|(_, hit)| hit.distance < from.max(to))
+                {
+                    continue;
+                }
+                // Near grazing, metal reflects every colour alike, so the paint's glint turns
+                // white; between, it stays red.
+                if incidence > cos || incidence < cos - 0.3 {
+                    continue;
+                }
+                // The solid angle a small cone of the beam fills after reflecting, per the
+                // solid angle it filled before.
+                let e = 0.002;
+                let side = direction.any_orthonormal_vector();
+                let up = direction.cross(side);
+                let nudge = |v: Vec3| {
+                    if sun {
+                        d + v * e
+                    } else {
+                        (d + v * e).normalize()
+                    }
+                };
+                let (Some((p1, r1, _)), Some((p2, r2, _))) = (
+                    reflect(&mut ray_cast, nudge(side)),
+                    reflect(&mut ray_cast, nudge(up)),
+                ) else {
+                    continue;
+                };
+                if p1.distance(point) > 0.05 || p2.distance(point) > 0.05 {
+                    continue;
+                }
+                let score = (r1 - reflected).cross(r2 - reflected).length() / (e * e);
+                if best.is_none_or(|(b, ..)| score < b) {
+                    best = Some((score, point, reflected));
+                }
+            }
+            let Some((score, point, reflected)) = best else {
+                if f % 30 == 0 {
+                    info!(
+                        "frame {f}: no glint yet, {} lit points, paint {}",
+                        hits.len(),
+                        car_paint.handle.is_some()
+                    );
+                }
+                hits.clear();
+                return;
+            };
+            info!("glint at {point}, spread {score:.1}");
+            *found = Some((point, reflected));
+        }
+        found.unwrap()
+    } else {
+        let Some((point, reflected, _)) =
+            reflect(&mut ray_cast, if sun { Vec3::ZERO } else { direction })
+        else {
+            return;
+        };
+        (point, reflected)
+    };
+    let s = ((f as f32 / 60.0 - 0.5) / seconds.max(0.01)).clamp(0.0, 1.0);
+    let e = s * s * (3.0 - 2.0 * s);
+    let distance = from + (to - from) * e;
+    // A truck along the car: the camera slides `slide` metres along its length, and the glint,
+    // where the sun's reflection reaches the camera, runs along the body's curves.
+    // A dolly: a straight line, `LF_DOLLY=x,y,z` (along the car by default), centred on the
+    // glint's camera position, aimed at the glint's first spot throughout. The curved body moves
+    // the glint by itself.
+    let way = std::env::var("LF_DOLLY")
+        .ok()
+        .and_then(|v| {
+            let v: Vec<f32> = v.split(',').filter_map(|x| x.trim().parse().ok()).collect();
+            (v.len() == 3).then(|| Vec3::new(v[0], v[1], v[2]).normalize())
+        })
+        .unwrap_or(Vec3::Z);
+    // A steady pace.
+    let pace = s;
+    // `LF_SINK=metres,degrees`: over the slide, the camera sinks that far and tilts up that much,
+    // passing the glint's own camera position halfway.
+    let sink: Vec<f32> = setting("LF_SINK")
+        .map(|v| v.split(',').filter_map(|x| x.trim().parse().ok()).collect())
+        .unwrap_or_default();
+    let (drop, tilt) = match sink[..] {
+        // Centred on the glint, so the camera passes through its reflected ray mid-slide.
+        [drop, tilt] if slide != 0.0 => (drop * (pace - 0.5), (tilt * (pace - 0.5)).to_radians()),
+        _ => (0.0, 0.0),
+    };
+    let camera = if slide != 0.0 {
+        point + reflected * distance + way * slide * (pace - 0.5) - Vec3::Y * drop
+    } else {
+        point + reflected * distance
+    };
+    // One direction throughout: toward the glint's spot from the middle of the line.
+    let target = if slide != 0.0 {
+        let look = point - (point + reflected * distance);
+        let tilt = Quat::from_axis_angle(look.cross(Vec3::Y).normalize(), tilt);
+        camera + tilt * look
+    } else {
+        point
+    };
+    if slide != 0.0 {
+        let mut nearest: Vec<(f32, Vec3, Vec3)> = hits
+            .iter()
+            .map(|&(d, p, r)| (r.angle_between(camera - p), d, p))
+            .collect();
+        nearest.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Refine the nearest few: nudge the light's ray, in shrinking steps, while that points
+        // its reflection closer to the camera.
+        let side = direction.any_orthonormal_vector();
+        let up = direction.cross(side);
+        let step0 = if sun { 0.02 } else { 0.004 };
+        let nudge = |d: Vec3, v: Vec3| if sun { d + v } else { (d + v).normalize() };
+        let mut refined: Vec<(f32, Vec3)> = Vec::new();
+        for &(mut angle, mut d, mut p) in nearest.iter().take(6) {
+            let mut step = step0;
+            while step > step0 / 64.0 {
+                let mut moved = false;
+                for v in [side, -side, up, -up] {
+                    if let Some((q, r, _)) = reflect(&mut ray_cast, nudge(d, v * step)) {
+                        let a = r.angle_between(camera - q);
+                        if a < angle {
+                            (angle, d, p, moved) = (a, nudge(d, v * step), q, true);
+                        }
+                    }
+                }
+                if !moved {
+                    step *= 0.5;
+                }
+            }
+            refined.push((angle, p));
+        }
+        refined.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let seen = refined.iter().find(|(_, p)| {
+            let to = *p - camera;
+            ray_cast
+                .cast_ray(Ray3d::new(camera, Dir3::new(to).unwrap()), &settings)
+                .first()
+                .is_some_and(|(_, hit)| hit.distance > to.length() - 0.02)
+        });
+        // Measured only: how near the camera is to a glint, and how far from the view's
+        // centre the glint is.
+        if let Some(&(angle, p)) = seen
+            && f % 10 == 0
+        {
+            let centre = (p - camera).angle_between(target - camera);
+            info!(
+                "frame {f}: glint {:.2}° off, {:.1}° from centre",
+                angle.to_degrees(),
+                centre.to_degrees()
+            );
+        }
+    }
+    for mut transform in &mut cameras {
+        *transform = Transform::from_translation(camera).looking_at(target, Vec3::Y);
+    }
+}
+
 /// A camera pan from `LF_PAN=from,to,seconds,pitch`: the camera stays where the scene puts it
 /// and turns from yaw `from` to `to` (degrees, clockwise from looking down -z) at a steady rate,
 /// starting half a second in, while temporal antialiasing settles.
@@ -1141,6 +1473,19 @@ fn pan_env() -> Option<Pan> {
 
 /// The sun scene's camera at `t` seconds: it walks left past the colonnade, so the sun passes
 /// behind the pillars.
+/// The way the sun's light travels, in the sun scene: low, near sunset; or with `LF_SUNCAR=1`,
+/// 15° up, where the atmosphere dims it less, for the car's glints.
+fn sun_direction() -> Vec3 {
+    if flag("LF_SUNCAR") {
+        Vec3::new(-0.42, -0.3, 1.0)
+    } else {
+        Vec3::new(-0.42, -0.09, 1.0)
+    }
+}
+/// Where `LF_SUNCAR=1` parks the showroom's car in the sun scene.
+/// Clear of the colonnade's shadows.
+const SUN_CAR: Vec3 = Vec3::new(15.0, 0.0, 0.0);
+
 fn sun_camera(t: f32) -> Transform {
     Transform::from_xyz(-0.8 * t, 1.7, 9.0).looking_to(Vec3::new(0.15, 0.1, -1.0), Vec3::Y)
 }
@@ -1444,10 +1789,18 @@ fn polish_car(
     >,
     mut materials: ResMut<Assets<StandardMaterial>>,
     scene: Res<Scene>,
+    mut car_paint: ResMut<CarPaint>,
     mut commands: Commands,
 ) {
-    if *scene != Scene::Studio {
+    if *scene != Scene::Studio && !(*scene == Scene::Sun && flag("LF_SUNCAR")) {
         return;
+    }
+    // The page's metallic paint switch.
+    if car_paint.is_changed()
+        && let Some(handle) = &car_paint.handle
+        && let Some(mut paint) = materials.get_mut(handle)
+    {
+        paint_car(&mut paint, car_paint.metallic);
     }
     for (entity, name, material) in &parts {
         // The Porsche's clear coat is a second, textured shell over the paint, which speckles;
@@ -1459,15 +1812,35 @@ fn polish_car(
         if (name.0 == "BMW_E30_M3_PAINT" || name.0 == "paint")
             && let Some(mut paint) = materials.get_mut(&material.0)
         {
-            paint.base_color = Color::linear_rgb(0.3, 0.008, 0.006);
-            paint.perceptual_roughness = 0.12;
-            paint.metallic = 0.0;
-            paint.metallic_roughness_texture = None;
-            // The gloss is the clear coat's; the pigment under it adds little of its own.
-            paint.reflectance = 0.1;
-            paint.clearcoat = 1.0;
-            paint.clearcoat_perceptual_roughness = 0.02;
+            paint_car(&mut paint, car_paint.metallic);
+            car_paint.handle = Some(material.0.clone());
         }
+    }
+}
+
+/// The showroom car's paint: solid red, or with `LF_METALLIC=1` or the page's switch, metallic red.
+#[derive(Resource)]
+struct CarPaint {
+    metallic: bool,
+    handle: Option<Handle<StandardMaterial>>,
+}
+
+/// Solid red under a clear coat, as a 930 Turbo's Guards Red is, so its gloss reflects the
+/// lamps white. Metallic red's flakes reflect them red, under the same clear coat.
+fn paint_car(paint: &mut StandardMaterial, metallic: bool) {
+    paint.metallic_roughness_texture = None;
+    paint.clearcoat = 1.0;
+    paint.clearcoat_perceptual_roughness = 0.02;
+    if metallic {
+        paint.base_color = Color::linear_rgb(0.55, 0.02, 0.015);
+        paint.metallic = 1.0;
+        paint.perceptual_roughness = 0.06;
+    } else {
+        paint.base_color = Color::linear_rgb(0.3, 0.008, 0.006);
+        paint.perceptual_roughness = 0.12;
+        paint.metallic = 0.0;
+        // The gloss is the clear coat's; the pigment under it adds little of its own.
+        paint.reflectance = 0.1;
     }
 }
 
@@ -1971,11 +2344,23 @@ fn apply_controls(
     mut commands: Commands,
     camera: Single<Entity, With<Camera3d>>,
     scene: Res<Scene>,
+    mut car_paint: ResMut<CarPaint>,
 ) {
     let Some(c) = CONTROLS.lock().unwrap().take() else {
         return;
     };
+    let metallic = c.metallic == 1;
+    if car_paint.metallic != metallic {
+        car_paint.metallic = metallic;
+    }
     let mut entity = commands.entity(*camera);
+    if *scene != Scene::Points {
+        if c.taa == 1 {
+            entity.insert(bevy::anti_alias::taa::TemporalAntiAliasing::default());
+        } else {
+            entity.remove::<bevy::anti_alias::taa::TemporalAntiAliasing>();
+        }
+    }
     entity.remove::<(LensFlare, Bloom)>();
     // Only the showroom shades deferred, which screen-space reflections need.
     if *scene == Scene::Studio {
@@ -2007,6 +2392,11 @@ fn apply_controls(
             };
             flare.f_number = c.f_number;
             flare.resolution = c.resolution;
+            flare.fireflies = match c.fireflies {
+                1 => Fireflies::Clamp,
+                2 => Fireflies::Bloom,
+                _ => Fireflies::Off,
+            };
             entity.insert(flare);
         }
         1 => {

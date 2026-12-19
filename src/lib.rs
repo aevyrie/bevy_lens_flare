@@ -450,7 +450,7 @@ pub struct LensFlareTextures {
     blurs: CachedTexture,
     /// Every ghost, drawn at [`GHOST_SCALE`] times the size of the image region.
     ghosts: CachedTexture,
-    /// The image with its fireflies clamped, at full size, for [`Fireflies::Clamp`].
+    /// The image with its fireflies clamped, at half size, for [`Fireflies::Clamp`].
     clamped: Option<CachedTexture>,
 }
 
@@ -648,8 +648,14 @@ fn prepare_textures(
         let half = kernels.key.n / 2;
         // Two layers at least, so the view is always an array.
         let blur_layers = kernels.bin_count.max(2);
-        let clamped = (extracted.settings.fireflies == Fireflies::Clamp)
-            .then(|| texture("lens_flare_clamped", view.viewport.z, view.viewport.w, 1));
+        let clamped = (extracted.settings.fireflies == Fireflies::Clamp).then(|| {
+            texture(
+                "lens_flare_clamped",
+                view.viewport.z.div_ceil(2),
+                view.viewport.w.div_ceil(2),
+                1,
+            )
+        });
         commands.entity(entity).insert(LensFlareTextures {
             clamped,
             glare: texture("lens_flare_glare", region.x, region.y, 1),
@@ -1078,7 +1084,7 @@ pub fn lens_flare<const AFTER_TAA: bool>(
                 pass.set_bind_group(0, group, &[]);
                 pass.set_bind_group(1, output, &[]);
                 pass.set_pipeline(clamp_fireflies);
-                pass.dispatch_workgroups(size.width.div_ceil(16), size.height.div_ceil(16), 1);
+                pass.dispatch_workgroups(size.width.div_ceil(32), size.height.div_ceil(32), 1);
             }
             // Forward: rows below the image region are zero, so they are skipped.
             pass.set_bind_group(0, &forward, &[]);

@@ -117,17 +117,17 @@ footer a{color:#fff}
   <div class="top">
     <div>
       <h1>Physically based lens flare for Bevy</h1>
-      <p class="lede">A replacement for Bloom that simulates the glare and ghosts of a real camera lens, built on published research.</p>
+      <p class="lede">A replacement for Bloom that simulates the glare and ghosts of a real lens, a camera's or the eye's, built on published research.</p>
     </div>
     <div class="acts">
       <a class="btn" href="https://aevyrie.github.io/bevy_lens_flare/demo/?scene=studio">Try it live</a>
       <a class="btn ghost" href="https://github.com/aevyrie/bevy_lens_flare">Source on GitHub</a>
     </div>
   </div>
-  <video src="studio-shots.mp4" poster="studio-flare.jpg" autoplay loop muted playsinline aria-label="A red Porsche 911 in a white showroom, the camera moving around it; the spotlights overhead throw six-point stars"></video>
+  <video src="studio-shots.mp4" poster="studio-flare.jpg" autoplay loop muted playsinline aria-label="A red Porsche 911 in a white showroom, the camera moving around it; the spotlights overhead throw six-point stars. Then the car in sunlight, the camera sliding past it as the sun's reflection runs over the rear quarter and flares red"></video>
   <div class="figs">
-    <div><b class="r">2× faster</b><span>than Bevy's built-in Bloom at default settings</span></div>
-    <div><b>0.87 ms</b><span>GPU time at 1080p on a base MacBook Air (M5, 10-core GPU). Bloom takes 1.75 ms on the same machine.</span></div>
+    <div><b class="r">2× faster</b><span>than Bevy's built-in Bloom: 0.87 ms against 1.75 ms at 1080p, on a base MacBook Air (M5, 10-core GPU)</span></div>
+    <div><b>3%</b><span>from an exact convolution at full resolution, and the image's total brightness stays within 0.1%</span></div>
   </div>
 </div></header>
 
@@ -135,8 +135,8 @@ footer a{color:#fff}
 
 <section class="band alt" id="why"><div class="wrap">
   <h2>Why replace Bloom</h2>
-  <p class="lede">Bloom imitates something that happens inside a camera lens. A lens cannot focus all of the light from a bright source onto one point. Diffraction at the edge of the aperture spreads some of it into a starburst. Scattering in the glass spreads more of it into a wide glow, and reflections between the lens elements form ghost images of the source. Bloom approximates all of this with a blur, so every light gets the same soft glow whatever the camera.</p>
-  <p class="lede"><code>bevy_lens_flare</code> simulates these effects from the geometry of the camera, using published methods. The glare follows Ritschel et al. (2009), which computes the glare pattern of the camera's aperture and spreads each pixel's light by it. The ghosts follow Lee and Eisemann (2013) and Hullin et al. (2011), which model the reflections between the glass elements of a real lens. Other engines use the same approach, for example Unreal Engine's convolution bloom. At default settings this implementation runs faster than Bevy's Bloom.</p>
+  <p class="lede">Bloom imitates something that happens inside any lens, a camera's or the eye's. A lens cannot focus all of the light from a bright source onto one point. Diffraction at the edge of the aperture spreads some of it into a starburst. Scattering in the glass, or in the eye's tissue, spreads more of it into a wide glow, and reflections between the lens's surfaces form ghost images of the source. Bloom approximates all of this with a blur, so every light gets the same soft glow whatever the camera.</p>
+  <p class="lede"><code>bevy_lens_flare</code> simulates these effects from the geometry of the lens, using published methods. The glare follows Ritschel et al. (2009), which computes the glare pattern of the eye's pupil from its shape and spreads each pixel's light by it. The ghosts follow Lee and Eisemann (2013) and Hullin et al. (2011), which model the reflections between the glass elements of a real lens. Other engines use the same approach, for example Unreal Engine's convolution bloom. At default settings this implementation runs faster than Bevy's Bloom.</p>
   <div class="why">
     <div><figure><img src="why-apertures.jpg" alt="Four glare patterns: six thin spikes, six spikes from six blades, a soft eighteen-point star, and six spikes with fine streaks from dust"><div class="labs l4"><span>3 blades</span><span>6 blades</span><span>9 blades</span><span>6 blades, dust</span></div></figure><h3>Based on the camera</h3><p>The starburst comes from the shape of the aperture. The number of iris blades sets the number of spikes, and curved blades soften them. The f-number sets how large and how bright the pattern is. Dust and scratches on the front element add fine streaks and a faint haze.</p></div>
     <div><figure><img src="why-ghosts.jpg" alt="The showroom with ghosts boosted twenty times: purple six-sided ghosts in a line from the spotlights through the centre of the frame"><div class="labs"><span>Ghosts at 20 times their physical strength, so they are easy to see.</span></div></figure><h3>Ghosts</h3><p>Light that reflects back and forth between lens elements forms ghosts, which are dim copies of bright sources mirrored across the centre of the frame. The plugin traces these reflections through a model of a real lens, which you can swap for another or write yourself. Each ghost takes the shape of the aperture and the tint of the lens coatings.</p></div>
@@ -149,7 +149,7 @@ footer a{color:#fff}
   <div class="split">
     <div>
       <h2>Comparison with Bloom</h2>
-      <p>Bloom blurs the bright parts of the image, which gives every light the same soft glow. This plugin instead uses the glare pattern of the camera's aperture, which is what a single point of light looks like through the lens. This pattern is called the point spread function, or PSF. An aperture with six blades turns each light into a star with six spikes. The spikes have coloured fringes, because light of each colour spreads by a different amount as it passes the edge of the aperture. A faint, wide halo around each light comes from light scattered inside the glass. Each pixel's glare has that pixel's colour, so a red reflection produces red glare.</p>
+      <p>Bloom blurs the bright parts of the image, which gives every light the same soft glow. This plugin instead uses the glare pattern of the lens's aperture, which is what a single point of light looks like through the lens. This pattern is called the point spread function, or PSF. An aperture with six blades turns each light into a star with six spikes. The spikes have coloured fringes, because light of each colour spreads by a different amount as it passes the edge of the aperture. A faint, wide halo around each light comes from light scattered inside the glass. Each pixel's glare has that pixel's colour, so a red reflection produces red glare.</p>
       <p class="cap">Drag across the image to compare the two. Both images use the same tonemapping. The lens flare uses an f/8 aperture at the strength a real lens would have.</p>
     </div>
     <div>
@@ -171,7 +171,8 @@ footer a{color:#fff}
   <p>All of this runs on the GPU in one compute pass, followed by one full-screen pass that adds the glare to the image. The effect runs after TAA and motion blur, just before tonemapping, where Bevy's Bloom runs.</p>
   <div class="pipe" id="pipe"></div>
   <p style="margin-top:28px">Running after TAA means the glare is computed from the antialiased image. Specular highlights that shimmer from frame to frame then don't make the glare flicker, and the glare doesn't lag behind moving lights. The cost is a little light. To avoid flicker, TAA compresses very bright values before blending each frame with the ones before it, which dims small bright lights while the camera moves. In a pan past the showroom's lamps, their glare was 10 to 25% weaker than with the effect run before TAA. The <code>after_taa</code> setting can move it back.</p>
-  <p>Without TAA, specular highlights alias: single pixels glint and vanish from frame to frame. Spread by the glare, each glint becomes a glowing spot that flickers with it. The <code>fireflies</code> setting's <code>Clamp</code> option limits each pixel to the brightness of the brightest of its eight neighbours before the glare is computed. A lone glint drops to the level around it, and a light more than a pixel across keeps all of its glare. On a test floor that glints in single pixels, the image then flickers as much as with no flare at all, where without the clamp it flickered 28% more. The clamp costs about 0.26 ms at 1080p, and it is off by default.</p>
+  <p>Without TAA, specular highlights alias: single pixels glint and vanish from frame to frame. Spread by the glare, each glint becomes a glowing spot that flickers with it. The <code>fireflies</code> setting's <code>Clamp</code> option limits each pixel to the brightness of the brightest of its eight neighbours before the glare is computed. A lone glint drops to the level around it, and a light more than a pixel across keeps all of its glare. On a test floor that glints in single pixels, the image then flickers as much as with no flare at all, where without the clamp it flickered 28% more. The clamp works on a half-size copy of the image, which the glare is computed at anyway, and costs about 0.2 ms at 1080p. It is off by default.</p>
+  <p>TAA does not settle every glint. The sun reflected in a car's curved paint is a few pixels across and thousands of times brighter than the paint around it. TAA's sub-pixel jitter catches a different share of it each frame, and the flare pulses with it: the glint's core changed size by 6% between frames on median, and by up to 24%. Without TAA and with the clamp, the change was 0.3% on median and at most 3%. The sunlit shot in the video above is rendered that way.</p>
 </div></section>
 
 <section class="band" id="optics"><div class="wrap">
@@ -191,7 +192,7 @@ footer a{color:#fff}
   <div class="split" style="margin-top:clamp(32px,5vw,64px)">
     <div>
       <h3>Ghosts</h3>
-      <p>The ghosts follow Lee and Eisemann (2013) and Hullin et al. (2011). Inside a camera lens, a small part of the light reflects off one glass surface, travels back, reflects off another surface and then reaches the sensor. Each such pair of reflections forms a ghost. A ghost is a faint, out-of-focus copy of the image, larger or smaller than the original and usually flipped through the centre of the frame. By default the plugin models a classic 50 mm camera lens with six glass elements. Other lenses are covered under <a href="#lenses">Lenses</a>. It works out the size and position of each ghost from the shapes and spacing of the glass surfaces. The anti-reflection coating on the glass sets each ghost's brightness and tint, and each ghost's blur has the shape of the aperture.</p>
+      <p>The ghosts follow Lee and Eisemann (2013) and Hullin et al. (2011). Inside any lens, a small part of the light reflects off one surface, travels back, reflects off another surface and then reaches the sensor or retina. The eye's cornea and lens do this too, though its few surfaces make faint ghosts. Each such pair of reflections forms a ghost. A ghost is a faint, out-of-focus copy of the image, larger or smaller than the original and usually flipped through the centre of the frame. By default the plugin models a classic 50 mm camera lens with six glass elements. Other lenses are covered under <a href="#lenses">Lenses</a>. It works out the size and position of each ghost from the shapes and spacing of the glass surfaces. The anti-reflection coating on the glass sets each ghost's brightness and tint, and each ghost's blur has the shape of the aperture.</p>
       <p>Ghosts are off by default. With the 1024 grid they make the effect about three and a half times as costly, and with coated glass they are faint, as they are on real cameras.</p>
     </div>
     <div>
