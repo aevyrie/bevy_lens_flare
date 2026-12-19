@@ -28,7 +28,7 @@
 //! - `LF_SIZE=WxH`: offscreen size, 1920x1080 by default. `LF_FOV`: vertical field of view in
 //!   degrees, 40 by default.
 //! - `LF_LENS=triplet|tessar|wide|tele|eye`, `LF_UNCOATED=1`, `LF_APERTURE=pupil|reflector`,
-//!   `LF_GLARE=bloom` (Bevy's bloom by FFT), `LF_AFTER_TAA=0|1` (run after TAA),
+//!   `LF_GLARE=bloom` (Bevy's bloom by FFT), `LF_AFTER_TAA=0|1` (run before or after TAA),
 //!   `LF_FIREFLY=off|clamp|bloom` (firefly treatment),
 //!   `LF_TAA=0` (no temporal antialiasing), `LF_METALLIC=1` (metallic red paint on the car),
 //!   `LF_SUNCAR=1` (the showroom's
@@ -656,8 +656,8 @@ fn setup_camera(
         }),
         Msaa::Off,
     ));
-    // Temporal antialiasing, which smooths the sparkle of thin chrome and highlights. The lens
-    // flare runs after it, on the smoothed image (see `LensFlare::after_taa`). The point sources
+    // Temporal antialiasing, which smooths the sparkle of thin chrome and highlights, and the
+    // lens flare, which runs before it (see `LensFlare::after_taa`). The point sources
     // are measured, so they are left exact.
     // `LF_TAA=0` leaves it off.
     if *scene != Scene::Points && std::env::var("LF_TAA").as_deref() != Ok("0") {
