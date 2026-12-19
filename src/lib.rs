@@ -71,9 +71,6 @@ use std::num::NonZeroU64;
 const MAX_GHOSTS: usize = 32;
 /// The format of the glare and ghost blur layers.
 const LAYER_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
-/// The ghosts are drawn at this multiple of the image region's size. At 1, the sharp edges of
-/// lightly blurred ghosts step visibly once upsampled to the screen.
-const GHOST_SCALE: u32 = 2;
 
 /// Lens glare and lens flare: the light a camera lens spreads around bright sources.
 ///
@@ -450,7 +447,7 @@ pub struct KernelCache(EntityHashMap<ViewKernels>);
 pub struct LensFlareTextures {
     glare: CachedTexture,
     blurs: CachedTexture,
-    /// Every ghost, drawn at [`GHOST_SCALE`] times the size of the image region.
+    /// Every ghost, drawn at the size of the image region.
     ghosts: CachedTexture,
     /// The image with its fireflies clamped, at half size, for [`Fireflies::Clamp`].
     clamped: Option<CachedTexture>,
@@ -662,12 +659,10 @@ fn prepare_textures(
             clamped,
             glare: texture("lens_flare_glare", region.x, region.y, 1),
             blurs: texture("lens_flare_blurs", half, half, blur_layers),
-            ghosts: texture(
-                "lens_flare_ghosts",
-                region.x * GHOST_SCALE,
-                region.y * GHOST_SCALE,
-                1,
-            ),
+            // At the image region's size: the ghosts come from blurs at half that, so drawing them
+            // larger adds no detail. At twice the size, the ghost pass cost four times as much,
+            // and with ghosts boosted 30 times, pixels differed by under 0.1 out of 255 on average.
+            ghosts: texture("lens_flare_ghosts", region.x, region.y, 1),
         });
     }
 }
