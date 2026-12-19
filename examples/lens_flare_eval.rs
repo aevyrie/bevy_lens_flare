@@ -291,8 +291,8 @@ fn main() {
         Update,
         (
             count_frames,
-            animate,
-            glint_camera,
+            // The glint camera, when set, overrides the scene's own camera move.
+            (animate, glint_camera).chain(),
             scale_emissive,
             polish_car,
         ),
@@ -689,7 +689,12 @@ fn setup_camera(
         }
         Scene::Neon | Scene::Arcade => {
             let model = model_scene(*scene);
-            camera.insert((model_camera(&model, 0.0), Exposure { ev100: model.ev100 }));
+            camera.insert((
+                model_camera(&model, 0.0),
+                Exposure {
+                    ev100: model.ev100 - env::<f32>("LF_STOPS").unwrap_or(0.0),
+                },
+            ));
         }
         Scene::Studio => {
             let (diffuse, specular) = studio_environment();
@@ -1471,8 +1476,6 @@ fn pan_env() -> Option<Pan> {
     })
 }
 
-/// The sun scene's camera at `t` seconds: it walks left past the colonnade, so the sun passes
-/// behind the pillars.
 /// The way the sun's light travels, in the sun scene: low, near sunset; or with `LF_SUNCAR=1`,
 /// 15° up, where the atmosphere dims it less, for the car's glints.
 fn sun_direction() -> Vec3 {
@@ -1486,7 +1489,14 @@ fn sun_direction() -> Vec3 {
 /// Clear of the colonnade's shadows.
 const SUN_CAR: Vec3 = Vec3::new(15.0, 0.0, 0.0);
 
+/// The sun scene's camera at `t` seconds: it walks left past the colonnade, so the sun passes
+/// behind the pillars. With `LF_PILLARS=1` it slides low and close past them, looking into the
+/// sun, so the sun blinks out behind each pillar and its glare bleeds around the edges.
 fn sun_camera(t: f32) -> Transform {
+    if flag("LF_PILLARS") {
+        return Transform::from_xyz(9.0 - 0.8 * t, 1.0, -4.0)
+            .looking_to(Vec3::new(0.36, 0.12, -1.0), Vec3::Y);
+    }
     Transform::from_xyz(-0.8 * t, 1.7, 9.0).looking_to(Vec3::new(0.15, 0.1, -1.0), Vec3::Y)
 }
 
@@ -1552,10 +1562,11 @@ fn spawn_showroom_rig(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
 ) {
-    const LENS_RADIUS: f32 = 0.07;
+    // `LF_LAMP=metres`: the lamps' lens radius, 0.07 by default.
+    let lens_radius = env::<f32>("LF_LAMP").unwrap_or(0.07);
     const HEIGHT: f32 = ROOM_HEIGHT - 0.6;
-    let housing = meshes.add(Cylinder::new(LENS_RADIUS + 0.025, 0.24));
-    let lens = meshes.add(Circle::new(LENS_RADIUS));
+    let housing = meshes.add(Cylinder::new(lens_radius + 0.025, 0.24));
+    let lens = meshes.add(Circle::new(lens_radius));
     let dark_metal = materials.add(StandardMaterial {
         base_color: Color::srgb(0.02, 0.02, 0.022),
         metallic: 1.0,
@@ -1576,8 +1587,8 @@ fn spawn_showroom_rig(
     // point light of the same intensity.
     let lumens = BEAM_LUMINANCE
         * std::f32::consts::PI
-        * LENS_RADIUS
-        * LENS_RADIUS
+        * lens_radius
+        * lens_radius
         * 4.0
         * std::f32::consts::PI;
     // Powder-coated black, as a showroom's rig is.
@@ -1615,7 +1626,7 @@ fn spawn_showroom_rig(
             commands.spawn((
                 SpotLight {
                     intensity: lumens,
-                    radius: LENS_RADIUS,
+                    radius: lens_radius,
                     range: 40.0,
                     outer_angle: 0.42,
                     inner_angle: 0.3,
@@ -1939,6 +1950,17 @@ fn showroom_panels() -> Vec<Panel> {
     panels
 }
 
+/// `LF_SOFTBOX=value`: a large, bright panel on the back wall behind the car's tail. It is
+/// left out of the environment map, so it lights nothing and only glares.
+fn softbox() -> Option<Panel> {
+    env::<f32>("LF_SOFTBOX").map(|value| Panel {
+        center: Vec3::new(0.0, 1.3, -ROOM_HALF.y + 0.01),
+        normal: Vec3::Z,
+        half_size: Vec2::new(1.6, 0.8),
+        value,
+    })
+}
+
 /// [`showroom_panels`], made once: the environment's tracing reads them for every ray.
 static SHOWROOM_PANELS: std::sync::LazyLock<Vec<Panel>> = std::sync::LazyLock::new(showroom_panels);
 
@@ -2004,7 +2026,7 @@ fn spawn_showroom_panels(
     meshes: &mut Assets<Mesh>,
     materials: &mut Assets<StandardMaterial>,
 ) {
-    for panel in showroom_panels() {
+    for panel in showroom_panels().into_iter().chain(softbox()) {
         commands.spawn((
             Mesh3d(meshes.add(Plane3d::new(panel.normal, panel.half_size))),
             MeshMaterial3d(materials.add(StandardMaterial {
@@ -2244,19 +2266,29 @@ fn studio_camera(t: f32) -> Transform {
     if let (Some(from), Some(at)) = (vec3_env("LF_CAM"), vec3_env("LF_LOOK")) {
         return Transform::from_translation(from).looking_at(at, Vec3::Y);
     }
+    // With the softbox, low in front of the car, sliding across it, so the car's outline cuts
+    // into the panel behind it.
+    if env::<f32>("LF_SOFTBOX").is_some() {
+        let x = -1.6 + 0.35 * t;
+        return Transform::from_xyz(x, 0.45, 3.3)
+            .looking_at(Vec3::new(0.4 * x, 1.25, -8.5), Vec3::Y);
+    }
     const SHOT: f32 = 4.5;
     let shot = (t / SHOT) as u32 % 5;
     let s = (t % SHOT) / SHOT;
-    // Ease in and out, so moves start and stop gently.
-    let e = s * s * (3.0 - 2.0 * s);
+    // A steady pace, so each shot is already moving when it cuts in.
+    let e = s;
     let look = |from: Vec3, at: Vec3| Transform::from_translation(from).looking_at(at, Vec3::Y);
     match shot {
-        // Low at the front three-quarter, close, pushing in slowly. The far lamps hang at the
-        // top of the frame.
-        0 => look(
-            Vec3::new(3.3, 0.5, 4.6).lerp(Vec3::new(2.8, 0.5, 4.0), e),
-            Vec3::new(0.2, 1.3, 0.0),
-        ),
+        // Low at the front three-quarter, orbiting toward the nose and rising a little, so the
+        // far lamps sweep across the top of the frame.
+        0 => {
+            let angle = (40.0 + 26.0 * e).to_radians();
+            look(
+                Vec3::new(0.2 + 5.4 * angle.cos(), 0.45 + 0.2 * e, 5.4 * angle.sin()),
+                Vec3::new(0.2, 1.2, 0.0),
+            )
+        }
         // Low along the flank, tracking from the nose to the tail with the lit wall behind,
         // turning to keep the car in frame: it opens on the front three-quarter and settles on
         // the rear.
