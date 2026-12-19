@@ -22,7 +22,8 @@
 //!   (`.hdr16`: width and height as little-endian u32, then RGBA f16 rows).
 //! - `LF_POINT_SCALE`: scales the point sources' brightness.
 //! - `LF_OFF=1`: no lens flare. `LF_BLOOM=1`: Bevy's `Bloom::NATURAL` instead.
-//! - `LF_HEADLESS=1`: no window.
+//! - `LF_HEADLESS=1`: no window. `LF_UNCAPPED=1`: no 60 fps cap, for timing: at the cap the GPU
+//!   idles between frames and lowers its clock, and the effect's times swing.
 //! - `LF_INTENSITY`, `LF_BLADES`, `LF_GHOSTS` (ghost brightness), `LF_FNUMBER`, `LF_RES`,
 //!   `LF_STARBURST`, `LF_HALO`, `LF_ROUNDNESS`, `LF_DUST`: settings.
 //! - `LF_SIZE=WxH`: offscreen size, 1920x1080 by default. `LF_FOV`: vertical field of view in
@@ -216,9 +217,11 @@ fn main() {
                 ..default()
             })
             .disable::<bevy::winit::WinitPlugin>()
-            .add(bevy::app::ScheduleRunnerPlugin::run_loop(
-                std::time::Duration::from_secs_f64(1.0 / 60.0),
-            ));
+            .add(bevy::app::ScheduleRunnerPlugin::run_loop(if flag("LF_UNCAPPED") {
+                std::time::Duration::ZERO
+            } else {
+                std::time::Duration::from_secs_f64(1.0 / 60.0)
+            }));
     } else if web {
         plugins = plugins
             .set(WindowPlugin {
