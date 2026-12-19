@@ -40,6 +40,7 @@ SIZES = ["1920x1080", "3840x2160"]
 SETTINGS = [
     ("bloom", "Bevy Bloom", "Bloom::NATURAL", {"LF_BLOOM": "1"}),
     ("lf1024", "Lens flare, 1024", "default, no ghosts", {"LF_RES": "1024"}),
+    ("lf2048", "Lens flare, 2048", "no ghosts, native only", {"LF_RES": "2048"}),
     ("lf512", "Lens flare, 512", "no ghosts", {"LF_RES": "512"}),
     (
         "bloomlook512",

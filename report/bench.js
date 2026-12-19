@@ -5,7 +5,7 @@ window.BENCH = [
   "gpu": "Apple M5",
   "backend": "Metal",
   "date": "2026-12-19",
-  "commit": "a4d4d93",
+  "commit": "9e2fd65",
   "runs": 3,
   "results": [
    {
@@ -32,6 +32,19 @@ window.BENCH = [
     "median_of_medians": {
      "1920x1080": 0.563,
      "3840x2160": 1.087
+    }
+   },
+   {
+    "id": "lf2048",
+    "label": "Lens flare, 2048",
+    "detail": "no ghosts, native only",
+    "ms": {
+     "1920x1080": 1.624,
+     "3840x2160": 2.16
+    },
+    "median_of_medians": {
+     "1920x1080": 1.667,
+     "3840x2160": 2.192
     }
    },
    {

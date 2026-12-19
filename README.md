@@ -62,6 +62,15 @@ it there and commit its file:
 python3 tools/bench.py --name "Your machine"
 ```
 
+## Hero video
+
+`tools/reel.sh` renders the report's video, `report/studio-shots.mp4`, on the 2048 grid. It needs
+the downloaded showroom models and a native GPU:
+
+```sh
+tools/reel.sh
+```
+
 ## Checking accuracy
 
 `tools/validate.py` compares the plugin's linear output with `scipy.signal.fftconvolve`, at full

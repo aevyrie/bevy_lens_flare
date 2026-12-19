@@ -141,10 +141,12 @@ pub struct LensFlare {
     /// them. Off by default (`0.0`): with the 1024 grid they cost about two and a half times as much
     /// as the glare.
     pub ghost_intensity: f32,
-    /// The side of the square FFT grid: `512` or `1024` (the default). The image fills up to half
-    /// of its width, and the rest keeps the glare from wrapping around the screen. Each grid cell
-    /// covers a whole number of screen pixels: at 1080p, 4 x 4 with `1024` and 8 x 8 with `512`,
-    /// and twice as wide at 4K. Larger is sharper and slower.
+    /// The side of the square FFT grid: `512`, `1024` (the default) or `2048`. The image fills up
+    /// to half of its width, and the rest keeps the glare from wrapping around the screen. Each
+    /// grid cell covers a whole number of screen pixels: at 1080p, 2 x 2 with `2048`, 4 x 4 with
+    /// `1024` and 8 x 8 with `512`, and twice as wide at 4K. Larger is sharper and slower. `2048`
+    /// needs 32 KiB of workgroup memory, more than WebGPU guarantees; on devices with less, such
+    /// as browsers, it runs at `1024`.
     pub resolution: u32,
     /// What spreads the light: a lens's diffraction and scattering (the default), or the same
     /// blur as Bevy's `Bloom`, for comparing.
@@ -488,13 +490,14 @@ fn image_region(n: u32, size: UVec2) -> UVec2 {
 
 fn glare_settings(
     settings: &LensFlare,
+    n: u32,
     region: UVec2,
     mask: Option<Arc<psf::MaskPixels>>,
 ) -> psf::GlareSettings {
     psf::GlareSettings {
         aperture: settings.aperture.clone(),
         airy_radius: settings.starburst_size * region.y as f32,
-        halo: settings.halo,
+        halo: glare_split(settings, n, region).1,
         halo_falloff: 2.5,
         mask,
     }
@@ -506,24 +509,67 @@ fn real_airy_fraction(f_number: f32) -> f32 {
     1.22 * 550e-9 * f_number / 0.024
 }
 
-/// The share of each pixel's light that goes into the glare. Far from its core, a diffraction
-/// pattern holds energy in proportion to its size, so a pattern drawn `k` times larger than a real
-/// lens's is weighted by `1 / k` to put the same light into its spikes. The halo is extra, on top
-/// of the diffraction.
+/// The share of each pixel's light that goes into the glare.
 fn glare_fraction(settings: &LensFlare, n: u32, region: UVec2) -> f32 {
-    if settings.glare == Glare::Bloom {
-        return (psf::BLOOM_INTENSITY * settings.intensity.max(0.0)).min(1.0);
-    }
-    let airy = psf::effective_airy_radius(settings.starburst_size * region.y as f32, n as usize);
-    let drawn = airy / region.y as f32;
-    let diffraction = real_airy_fraction(settings.f_number.max(0.5)) / drawn;
-    (settings.intensity.max(0.0) * diffraction / (1.0 - settings.halo.clamp(0.0, 0.9))).min(1.0)
+    glare_split(settings, n, region).0
 }
 
-fn fft_size(settings: &LensFlare) -> u32 {
-    match settings.resolution {
+/// The share of each pixel's light that goes into the glare, and the share of the glare that is
+/// halo.
+///
+/// Far from its core, a diffraction pattern holds energy in proportion to its size, so a pattern
+/// drawn `k` times larger than a real lens's is weighted by `1 / k` to put the same light into its
+/// spikes. The pattern can't be drawn narrower than a few grid texels, so on a finer grid it is
+/// drawn smaller and weighted more.
+///
+/// The halo is scattered light, which doesn't depend on the pattern's size, so its strength is
+/// fixed: `halo` is its share of the glare with the default starburst on the 1024 grid at 1080p.
+/// Tied to the pattern's weight instead, it grew with a finer grid and faded with a larger
+/// starburst.
+fn glare_split(settings: &LensFlare, n: u32, region: UVec2) -> (f32, f32) {
+    if settings.glare == Glare::Bloom {
+        return (
+            (psf::BLOOM_INTENSITY * settings.intensity.max(0.0)).min(1.0),
+            0.0,
+        );
+    }
+    let real = real_airy_fraction(settings.f_number.max(0.5));
+    let drawn = |starburst: f32, n: u32, height: u32| {
+        psf::effective_airy_radius(starburst * height as f32, n as usize) / height as f32
+    };
+    let diffraction = real / drawn(settings.starburst_size, n, region.y);
+    let default = LensFlare::default();
+    let reference = drawn(
+        default.starburst_size,
+        1024,
+        image_region(1024, UVec2::new(1920, 1080)).y,
+    );
+    let share = settings.halo.clamp(0.0, 0.9);
+    let halo = real / reference * share / (1.0 - share);
+    let total = diffraction + halo;
+    (
+        (settings.intensity.max(0.0) * total).min(1.0),
+        if total > 0.0 { halo / total } else { 0.0 },
+    )
+}
+
+/// The grid size for `settings` on a device whose largest grid is `max` (see [`max_grid`]).
+fn fft_size(settings: &LensFlare, max: u32) -> u32 {
+    match settings.resolution.min(max) {
+        2048.. => 2048,
         1024.. => 1024,
         _ => 512,
+    }
+}
+
+/// The largest grid the device can run. Each workgroup holds one row or column of the grid in
+/// workgroup memory, 16 bytes a texel: the 2048 grid needs 32 KiB, twice what WebGPU guarantees,
+/// so where the device has less it falls back to 1024.
+fn max_grid(device: &RenderDevice) -> u32 {
+    if device.limits().max_compute_workgroup_storage_size >= 2048 * 16 {
+        2048
+    } else {
+        1024
     }
 }
 
@@ -541,7 +587,7 @@ fn prepare_kernels(
             .mask
             .as_ref()
             .and_then(|handle| masks.as_ref()?.0.get(&handle.id()).cloned());
-        let n = fft_size(settings);
+        let n = fft_size(settings, max_grid(&render_device));
         let size = UVec2::new(view.viewport.z, view.viewport.w).max(UVec2::ONE);
         let region = image_region(n, size);
         let ghost_setup = lens::GhostSetup {
@@ -567,7 +613,9 @@ fn prepare_kernels(
 
         let start = bevy::platform::time::Instant::now();
         let kernels = match settings.glare {
-            Glare::Lens => psf::glare_kernel(&glare_settings(settings, region, mask), n as usize),
+            Glare::Lens => {
+                psf::glare_kernel(&glare_settings(settings, n, region, mask), n as usize)
+            }
             Glare::Bloom => {
                 psf::gaussian_kernel(&psf::BLOOM_GAUSSIANS, region.y as f32, n as usize)
             }
@@ -671,7 +719,10 @@ fn prepare_textures(
                 1,
             )
         });
-        let source = shrink_source_size(UVec2::new(view.viewport.z, view.viewport.w), extracted.settings.fireflies);
+        let source = shrink_source_size(
+            UVec2::new(view.viewport.z, view.viewport.w),
+            extracted.settings.fireflies,
+        );
         let rows = shrunk_columns_size(region, source)
             .map(|size| texture("lens_flare_rows", size.x, size.y, 1));
         commands.entity(entity).insert(LensFlareTextures {
@@ -798,10 +849,11 @@ fn init_pipeline(
 fn prepare_pipelines(
     mut pipeline: ResMut<LensFlarePipeline>,
     pipeline_cache: Res<PipelineCache>,
+    render_device: Res<RenderDevice>,
     views: Query<(&ExtractedView, &ExtractedLensFlare)>,
 ) {
     for (_, extracted) in &views {
-        let n = fft_size(&extracted.settings);
+        let n = fft_size(&extracted.settings, max_grid(&render_device));
         if pipeline.compute.iter().any(|(size, _)| *size == n) {
             continue;
         }
@@ -809,6 +861,7 @@ fn prepare_pipelines(
             let mut shader_defs: Vec<ShaderDefVal> = vec!["COMPUTE".into()];
             match n {
                 1024 => shader_defs.push("FFT_1024".into()),
+                2048 => shader_defs.push("FFT_2048".into()),
                 _ => {}
             }
             let mut layout = vec![pipeline.compute_layout.clone()];
@@ -1245,7 +1298,7 @@ mod tests {
     #[test]
     fn glare_fraction_follows_the_lens() {
         let size = UVec2::new(1920, 1080);
-        for n in [512, 1024] {
+        for n in [512, 1024, 2048] {
             let mut settings = LensFlare {
                 resolution: n,
                 ..default()
@@ -1255,7 +1308,8 @@ mod tests {
                 psf::effective_airy_radius(settings.starburst_size * region.y as f32, n as usize);
             let at_f8 = glare_fraction(&settings, n, region);
             // Spike energy beyond a radius scales with the pattern's size times its weight.
-            let matched = at_f8 * (1.0 - settings.halo) * airy / region.y as f32;
+            let halo = glare_split(&settings, n, region).1;
+            let matched = at_f8 * (1.0 - halo) * airy / region.y as f32;
             assert!((matched / real_airy_fraction(8.0) - 1.0).abs() < 1e-4);
             settings.f_number = 4.0;
             assert!((glare_fraction(&settings, n, region) / at_f8 - 0.5).abs() < 1e-4);
@@ -1263,6 +1317,34 @@ mod tests {
         let region = image_region(1024, size);
         let at_f8 = glare_fraction(&LensFlare::default(), 1024, region);
         assert!((0.02..0.04).contains(&at_f8), "{at_f8}");
+    }
+
+    /// The halo puts the same light into the image on every grid and at every starburst size,
+    /// and with the defaults it is `halo`'s share of the glare.
+    #[test]
+    fn halo_does_not_follow_the_grid() {
+        let size = UVec2::new(1920, 1080);
+        let halo_light = |settings: &LensFlare, n: u32| {
+            let (fraction, share) = glare_split(settings, n, image_region(n, size));
+            fraction * share
+        };
+        let default = LensFlare::default();
+        let reference = halo_light(&default, 1024);
+        let share = glare_split(&default, 1024, image_region(1024, size)).1;
+        assert!((share - default.halo).abs() < 1e-6, "{share}");
+        for n in [512, 1024, 2048] {
+            for starburst_size in [0.002, 0.004, 0.01] {
+                let settings = LensFlare {
+                    starburst_size,
+                    ..default.clone()
+                };
+                let light = halo_light(&settings, n);
+                assert!(
+                    (light / reference - 1.0).abs() < 1e-4,
+                    "{n} {starburst_size}: {light}"
+                );
+            }
+        }
     }
 
     /// Writes the default glare PSF (or with `LF_ROUNDNESS`, `LF_HALO`, `LF_BLADES`, `LF_DUST` or
@@ -1302,9 +1384,9 @@ mod tests {
         if let Some(v) = env("LF_FNUMBER") {
             settings.f_number = v;
         }
-        let n = fft_size(&settings);
+        let n = fft_size(&settings, 2048);
         let region = image_region(n, UVec2::new(1920, 1080));
-        let kernels = psf::glare_kernel(&glare_settings(&settings, region, None), n as usize);
+        let kernels = psf::glare_kernel(&glare_settings(&settings, n, region, None), n as usize);
         let mut bytes = Vec::new();
         for v in [n, region.x, region.y] {
             bytes.extend_from_slice(&v.to_le_bytes());

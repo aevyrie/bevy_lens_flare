@@ -193,7 +193,7 @@ footer a{color:#fff}
       <h3>Glare</h3>
       <p>The glare follows the method of Ritschel et al. (2009). The plugin first draws the aperture as an image. It is a circle, or a polygon with slightly curved blades, with optional dust and scratches. The glare pattern of this aperture can be computed from that image with a Fourier transform. Each colour of light spreads by a different amount, so the plugin computes the pattern for sixteen colours across the visible spectrum and adds them up as the eye would see them. This produces the coloured fringes on the spikes. A smooth halo is then added to represent light scattered in the glass. The pattern is computed on the CPU, and only when the settings change.</p>
       <h3>Physical strength</h3>
-      <p>The glare pattern of a real lens is tiny, a few micrometres across on the sensor, so its spikes would be invisible at screen resolution. The plugin draws a much larger pattern so that the spikes can be seen. It then scales the pattern down until it moves the same total amount of light into glare as a real lens. At f/8 a real lens moves about 3% of each pixel's light into glare. An <code>intensity</code> of 1.0 gives this real amount, and higher values exaggerate it.</p>
+      <p>The glare pattern of a real lens is tiny, a few micrometres across on the sensor, so its spikes would be invisible at screen resolution. The plugin draws a much larger pattern so that the spikes can be seen. It then scales the pattern down until it moves the same total amount of light into glare as a real lens. At f/8 a real lens moves about 3% of each pixel's light into glare. An <code>intensity</code> of 1.0 gives this real amount, and higher values exaggerate it. The halo is scattered light, so its strength doesn't depend on the pattern's size: it stays the same on every grid.</p>
     </div>
   </div>
   <div class="split" style="margin-top:clamp(32px,5vw,64px)">
@@ -295,10 +295,10 @@ footer a{color:#fff}
       <p class="cap" id="benchCap"></p>
     </div>
     <div>
-      <img src="grids.jpg" alt="The same point source at the 1024 and 512 grids">
-      <p class="cap">The same point source at grid sizes 1024 (left) and 512 (right), at 1080p and three times zoom.</p>
+      <img src="grids.jpg" alt="The same point source at the 2048, 1024 and 512 grids">
+      <p class="cap">The same point source at grid sizes 2048, 1024 and 512, left to right, at 1080p and three times zoom.</p>
       <h3 style="margin-top:22px">Choosing a grid size</h3>
-      <p>The glare is computed on a square grid that is smaller than the screen. The image fills half of the grid's width. At 1080p one grid cell covers 4×4 screen pixels with the 1024 grid and 8×8 with 512. At 4K the cells are twice as wide. Spikes are sharp at 1024 and soft at 512. The 512 grid costs about half as much at 1080p and three quarters at 4K.</p>
+      <p>The glare is computed on a square grid that is smaller than the screen. The image fills half of the grid's width. At 1080p one grid cell covers 2×2 screen pixels with the 2048 grid, 4×4 with 1024 and 8×8 with 512. At 4K the cells are twice as wide. Spikes are sharp at 1024 and soft at 512. At 2048 they are thinner still, and the coloured fringes along each spike separate. The 512 grid costs about half as much as 1024 at 1080p and three quarters at 4K. The 2048 grid is for high-end machines. It costs about three times as much as 1024 at 1080p and twice as much at 4K, and it needs more workgroup memory than WebGPU guarantees, so in browsers it runs at 1024.</p>
       <h3>Optimizations</h3>
       <ul id="wins"></ul>
     </div>
@@ -397,7 +397,7 @@ const settings=[
   ['f_number','8','Lower values give larger, dimmer ghosts and weaker spikes.'],
   ['lens','double-Gauss 50 mm','The lens design whose reflections produce the ghosts. Six presets, or your own list of surfaces.'],
   ['ghost_intensity','0.0','Ghost brightness. 1.0 matches the coated lens.'],
-  ['resolution','1024','FFT grid size, 512 or 1024.'],
+  ['resolution','1024','FFT grid size: 512, 1024, or 2048 for high-end machines. Browsers run 2048 at 1024.'],
   ['glare','Lens','The lens\'s diffraction and halo, or Bloom: the blur of Bevy\'s Bloom.'],
   ['after_taa','false','Run before TAA, so TAA smooths the glare, or after it, as Bloom does.'],
   ['fireflies','Off','Off; Clamp, which keeps single bright pixels from flaring when rendering without TAA; or Bloom, which dims all bright pixels as Bevy\'s Bloom does.']

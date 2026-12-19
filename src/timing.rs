@@ -16,8 +16,8 @@ use bevy::{
     app::App,
     core_pipeline::schedule::{Core3d, Core3dSystems},
     ecs::{query::With, resource::Resource, schedule::IntoScheduleConfigs, system::Res},
-    post_process::bloom::Bloom,
     log::info,
+    post_process::bloom::Bloom,
     render::{
         Render, RenderApp, RenderStartup, RenderSystems,
         render_resource::{

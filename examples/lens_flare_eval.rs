@@ -217,11 +217,13 @@ fn main() {
                 ..default()
             })
             .disable::<bevy::winit::WinitPlugin>()
-            .add(bevy::app::ScheduleRunnerPlugin::run_loop(if flag("LF_UNCAPPED") {
-                std::time::Duration::ZERO
-            } else {
-                std::time::Duration::from_secs_f64(1.0 / 60.0)
-            }));
+            .add(bevy::app::ScheduleRunnerPlugin::run_loop(
+                if flag("LF_UNCAPPED") {
+                    std::time::Duration::ZERO
+                } else {
+                    std::time::Duration::from_secs_f64(1.0 / 60.0)
+                },
+            ));
     } else if web {
         plugins = plugins
             .set(WindowPlugin {
@@ -1045,6 +1047,9 @@ fn setup_scene(
                 Transform::from_scale(Vec3::splat(model.scale)),
                 Loading,
             ));
+            if *scene == Scene::Arcade {
+                spawn_arcade_lights(&mut commands);
+            }
         }
         Scene::Night => {
             // `LF_SPARKLE=1`: glossy metal with a random normal in every texel and no mipmaps, so
@@ -1549,6 +1554,42 @@ fn model_scene(scene: Scene) -> ModelScene {
             period: 16.0,
         },
     }
+}
+
+/// The arcade model has no lights: its flames and window only glow. A light at each flame, the
+/// chandelier's brightest, and one just inside the window aimed down into the room.
+fn spawn_arcade_lights(commands: &mut Commands) {
+    let flame = Color::srgb(1.0, 0.62, 0.3);
+    for (position, lumens) in [
+        (Vec3::new(-0.68, 1.5, 3.4), 6.0e3),
+        (Vec3::new(-4.06, 1.5, 1.94), 6.0e3),
+        (Vec3::new(-1.96, 4.7, 0.73), 2.0e4),
+    ] {
+        commands.spawn((
+            PointLight {
+                color: flame,
+                intensity: lumens,
+                range: 30.0,
+                radius: 0.08,
+                shadow_maps_enabled: true,
+                ..default()
+            },
+            Transform::from_translation(position),
+        ));
+    }
+    commands.spawn((
+        SpotLight {
+            color: Color::srgb(0.85, 0.9, 1.0),
+            intensity: 6.0e4,
+            range: 40.0,
+            radius: 0.5,
+            outer_angle: 0.7,
+            inner_angle: 0.4,
+            shadow_maps_enabled: true,
+            ..default()
+        },
+        Transform::from_xyz(0.63, 4.4, -3.25).looking_at(Vec3::new(-0.5, 0.0, 3.0), Vec3::Y),
+    ));
 }
 
 /// The luminance of a showroom spotlight's lens as seen, in cd/m²: the LED's, seen through the

@@ -36,10 +36,12 @@
 
 import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 
+@if(FFT_2048) const N: u32 = 2048u;
+@if(FFT_2048) const LOG2_N: u32 = 11u;
 @if(FFT_1024) const N: u32 = 1024u;
 @if(FFT_1024) const LOG2_N: u32 = 10u;
-@if(!FFT_1024) const N: u32 = 512u;
-@if(!FFT_1024) const LOG2_N: u32 = 9u;
+@if(!FFT_1024 && !FFT_2048) const N: u32 = 512u;
+@if(!FFT_1024 && !FFT_2048) const LOG2_N: u32 = 9u;
 // The half grid the ghost blurs are transformed back at.
 const H: u32 = N / 2u;
 const THREADS: u32 = 256u;

@@ -631,7 +631,10 @@ pub fn glare_kernel(settings: &GlareSettings, n: usize) -> Kernels {
         let t = ((r / (n as f32 * 0.5) - 0.8) / 0.2).clamp(0.0, 1.0);
         1.0 - t * t * (3.0 - 2.0 * t)
     };
-    let halo_core = settings.airy_radius.max(1.0);
+    // The halo's core is the requested pattern's size, which on coarse grids is under a texel.
+    // Clamped to a whole texel, it spread the halo's light further out on the 512 grid than on
+    // the others, so the image was brighter there; a quarter texel only guards against zero.
+    let halo_core = settings.airy_radius.max(0.25);
     let halo_at = |r: f32| (1.0 + (r / halo_core).powi(2)).powf(-0.5 * settings.halo_falloff);
     let mut sums = [0.0f64; 3];
     let mut halo_sum = 0.0f64;
