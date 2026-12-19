@@ -325,6 +325,71 @@ fn fft_columns_inverse_glare(@builtin(workgroup_id) group: vec3<u32>, @builtin(l
     }
 }
 
+// Without ghosts, nothing else needs the spectrum, so this does the work of
+// `fft_columns_forward` and `fft_columns_inverse_glare` in one pass and never stores it: it
+// transforms column `x` and its opposite forward, multiplies each by the glare kernel and
+// transforms them back. The arithmetic is the same as theirs. Storing the spectrum and reading it
+// back was about two fifths of the memory traffic, which bounds the compute pass's speed.
+@if(COMPUTE)
+@compute @workgroup_size(256, 1, 1)
+fn fft_columns_glare(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
+    let x = group.x;
+    let xm = (N - x) % N;
+    // Column `x`'s spectrum, held while the opposite column is transformed.
+    var held: array<vec4<f32>, N / THREADS>;
+    for (var y = thread; y < N; y += THREADS) {
+        var value = vec4(0.0);
+        if y < params.region.y {
+            value = data[x * N + y];
+        }
+        line[slot(y, LOG2_N)] = value;
+    }
+    butterflies(-1.0, thread, N);
+    for (var j = 0u; j < N / THREADS; j++) {
+        held[j] = line[thread + j * THREADS];
+    }
+    workgroupBarrier();
+    // Columns 0 and N / 2 are their own opposites; they are simply transformed twice.
+    for (var y = thread; y < N; y += THREADS) {
+        var value = vec4(0.0);
+        if y < params.region.y {
+            value = data[xm * N + y];
+        }
+        line[slot(y, LOG2_N)] = value;
+    }
+    butterflies(-1.0, thread, N);
+    // `line` now holds the opposite column's spectrum, in natural order.
+    var opposite: array<vec4<f32>, N / THREADS>;
+    for (var j = 0u; j < N / THREADS; j++) {
+        let y = thread + j * THREADS;
+        let s = held[j];
+        let sm = line[(N - y) % N];
+        let k = glare_kernel[x * N + y];
+        held[j] = times_glare(s, sm, k);
+        opposite[j] = times_glare(sm, s, k);
+    }
+    workgroupBarrier();
+    for (var j = 0u; j < N / THREADS; j++) {
+        line[slot(thread + j * THREADS, LOG2_N)] = held[j];
+    }
+    butterflies(1.0, thread, N);
+    for (var y = thread; y < params.region.y; y += THREADS) {
+        data[x * N + y] = line[y] * (1.0 / f32(N));
+    }
+    if xm == x {
+        return;
+    }
+    workgroupBarrier();
+    for (var j = 0u; j < N / THREADS; j++) {
+        let y = thread + j * THREADS;
+        line[slot((N - y) % N, LOG2_N)] = opposite[j];
+    }
+    butterflies(1.0, thread, N);
+    for (var y = thread; y < params.region.y; y += THREADS) {
+        data[xm * N + y] = line[y] * (1.0 / f32(N));
+    }
+}
+
 @if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn fft_rows_inverse_glare(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {

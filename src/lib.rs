@@ -690,6 +690,7 @@ struct ComputePipelines {
     rows_forward: CachedComputePipelineId,
     columns_forward: CachedComputePipelineId,
     columns_inverse_glare: CachedComputePipelineId,
+    columns_glare: CachedComputePipelineId,
     rows_inverse_glare: CachedComputePipelineId,
     columns_inverse_disk_a: CachedComputePipelineId,
     columns_inverse_disk_b: CachedComputePipelineId,
@@ -808,6 +809,7 @@ fn prepare_pipelines(
             rows_forward: queue("fft_rows_forward", false),
             columns_forward: queue("fft_columns_forward", false),
             columns_inverse_glare: queue("fft_columns_inverse_glare", false),
+            columns_glare: queue("fft_columns_glare", false),
             rows_inverse_glare: queue("fft_rows_inverse_glare", true),
             columns_inverse_disk_a: queue("fft_columns_inverse_disk_a", false),
             columns_inverse_disk_b: queue("fft_columns_inverse_disk_b", false),
@@ -886,6 +888,7 @@ pub fn lens_flare<const AFTER_TAA: bool>(
         Some(rows_forward),
         Some(columns_forward),
         Some(columns_inverse_glare),
+        Some(columns_glare),
         Some(rows_inverse_glare),
         Some(columns_inverse_disk_a),
         Some(columns_inverse_disk_b),
@@ -897,6 +900,7 @@ pub fn lens_flare<const AFTER_TAA: bool>(
         get(ids.rows_forward),
         get(ids.columns_forward),
         get(ids.columns_inverse_glare),
+        get(ids.columns_glare),
         get(ids.rows_inverse_glare),
         get(ids.columns_inverse_disk_a),
         get(ids.columns_inverse_disk_b),
@@ -1087,6 +1091,16 @@ pub fn lens_flare<const AFTER_TAA: bool>(
             pass.set_bind_group(0, &forward, &[]);
             pass.set_pipeline(rows_forward);
             pass.dispatch_workgroups(region.y, 1, 1);
+            if bin_count == 0 {
+                // Without ghosts the spectrum isn't stored: one pass transforms each pair of
+                // opposite columns forward and back, in place in `spectrum`.
+                pass.set_pipeline(columns_glare);
+                pass.dispatch_workgroups(n / 2 + 1, 1, 1);
+                pass.set_bind_group(1, &glare_output, &[]);
+                pass.set_pipeline(rows_inverse_glare);
+                pass.dispatch_workgroups(region.y, 1, 1);
+                continue;
+            }
             pass.set_pipeline(columns_forward);
             pass.dispatch_workgroups(n, 1, 1);
 
