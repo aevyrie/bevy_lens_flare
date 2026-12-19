@@ -87,5 +87,93 @@ window.BENCH = [
     }
    }
   ]
+ },
+ {
+  "machine": "MacBook Pro M4 Max",
+  "gpu": "Apple M4 Max",
+  "backend": "Metal",
+  "date": "2026-12-19",
+  "commit": "9e2fd65",
+  "runs": 3,
+  "results": [
+   {
+    "id": "bloom",
+    "label": "Bevy Bloom",
+    "detail": "Bloom::NATURAL",
+    "ms": {
+     "1920x1080": 0.253,
+     "3840x2160": 0.635
+    },
+    "median_of_medians": {
+     "1920x1080": 1.112,
+     "3840x2160": 0.638
+    }
+   },
+   {
+    "id": "lf1024",
+    "label": "Lens flare, 1024",
+    "detail": "default, no ghosts",
+    "ms": {
+     "1920x1080": 0.18,
+     "3840x2160": 0.355
+    },
+    "median_of_medians": {
+     "1920x1080": 0.183,
+     "3840x2160": 0.394
+    }
+   },
+   {
+    "id": "lf512",
+    "label": "Lens flare, 512",
+    "detail": "no ghosts",
+    "ms": {
+     "1920x1080": 0.103,
+     "3840x2160": 0.258
+    },
+    "median_of_medians": {
+     "1920x1080": 0.106,
+     "3840x2160": 0.292
+    }
+   },
+   {
+    "id": "bloomlook512",
+    "label": "Bloom's look by FFT",
+    "detail": "bevy_bloom()",
+    "ms": {
+     "1920x1080": 0.104,
+     "3840x2160": 0.289
+    },
+    "median_of_medians": {
+     "1920x1080": 0.105,
+     "3840x2160": 0.291
+    }
+   },
+   {
+    "id": "lf1024g",
+    "label": "Lens flare, 1024",
+    "detail": "with ghosts",
+    "ms": {
+     "1920x1080": 0.626,
+     "3840x2160": 0.819
+    },
+    "median_of_medians": {
+     "1920x1080": 0.896,
+     "3840x2160": 0.821
+    }
+   },
+   {
+    "id": "lf512g",
+    "label": "Lens flare, 512",
+    "detail": "with ghosts",
+    "ms": {
+     "1920x1080": 0.291,
+     "3840x2160": 0.482
+    },
+    "median_of_medians": {
+     "1920x1080": 0.294,
+     "3840x2160": 0.537
+    }
+   }
+  ]
  }
 ];
