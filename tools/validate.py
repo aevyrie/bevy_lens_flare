@@ -10,7 +10,7 @@ Two references are built with `scipy.signal.fftconvolve`:
   screen pixels. The difference from it is the plugin's whole error, including computing the
   glare at grid resolution.
 - grid: the plugin's own steps on the CPU in float64: an area-average downsample to the grid's
-  image region, the linear convolution there, and a bilinear upsample. The difference from it is
+  image region, the linear convolution there, and a cubic B-spline upsample. The difference from it is
   the GPU's arithmetic: the FFT, the channel packing, half floats.
 
 Prints the error relative to the glare term, and writes error maps and crops to out/.
@@ -23,7 +23,6 @@ from PIL import Image
 from scipy.ndimage import map_coordinates
 from scipy.signal import fftconvolve
 
-INTENSITY = 0.04
 
 
 def load_hdr16(path):
@@ -36,8 +35,9 @@ def load_hdr16(path):
 def load_psf(path):
     raw = open(path, "rb").read()
     n, rx, ry = np.frombuffer(raw[:12], "<u4")
-    psf = np.frombuffer(raw[12:], "<f4").reshape(n, n, 3).astype(np.float64)
-    return np.fft.fftshift(psf, axes=(0, 1)), int(rx), int(ry)
+    (intensity,) = np.frombuffer(raw[12:16], "<f4")
+    psf = np.frombuffer(raw[16:], "<f4").reshape(n, n, 3).astype(np.float64)
+    return np.fft.fftshift(psf, axes=(0, 1)), int(rx), int(ry), float(intensity)
 
 
 def area_downsample(img, rx, ry):
@@ -50,14 +50,19 @@ def area_downsample(img, rx, ry):
     return out
 
 
-def bilinear(img, w, h):
-    """Samples `img` at the centres of a w x h grid covering the same area, like a texture."""
+def bspline(img, w, h):
+    """Samples `img` at the centres of a w x h grid covering the same area through a cubic
+    B-spline, as the composite does: the texels are the spline's coefficients, unfiltered."""
     gh, gw, _ = img.shape
     y, x = np.mgrid[0:h, 0:w].astype(np.float64)
     gy = (y + 0.5) * gh / h - 0.5
     gx = (x + 0.5) * gw / w - 0.5
     return np.stack(
-        [map_coordinates(img[..., c], [gy, gx], order=1, mode="nearest") for c in range(3)], -1
+        [
+            map_coordinates(img[..., c], [gy, gx], order=3, prefilter=False, mode="nearest")
+            for c in range(3)
+        ],
+        -1,
     )
 
 
@@ -73,7 +78,7 @@ def main():
     src, out, psf_path, name = sys.argv[1:5]
     image = load_hdr16(src)
     plugin = load_hdr16(out)
-    psf, rx, ry = load_psf(psf_path)
+    psf, rx, ry, intensity = load_psf(psf_path)
     h, w, _ = image.shape
     n = psf.shape[0]
     f = w / rx
@@ -86,14 +91,14 @@ def main():
         [map_coordinates(psf[..., c], coords, order=1, mode="constant") for c in range(3)], -1
     )
     psf_full /= f * f
-    full = (1 - INTENSITY) * image + INTENSITY * convolve(image, psf_full)
+    full = (1 - intensity) * image + intensity * convolve(image, psf_full)
 
     small = area_downsample(image, rx, ry)
     # Odd-sized, so `mode="same"` keeps the centre in place.
     glare_small = convolve(small, psf[1:, 1:])
-    grid = (1 - INTENSITY) * image + INTENSITY * bilinear(glare_small, w, h)
+    grid = (1 - intensity) * image + intensity * bspline(glare_small, w, h)
 
-    base = (1 - INTENSITY) * image
+    base = (1 - intensity) * image
     rows = []
     for label, ref in [("full", full), ("grid", grid)]:
         glare = luminance(ref - base)

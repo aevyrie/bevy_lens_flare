@@ -141,10 +141,10 @@ pub struct LensFlare {
     /// them. Off by default (`0.0`): with the 1024 grid they cost about two and a half times as much
     /// as the glare.
     pub ghost_intensity: f32,
-    /// The side of the square FFT grid: `256`, `512` or `1024` (the default). The image fills up
-    /// to half of its width, and the rest keeps the glare from wrapping around the screen. Each
-    /// grid cell covers a whole number of screen pixels: at 1080p, 4 x 4 with `1024`, 8 x 8 with
-    /// `512` and 15 x 15 with `256`, and twice as wide at 4K. Larger is sharper and slower.
+    /// The side of the square FFT grid: `512` or `1024` (the default). The image fills up to half
+    /// of its width, and the rest keeps the glare from wrapping around the screen. Each grid cell
+    /// covers a whole number of screen pixels: at 1080p, 4 x 4 with `1024` and 8 x 8 with `512`,
+    /// and twice as wide at 4K. Larger is sharper and slower.
     pub resolution: u32,
     /// What spreads the light: a lens's diffraction and scattering (the default), or the same
     /// blur as Bevy's `Bloom`, for comparing.
@@ -207,13 +207,15 @@ impl Default for LensFlare {
 }
 
 impl LensFlare {
-    /// Bevy's `Bloom::NATURAL`, done by FFT: the same blur and the same dimming of bright pixels,
-    /// on the default 1024 grid, where even the blur's narrowest part is about two thirds of a
-    /// grid texel wide. No ghosts.
+    /// Bevy's `Bloom::NATURAL`, done by FFT: the same blur and the same dimming of bright pixels.
+    /// No ghosts. On the 512 grid, where it costs about half as much as Bloom at 1080p and two
+    /// thirds at 4K. Its glow around small lights is slightly softer than Bloom's, which the 1024
+    /// grid matches more closely.
     pub fn bevy_bloom() -> Self {
         Self {
             glare: Glare::Bloom,
             fireflies: Fireflies::Bloom,
+            resolution: 512,
             ..Self::default()
         }
     }
@@ -521,8 +523,7 @@ fn glare_fraction(settings: &LensFlare, n: u32, region: UVec2) -> f32 {
 fn fft_size(settings: &LensFlare) -> u32 {
     match settings.resolution {
         1024.. => 1024,
-        512.. => 512,
-        _ => 256,
+        _ => 512,
     }
 }
 
@@ -808,7 +809,6 @@ fn prepare_pipelines(
             let mut shader_defs: Vec<ShaderDefVal> = vec!["COMPUTE".into()];
             match n {
                 1024 => shader_defs.push("FFT_1024".into()),
-                256 => shader_defs.push("FFT_256".into()),
                 _ => {}
             }
             let mut layout = vec![pipeline.compute_layout.clone()];
@@ -1245,7 +1245,7 @@ mod tests {
     #[test]
     fn glare_fraction_follows_the_lens() {
         let size = UVec2::new(1920, 1080);
-        for n in [256, 512, 1024] {
+        for n in [512, 1024] {
             let mut settings = LensFlare {
                 resolution: n,
                 ..default()
@@ -1268,7 +1268,8 @@ mod tests {
     /// Writes the default glare PSF (or with `LF_ROUNDNESS`, `LF_HALO`, `LF_BLADES`, `LF_DUST` or
     /// `LF_FNUMBER` set) for a 1920 x 1080 view, for checking the convolution against a reference
     /// and for the report's figures: `out/psf-<LF_TAG or n>.f32` holds `n`, the
-    /// image region's width and height as little-endian u32, then `n * n` RGB f32 texels with the
+    /// image region's width and height as little-endian u32, the fraction of light moved into glare
+    /// as an f32, then `n * n` RGB f32 texels with the
     /// PSF's centre at texel 0.
     #[test]
     #[ignore]
@@ -1308,6 +1309,8 @@ mod tests {
         for v in [n, region.x, region.y] {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
+        // The fraction of light the plugin moves into glare at these settings.
+        bytes.extend_from_slice(&glare_fraction(&settings, n, region).to_le_bytes());
         bytes.extend_from_slice(bytemuck::cast_slice(&kernels.psf));
         std::fs::create_dir_all("out").unwrap();
         let tag = std::env::var("LF_TAG").unwrap_or_else(|_| n.to_string());

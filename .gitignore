@@ -5,3 +5,5 @@
 *.f32
 /tools/.venv
 /assets/scenes
+/target-exp
+__pycache__/

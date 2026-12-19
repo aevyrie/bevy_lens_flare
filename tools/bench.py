@@ -41,12 +41,11 @@ SETTINGS = [
     ("bloom", "Bevy Bloom", "Bloom::NATURAL", {"LF_BLOOM": "1"}),
     ("lf1024", "Lens flare, 1024", "default, no ghosts", {"LF_RES": "1024"}),
     ("lf512", "Lens flare, 512", "no ghosts", {"LF_RES": "512"}),
-    ("lf256", "Lens flare, 256", "no ghosts", {"LF_RES": "256"}),
     (
-        "bloomlook",
+        "bloomlook512",
         "Bloom's look by FFT",
-        "bevy_bloom(), 1024 grid",
-        {"LF_RES": "1024", "LF_GLARE": "bloom", "LF_FIREFLY": "bloom"},
+        "bevy_bloom()",
+        {"LF_RES": "512", "LF_GLARE": "bloom", "LF_FIREFLY": "bloom"},
     ),
     ("lf1024g", "Lens flare, 1024", "with ghosts", {"LF_RES": "1024", "LF_GHOSTS": "1"}),
     ("lf512g", "Lens flare, 512", "with ghosts", {"LF_RES": "512", "LF_GHOSTS": "1"}),
@@ -98,6 +97,10 @@ def main():
     parser.add_argument("--runs", type=int, default=3)
     parser.add_argument("--skip-build", action="store_true")
     parser.add_argument("--index-only", action="store_true", help="only regenerate bench.js")
+    parser.add_argument(
+        "--only",
+        help="comma-separated setting ids to time, merged into this machine's existing file",
+    )
     args = parser.parse_args()
     if args.index_only:
         write_index()
@@ -108,17 +111,20 @@ def main():
             cwd=ROOT,
             check=True,
         )
+    settings = SETTINGS
+    if args.only:
+        settings = [s for s in SETTINGS if s[0] in args.only.split(",")]
     results = []
     adapter = None
     # Each setting's runs are spread over passes, so slow periods on the machine hit them alike.
     times = {}
     for k in range(args.runs):
         for size in SIZES:
-            for id, label, detail, env in SETTINGS:
+            for id, label, detail, env in settings:
                 medians, adapter = run(env, size)
                 times.setdefault((id, size), []).extend(medians)
                 print(f"pass {k + 1}/{args.runs} {size} {label} ({detail}): {min(medians):.2f} ms", flush=True)
-    for id, label, detail, env in SETTINGS:
+    for id, label, detail, env in settings:
         results.append(
             {
                 "id": id,
@@ -146,6 +152,14 @@ def main():
     }
     OUT.mkdir(parents=True, exist_ok=True)
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
+    path = OUT / f"{slug}.json"
+    if args.only and path.exists():
+        # Keep the other settings' results, in the order of SETTINGS.
+        new = {r["id"]: r for r in results}
+        old = {r["id"]: r for r in json.loads(path.read_text())["results"]}
+        old.update(new)
+        order = [s[0] for s in SETTINGS]
+        record["results"] = sorted(old.values(), key=lambda r: order.index(r["id"]) if r["id"] in order else len(order))
     (OUT / f"{slug}.json").write_text(json.dumps(record, indent=1) + "\n")
     write_index()
     print(f"wrote report/bench/{slug}.json")
