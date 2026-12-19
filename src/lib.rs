@@ -99,9 +99,10 @@ const GHOST_SCALE: u32 = 2;
 ///
 /// This replaces [`Bloom`](bevy::post_process::bloom::Bloom); don't use both on one camera.
 ///
-/// By default it runs after temporal antialiasing, as Bevy's bloom does, on the antialiased image:
-/// specular highlights that shimmer from frame to frame don't make the glare flicker, and the
-/// glare doesn't trail behind moving lights through TAA's history. TAA averages frames after
+/// By default it runs after temporal antialiasing, as Bevy's bloom does, on the antialiased image,
+/// so the glare doesn't trail behind moving lights through TAA's history. TAA doesn't fully
+/// settle small, very bright lights, though, and their glare pulses with them; run before TAA,
+/// the glare itself goes through TAA and holds steadier. TAA averages frames after
 /// compressing them (`x / (1 + x)`), which takes some light from small bright things that move,
 /// so their glare is weaker while the camera moves: in a pan past the showroom example's lamps,
 /// by 10 to 25%. Set [`after_taa`](Self::after_taa) to `false` to run before TAA and keep it.
