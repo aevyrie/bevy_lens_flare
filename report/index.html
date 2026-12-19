@@ -75,7 +75,6 @@ button:focus-visible,a:focus-visible,.cmp:focus-within{outline:2px solid var(--r
 .bar{display:grid;grid-template-columns:minmax(0,11em) minmax(0,1fr) 7em;gap:14px;align-items:center;font-size:15px}
 .bar .t{position:relative;height:26px}
 .bar i{position:absolute;inset:0 auto 0 0;background:var(--dim);border-radius:2px}
-.bar i.hi{opacity:.35}
 .bar.me i{background:var(--red)}
 .bar.ref i{background:var(--ink)}
 .bar em{font-style:normal;text-align:right;font-variant-numeric:tabular-nums;font-weight:600}
@@ -167,7 +166,7 @@ footer a{color:#fff}
     <div>
       <h3>Bloom's look by FFT</h3>
       <p>The effect can also reproduce Bloom itself, for a like-for-like comparison. Bloom keeps 85% of the image and replaces the other 15% with a blur, built by shrinking the image through a chain of ever smaller copies and blending them back up. The first copy is 512 pixels tall at any screen size, so the blur scales with the screen. Simulating that chain from Bevy's shaders gives its blur exactly. A sum of 14 Gaussians fits it within 2.4%, and <code>LensFlare::bevy_bloom()</code> uses that sum as its glare pattern. Most of the blur's light spreads wide, up to about half the screen.</p>
-      <p>Bloom also divides each small patch of the image by 1 + its brightness / 4 before blurring it, so everything much brighter than 4 makes about the same small glow, lamps and the sun included. <code>bevy_bloom()</code> does the same, with the <code>fireflies</code> setting below. It runs on the default 1024 grid. Bloom's narrowest blur is about 2.4 pixels wide at 1080p, and on smaller grids it shows as blocks. At 1080p the result usually takes 1.17 ms and at best 0.90, against Bloom's 1.75.</p>
+      <p>Bloom also divides each small patch of the image by 1 + its brightness / 4 before blurring it, so everything much brighter than 4 makes about the same small glow, lamps and the sun included. <code>bevy_bloom()</code> does the same, with the <code>fireflies</code> setting below. It runs on the default 1024 grid. Bloom's narrowest blur is about 2.4 pixels wide at 1080p, and on smaller grids it shows as blocks. At 1080p it takes 0.90 ms, against Bloom's 1.75.</p>
     </div>
     <div>
       <img src="bloom-match.jpg" alt="Bevy's Bloom and bevy_bloom() side by side in three scenes">
@@ -290,7 +289,7 @@ footer a{color:#fff}
   <div class="split rev">
     <div>
       <h2>Performance</h2>
-      <p>These are GPU times for the whole effect at 1920×1080 on a base MacBook Air with an M5 and its 10-core GPU. Each run renders 480 frames and reports the median of every 120. A value is the lowest of those medians, since higher ones come from other work on the machine. Every setting was run twice, and the pale part of each bar shows the difference between the two runs. At default settings the effect costs less than Bloom.</p>
+      <p>These are GPU times for the whole effect at 1920×1080 on a base MacBook Air with an M5 and its 10-core GPU. Each run renders 480 frames and reports the median of every 120. A value is the lowest of those medians, since higher ones come from other work on the machine. Every setting was run twice, and the chart shows the lower of the two. At default settings the effect costs less than Bloom.</p>
       <div class="bars" id="bars"></div>
       <p class="cap">Bloom was timed in Bevy's <code>bloom_3d</code> example with the same timing code. Its cost does not depend on the scene. The lens flare was timed in the sun scene.</p>
     </div>
@@ -413,10 +412,10 @@ const lim=[
   ['One GPU measured','All timings come from a base M5 MacBook Air, a fanless laptop. Bloom\'s many small passes may be relatively cheaper on discrete GPUs.']
 ];
 const $=id=>document.getElementById(id);
-const max=Math.max(...bars.map(b=>b[3]));
+const max=Math.max(...bars.map(b=>b[2]));
 $('pipe').innerHTML=pipe.map(([h,p],i)=>`<div><small>Step ${i+1}</small><h3>${h}</h3><p>${p}</p></div>`).join('');
 $('acc').innerHTML=acc.map(r=>`<tr>${r.map((c,i)=>`<td${i?' class="n"':''}>${c}</td>`).join('')}</tr>`).join('');
-$('bars').innerHTML=bars.map(([a,b,lo,hi,k])=>`<div class="bar ${k}"><span>${a}<small>${b}</small></span><div class="t"><i class="hi" style="width:${hi/max*100}%"></i><i style="width:${lo/max*100}%"></i></div><em>${lo.toFixed(2)}–${hi.toFixed(2)} ms</em></div>`).join('');
+$('bars').innerHTML=bars.map(([a,b,ms,,k])=>`<div class="bar ${k}"><span>${a}<small>${b}</small></span><div class="t"><i style="width:${ms/max*100}%"></i></div><em>${ms.toFixed(2)} ms</em></div>`).join('');
 $('wins').innerHTML=wins.map(t=>`<li>${t}</li>`).join('');
 $('settings').innerHTML=settings.map(([f,d,w])=>`<tr><td><code>${f}</code></td><td class="n">${d}</td><td>${w}</td></tr>`).join('');
 $('lim').innerHTML=lim.map(([h,p])=>`<div><h3>${h}</h3><p>${p}</p></div>`).join('');
