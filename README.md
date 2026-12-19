@@ -52,11 +52,22 @@ LF_PLAY=1 LF_SCENE=sun cargo run --release --example lens_flare_eval --features 
 With `LF_TIMING=1`, the `timing` feature logs the GPU time of the whole effect. On a machine that
 shares its GPU through a `gpuq` daemon, headless runs queue for slots on their own.
 
+## Benchmarks
+
+`tools/bench.py` times the effect and Bevy's Bloom at 1080p and 4K with no frame cap, and writes
+`report/bench/<machine>.json`, which the report's performance chart reads. To add a machine, run
+it there and commit its file:
+
+```sh
+python3 tools/bench.py --name "Your machine"
+```
+
 ## Checking accuracy
 
 `tools/validate.py` compares the plugin's linear output with `scipy.signal.fftconvolve`, at full
 resolution and at the FFT grid's resolution, using the PSF that the `dump_psf` test writes. The
-Python environment is `tools/.venv` (numpy, scipy, pillow).
+Python environment is `tools/.venv` (numpy, scipy, pillow). Scenes with TAA (all but `points`)
+need `LF_TAA=0`, since TAA changes each frame's light slightly.
 
 ```sh
 cargo test --release dump_psf -- --ignored
