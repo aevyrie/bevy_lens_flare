@@ -35,7 +35,7 @@ use bevy::{
     image::Image,
     log::info,
     log::warn,
-    math::UVec2,
+    math::{UVec2, Vec2},
     platform::collections::{HashMap, HashSet},
     reflect::{Reflect, std_traits::ReflectDefault},
     render::{
@@ -141,9 +141,10 @@ pub struct LensFlare {
     /// them. Off by default (`0.0`): with the 1024 grid they cost about two and a half times as much
     /// as the glare.
     pub ghost_intensity: f32,
-    /// The side of the square FFT grid: `256`, `512` or `1024` (the default). The image fills half
-    /// of its width, and the rest keeps the glare from wrapping around the screen. Larger is
-    /// sharper and slower.
+    /// The side of the square FFT grid: `256`, `512` or `1024` (the default). The image fills up
+    /// to half of its width, and the rest keeps the glare from wrapping around the screen. Each
+    /// grid cell covers a whole number of screen pixels: at 1080p, 4 x 4 with `1024`, 8 x 8 with
+    /// `512` and 15 x 15 with `256`, and twice as wide at 4K. Larger is sharper and slower.
     pub resolution: u32,
     /// What spreads the light: a lens's diffraction and scattering (the default), or the same
     /// blur as Bevy's `Bloom`, for comparing.
@@ -403,6 +404,8 @@ struct Params {
     grid: u32,
     /// The [`Fireflies`] treatment: 0 off, 1 clamp, 2 Bevy bloom's.
     compress: u32,
+    /// 1 when `shrink_columns` runs first (see [`shrunk_columns_size`]).
+    rows_shrunk: u32,
     ghosts: [GpuGhost; MAX_GHOSTS],
 }
 
@@ -451,22 +454,34 @@ pub struct LensFlareTextures {
     ghosts: CachedTexture,
     /// The image with its fireflies clamped, at half size, for [`Fireflies::Clamp`].
     clamped: Option<CachedTexture>,
+    /// The image averaged down each cell's height, for large cells (see [`shrunk_columns_size`]).
+    rows: Option<CachedTexture>,
 }
 
-/// The image region's size in an `n` grid: half the grid along the image's longer side.
-fn image_region(n: u32, size: UVec2) -> UVec2 {
-    let long = n / 2;
-    if size.x >= size.y {
-        UVec2::new(
-            long,
-            ((long * size.y) as f32 / size.x as f32).round().max(1.0) as u32,
-        )
-    } else {
-        UVec2::new(
-            ((long * size.x) as f32 / size.y as f32).round().max(1.0) as u32,
-            long,
-        )
+/// The size of the image the shrink reads: the view, or half of it with fireflies clamped.
+fn shrink_source_size(viewport: UVec2, fireflies: Fireflies) -> UVec2 {
+    match fireflies {
+        Fireflies::Clamp => (viewport + 1) / 2,
+        _ => viewport,
     }
+}
+
+/// When cells are more than 4 pixels across, the shrink runs in two steps (`shrink_columns`, then
+/// `fft_rows_forward`), through a texture of this size: the source's width, the image region's
+/// height. In one step each thread of the row pass reads a whole cell one tap after another,
+/// which at 4K made the 512 grid slower than the 1024 grid.
+fn shrunk_columns_size(region: UVec2, source: UVec2) -> Option<UVec2> {
+    let cell = source.as_vec2() / region.as_vec2();
+    (cell.max_element() > 4.05).then_some(UVec2::new(source.x, region.y))
+}
+
+/// The image region's size in an `n` grid: at most half the grid along the image's longer side,
+/// and an exact fraction of the screen, so each grid cell covers a whole number of pixels (4 by
+/// 4 at 1080p with the 1024 grid). The shrink can then weigh every pixel exactly once.
+fn image_region(n: u32, size: UVec2) -> UVec2 {
+    let long = (n / 2) as f32;
+    let cell = (size.max_element() as f32 / long).ceil().max(1.0);
+    (size.as_vec2() / cell).round().max(Vec2::ONE).as_uvec2()
 }
 
 fn glare_settings(
@@ -655,8 +670,12 @@ fn prepare_textures(
                 1,
             )
         });
+        let source = shrink_source_size(UVec2::new(view.viewport.z, view.viewport.w), extracted.settings.fireflies);
+        let rows = shrunk_columns_size(region, source)
+            .map(|size| texture("lens_flare_rows", size.x, size.y, 1));
         commands.entity(entity).insert(LensFlareTextures {
             clamped,
+            rows,
             glare: texture("lens_flare_glare", region.x, region.y, 1),
             blurs: texture("lens_flare_blurs", half, half, blur_layers),
             // At the image region's size: the ghosts come from blurs at half that, so drawing them
@@ -696,6 +715,7 @@ struct ComputePipelines {
     columns_inverse_disk_b: CachedComputePipelineId,
     rows_inverse_blur: CachedComputePipelineId,
     clamp_fireflies: CachedComputePipelineId,
+    shrink_columns: CachedComputePipelineId,
 }
 
 fn init_pipeline(
@@ -815,6 +835,7 @@ fn prepare_pipelines(
             columns_inverse_disk_b: queue("fft_columns_inverse_disk_b", false),
             rows_inverse_blur: queue("fft_rows_inverse_blur", true),
             clamp_fireflies: queue("clamp_fireflies", true),
+            shrink_columns: queue("shrink_columns", true),
         };
         pipeline.compute.push((n, pipelines));
     }
@@ -894,6 +915,7 @@ pub fn lens_flare<const AFTER_TAA: bool>(
         Some(columns_inverse_disk_b),
         Some(rows_inverse_blur),
         Some(clamp_fireflies),
+        Some(shrink_columns),
         Some(composite),
         Some(ghosts),
     ) = (
@@ -906,6 +928,7 @@ pub fn lens_flare<const AFTER_TAA: bool>(
         get(ids.columns_inverse_disk_b),
         get(ids.rows_inverse_blur),
         get(ids.clamp_fireflies),
+        get(ids.shrink_columns),
         pipeline
             .composite
             .iter()
@@ -937,6 +960,7 @@ pub fn lens_flare<const AFTER_TAA: bool>(
             Fireflies::Clamp => 1,
             Fireflies::Bloom => 2,
         },
+        rows_shrunk: textures.rows.is_some() as u32,
         ..default()
     };
     for (slot, ghost) in params.ghosts.iter_mut().zip(&kernels.ghosts) {
@@ -1008,15 +1032,33 @@ pub fn lens_flare<const AFTER_TAA: bool>(
             output(texture, 0),
         )
     });
-    let forward = match clamped {
-        Some(texture) => compute_group_from(
-            &texture.default_view,
-            &kernels.spectrum,
-            &kernels.scratch,
-            &kernels.glare,
-        ),
-        None => compute_group(&kernels.spectrum, &kernels.scratch, &kernels.glare),
+    let shrink_source = match clamped {
+        Some(texture) => &texture.default_view,
+        None => post_process.source,
     };
+    // For large cells, `shrink_columns` averages each column down the cells first, and the row
+    // pass reads that.
+    let rows = textures.rows.as_ref().map(|texture| {
+        (
+            compute_group_from(
+                shrink_source,
+                &kernels.spectrum,
+                &kernels.scratch,
+                &kernels.glare,
+            ),
+            output(texture, 0),
+            texture.texture.size(),
+        )
+    });
+    let forward = compute_group_from(
+        match &textures.rows {
+            Some(texture) => &texture.default_view,
+            None => shrink_source,
+        },
+        &kernels.spectrum,
+        &kernels.scratch,
+        &kernels.glare,
+    );
     let inverse_glare = compute_group(&kernels.scratch, &kernels.spectrum, &kernels.glare);
     let inverse_disks: Vec<_> = kernels
         .disks
@@ -1086,6 +1128,12 @@ pub fn lens_flare<const AFTER_TAA: bool>(
                 pass.set_bind_group(1, output, &[]);
                 pass.set_pipeline(clamp_fireflies);
                 pass.dispatch_workgroups(size.width.div_ceil(32), size.height.div_ceil(32), 1);
+            }
+            if let Some((group, output, size)) = &rows {
+                pass.set_bind_group(0, group, &[]);
+                pass.set_bind_group(1, output, &[]);
+                pass.set_pipeline(shrink_columns);
+                pass.dispatch_workgroups(size.width.div_ceil(64), size.height, 1);
             }
             // Forward: rows below the image region are zero, so they are skipped.
             pass.set_bind_group(0, &forward, &[]);

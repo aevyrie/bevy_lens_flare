@@ -14,14 +14,17 @@
 
 use bevy::{
     app::App,
-    ecs::{resource::Resource, schedule::IntoScheduleConfigs, system::Res},
+    core_pipeline::schedule::{Core3d, Core3dSystems},
+    ecs::{query::With, resource::Resource, schedule::IntoScheduleConfigs, system::Res},
+    post_process::bloom::Bloom,
     log::info,
     render::{
         Render, RenderApp, RenderStartup, RenderSystems,
         render_resource::{
             Buffer, BufferDescriptor, BufferUsages, CommandEncoder, MapMode, WgpuFeatures,
         },
-        renderer::{RenderDevice, RenderQueue},
+        renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
+        view::ViewTarget,
     },
 };
 /// How many times the transforms run per frame: `LF_REPEAT`, or 1. The compute pass's logged
@@ -84,6 +87,10 @@ struct State {
     frame: usize,
     /// Per frame: the compute pass's time, and the time to the composite's end, in ms.
     samples: Vec<(f64, f64)>,
+    /// Timing Bevy's bloom instead (see [`bloom_start`]): the slot claimed this frame. Bloom has
+    /// no compute pass, so only the whole time is kept.
+    bloom_slot: Option<u32>,
+    bloom: bool,
 }
 
 #[derive(Resource)]
@@ -104,7 +111,54 @@ pub(crate) fn install(app: &mut App) {
     };
     render_app
         .add_systems(RenderStartup, init)
-        .add_systems(Render, read_back.in_set(RenderSystems::Cleanup));
+        .add_systems(Render, read_back.in_set(RenderSystems::Cleanup))
+        // Bevy's bloom, timed the same way as the lens flare, for comparing them: from a marker
+        // pass that reads the image bloom reads, to a one-texel pass after bloom's last.
+        .add_systems(
+            Core3d,
+            (
+                bloom_start
+                    .before(bevy::post_process::bloom::bloom)
+                    .in_set(Core3dSystems::PostProcess),
+                bloom_end
+                    .after(bevy::post_process::bloom::bloom)
+                    .before(bevy::core_pipeline::tonemapping::tonemapping)
+                    .in_set(Core3dSystems::PostProcess),
+            ),
+        );
+}
+
+/// Stamps the start of Bevy's bloom, on cameras that have it.
+fn bloom_start(
+    view: ViewQuery<&ViewTarget, With<Bloom>>,
+    timing: Option<Res<Timing>>,
+    mut ctx: RenderContext,
+) {
+    let Some(timing) = timing else { return };
+    let view_target = view.into_inner();
+    let Some(slot) = timing.claim() else { return };
+    timing.state.lock().unwrap().bloom_slot = Some(slot);
+    timing.marker(ctx.command_encoder(), view_target.main_texture_view(), slot);
+}
+
+/// Stamps the end of Bevy's bloom: a one-texel pass that reads the image bloom wrote.
+fn bloom_end(
+    view: ViewQuery<&ViewTarget, With<Bloom>>,
+    timing: Option<Res<Timing>>,
+    mut ctx: RenderContext,
+) {
+    let Some(timing) = timing else { return };
+    let view_target = view.into_inner();
+    let Some(slot) = timing.state.lock().unwrap().bloom_slot.take() else {
+        return;
+    };
+    timing.state.lock().unwrap().bloom = true;
+    timing.stamp(
+        ctx.command_encoder(),
+        view_target.main_texture_view(),
+        slot * STAMPS + 3,
+    );
+    timing.resolve_old(ctx.command_encoder());
 }
 
 fn init(
@@ -197,6 +251,8 @@ fn init(
             mapped: std::array::from_fn(|_| Arc::new(AtomicU8::new(0))),
             frame: 0,
             samples: Vec::new(),
+            bloom_slot: None,
+            bloom: false,
         }),
     });
 }
@@ -237,6 +293,11 @@ impl Timing {
         input: &wgpu::TextureView,
         slot: u32,
     ) {
+        self.stamp(encoder, input, slot * STAMPS);
+    }
+
+    /// Encodes a one-texel pass that reads `input` and writes timestamp `index` at its end.
+    fn stamp(&self, encoder: &mut CommandEncoder, input: &wgpu::TextureView, index: u32) {
         let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("lens_flare_timing_marker"),
             layout: &self.marker.get_bind_group_layout(0),
@@ -260,7 +321,7 @@ impl Timing {
             timestamp_writes: Some(RenderPassTimestampWrites {
                 query_set: &self.queries,
                 beginning_of_pass_write_index: None,
-                end_of_pass_write_index: Some(slot * STAMPS),
+                end_of_pass_write_index: Some(index),
             }),
             occlusion_query_set: None,
             multiview_mask: None,
@@ -334,7 +395,12 @@ fn read_back(timing: Option<Res<Timing>>) {
                             * timing.period_ns as f64
                             * 1e-6
                     };
-                    let (compute, total) = (ms(1, 2) / repeat() as f64, ms(0, 3));
+                    let total = ms(0, 3);
+                    let compute = if state.bloom {
+                        total
+                    } else {
+                        ms(1, 2) / repeat() as f64
+                    };
                     let valid = |ms: f64| ms > 0.0 && ms < 1000.0;
                     if valid(compute) && valid(total) {
                         state.samples.push((compute, total));

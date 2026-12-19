@@ -70,6 +70,9 @@ struct Params {
     // Fireflies: 0 off, 1 clamped to their neighbours (`clamp_fireflies`), 2 dimmed as Bevy
     // bloom does (`bloom_compress`).
     compress: u32,
+    // 1 when `shrink_columns` has already averaged each column down the cells' height: `source`
+    // is then the screen's width and the region's height, and `downsample` only averages rows.
+    rows_shrunk: u32,
     ghosts: array<Ghost, MAX_GHOSTS>,
 }
 
@@ -220,24 +223,79 @@ fn clamp_fireflies(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invoc
     }
 }
 
-// The image averaged over grid texel `texel` of the image region, with a 4 x 4 grid of bilinear
-// taps.
+// The width of a grid cell in pixels of an image `pixels` wide, along one axis.
+// The image region is an exact fraction of the screen, so a cell is a whole number of pixels
+// across (see `image_region`). Rounded to whole pixels when within a few percent: at sizes the
+// region doesn't divide exactly, such as 1366 x 768, the remainder would otherwise build up
+// across the screen and move the taps off the pixel corners. The last pixel or so of a row is
+// then left unread.
+@if(COMPUTE)
+fn cell_size(pixels: vec2<f32>) -> vec2<f32> {
+    let exact = pixels / vec2<f32>(params.region);
+    return select(exact, round(exact), abs(exact - round(exact)) < vec2(0.05));
+}
+
+// For large cells, the first half of the shrink: each thread averages one column of pixels down
+// one cell's height, with bilinear taps between pairs of pixels. Neighbouring threads read
+// neighbouring pixels. `fft_rows_forward` then averages the result across each cell's width.
+// Taken in one step, each of its threads would read a whole cell one tap after another, 64 taps
+// at 4K with the 512 grid; in two, each reads 8.
+@if(COMPUTE)
+@compute @workgroup_size(64, 1, 1)
+fn shrink_columns(@builtin(global_invocation_id) id: vec3<u32>) {
+    let pixels = vec2<f32>(textureDimensions(source));
+    if f32(id.x) >= pixels.x || id.y >= params.region.y {
+        return;
+    }
+    let cell = cell_size(pixels).y;
+    let origin = f32(id.y) * cell;
+    let taps = u32(ceil(cell * 0.5 - 0.01));
+    let u = (f32(id.x) + 0.5) / pixels.x;
+    var color = vec3(0.0);
+    var total = 0.0;
+    for (var i = 0u; i < taps; i++) {
+        let start = 2.0 * f32(i);
+        let width = min(2.0, cell - start);
+        // With fireflies clamped, `source` is already the clamped image.
+        var tap = textureSampleLevel(source, linear_sampler, vec2(u, (origin + start + width * 0.5) / pixels.y), 0.0).rgb;
+        if params.compress == 2u {
+            tap = bloom_compress(tap);
+        }
+        color += tap * width;
+        total += width;
+    }
+    textureStore(output, id.xy, vec4(color / total, 0.0));
+}
+
+// The image averaged over grid texel `texel` of the image region, from bilinear taps. After
+// `shrink_columns`, `source` is a cell tall already, so this averages only across each row.
 @if(COMPUTE)
 fn downsample(texel: vec2<u32>) -> vec4<f32> {
-    let size = 1.0 / vec2<f32>(params.region);
+    let pixels = vec2<f32>(textureDimensions(source));
+    // A bilinear tap where four pixels meet averages those four equally, so taps two pixels
+    // apart weigh every pixel exactly once. With an odd number of pixels, the last tap along that
+    // axis sits on a pixel's centre and reads that one pixel, weighted half as much.
+    let cell = cell_size(pixels);
+    let origin = vec2<f32>(texel) * cell;
+    let taps = vec2<u32>(ceil(cell * 0.5 - 0.01));
     var color = vec3(0.0);
-    for (var j = 0u; j < 4u; j++) {
-        for (var i = 0u; i < 4u; i++) {
-            let uv = (vec2<f32>(texel) + (vec2(f32(i), f32(j)) + 0.5) * 0.25) * size;
+    var total = 0.0;
+    for (var j = 0u; j < taps.y; j++) {
+        for (var i = 0u; i < taps.x; i++) {
+            let start = 2.0 * vec2(f32(i), f32(j));
+            let width = min(vec2(2.0), cell - start);
+            let uv = (origin + start + width * 0.5) / pixels;
             // With fireflies clamped, `source` is already the clamped image.
             var tap = textureSampleLevel(source, linear_sampler, uv, 0.0).rgb;
-            if params.compress == 2u {
+            if params.compress == 2u && params.rows_shrunk == 0u {
                 tap = bloom_compress(tap);
             }
-            color += tap;
+            let weight = width.x * width.y;
+            color += tap * weight;
+            total += weight;
         }
     }
-    return vec4(color * (1.0 / 16.0), 0.0);
+    return vec4(color / total, 0.0);
 }
 
 @if(COMPUTE)
@@ -506,12 +564,40 @@ fn ghosts(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     return vec4(color, 1.0);
 }
 
+// Reads `texture` at `uv` through a cubic B-spline instead of bilinearly. The glare comes from a
+// grid coarser than the screen, and stretched bilinearly a small light's glow takes the grid's
+// square shape; the B-spline is smooth across cells, and never overshoots. It takes four bilinear
+// reads, each placed to blend a 2x2 block of texels with two of the spline's weights per axis.
+@if(COMPOSITE)
+fn sample_cubic(texture: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
+    let size = vec2<f32>(textureDimensions(texture));
+    let p = uv * size - 0.5;
+    let base = floor(p);
+    let f = p - base;
+    // The cubic B-spline's weights for the four texels along each axis.
+    let f2 = f * f;
+    let f3 = f2 * f;
+    let w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
+    let w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
+    let w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
+    let w3 = f3 / 6.0;
+    let g0 = w0 + w1;
+    let g1 = w2 + w3;
+    // Where to read between texels so the bilinear blend gives each pair's weights.
+    let h0 = (base - 0.5 + w1 / g0) / size;
+    let h1 = (base + 1.5 + w3 / g1) / size;
+    return g0.y * (g0.x * textureSampleLevel(texture, linear_sampler, vec2(h0.x, h0.y), 0.0)
+        + g1.x * textureSampleLevel(texture, linear_sampler, vec2(h1.x, h0.y), 0.0))
+        + g1.y * (g0.x * textureSampleLevel(texture, linear_sampler, vec2(h0.x, h1.y), 0.0)
+        + g1.x * textureSampleLevel(texture, linear_sampler, vec2(h1.x, h1.y), 0.0));
+}
+
 @if(COMPOSITE)
 @fragment
 fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let uv = in.uv;
     let original = textureSampleLevel(source, linear_sampler, uv, 0.0);
-    let glare = textureSampleLevel(glare_texture, linear_sampler, uv, 0.0).rgb;
+    let glare = sample_cubic(glare_texture, uv).rgb;
     var color = original.rgb * (1.0 - params.intensity) + glare * params.intensity;
     if params.bin_count > 0u {
         color += textureSampleLevel(ghost_texture, linear_sampler, uv, 0.0).rgb;
