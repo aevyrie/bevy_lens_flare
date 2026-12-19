@@ -99,13 +99,14 @@ const GHOST_SCALE: u32 = 2;
 ///
 /// This replaces [`Bloom`](bevy::post_process::bloom::Bloom); don't use both on one camera.
 ///
-/// By default it runs after temporal antialiasing, as Bevy's bloom does, on the antialiased image,
-/// so the glare doesn't trail behind moving lights through TAA's history. TAA doesn't fully
-/// settle small, very bright lights, though, and their glare pulses with them; run before TAA,
-/// the glare itself goes through TAA and holds steadier. TAA averages frames after
-/// compressing them (`x / (1 + x)`), which takes some light from small bright things that move,
-/// so their glare is weaker while the camera moves: in a pan past the showroom example's lamps,
-/// by 10 to 25%. Set [`after_taa`](Self::after_taa) to `false` to run before TAA and keep it.
+/// By default it runs before temporal antialiasing, so the glare itself goes through TAA. TAA
+/// doesn't fully settle small, very bright lights: its sub-pixel jitter catches a different share
+/// of each one every frame. Glare computed after TAA pulses with them, and TAA, which averages
+/// frames after compressing them (`x / (1 + x)`), also takes some of their light while the camera
+/// moves. In the showroom example, glare run before TAA changed 1.0% from frame to frame against
+/// 5.7% after it, and kept 10 to 25% more light in a pan past the lamps. Run before TAA, glare
+/// can trail behind a fast-moving light through TAA's history. Set
+/// [`after_taa`](Self::after_taa) to `true` to run after TAA, as Bevy's bloom does.
 ///
 /// Limitations:
 /// - Only what is on screen flares: a light just outside the view casts no ghosts.
@@ -150,12 +151,12 @@ pub struct LensFlare {
     /// What spreads the light: a lens's diffraction and scattering (the default), or the same
     /// blur as Bevy's `Bloom`, for comparing.
     pub glare: Glare,
-    /// Run after temporal antialiasing (the default), as Bevy's bloom does, rather than before.
-    /// See the type's docs for the difference.
+    /// Run after temporal antialiasing, as Bevy's bloom does, rather than before it (the
+    /// default). See the type's docs for the difference.
     pub after_taa: bool,
     /// How to keep "fireflies", single pixels of specular aliasing that flicker from frame to
-    /// frame, from making glare that flickers with them. Off by default: after temporal
-    /// antialiasing they are already averaged out.
+    /// frame, from making glare that flickers with them. Off by default: temporal antialiasing
+    /// averages them out.
     pub fireflies: Fireflies,
 }
 
@@ -201,7 +202,7 @@ impl Default for LensFlare {
             ghost_intensity: 0.0,
             resolution: 1024,
             glare: Glare::Lens,
-            after_taa: true,
+            after_taa: false,
             fireflies: Fireflies::Off,
         }
     }
@@ -215,6 +216,8 @@ impl LensFlare {
         Self {
             glare: Glare::Bloom,
             fireflies: Fireflies::Bloom,
+            // Where Bloom runs.
+            after_taa: true,
             ..Self::default()
         }
     }
