@@ -216,8 +216,6 @@ impl LensFlare {
         Self {
             glare: Glare::Bloom,
             fireflies: Fireflies::Bloom,
-            // Where Bloom runs.
-            after_taa: true,
             ..Self::default()
         }
     }
