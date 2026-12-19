@@ -1490,12 +1490,17 @@ fn sun_direction() -> Vec3 {
 const SUN_CAR: Vec3 = Vec3::new(15.0, 0.0, 0.0);
 
 /// The sun scene's camera at `t` seconds: it walks left past the colonnade, so the sun passes
-/// behind the pillars. With `LF_PILLARS=1` it slides low and close past them, looking into the
+/// behind the pillars. With `LF_PILLARS=1` it slides low and close past them, panning across the
 /// sun, so the sun blinks out behind each pillar and its glare bleeds around the edges.
 fn sun_camera(t: f32) -> Transform {
     if flag("LF_PILLARS") {
-        return Transform::from_xyz(9.0 - 0.8 * t, 1.0, -4.0)
-            .looking_to(Vec3::new(0.36, 0.12, -1.0), Vec3::Y);
+        // It also pans right, so the sun crosses the frame and its ghosts, mirrored through the
+        // centre, cross the other way. Aimed a little below the sun, so they pass beneath it.
+        let yaw = (10.0 - 3.0 * t).to_radians();
+        return Transform::from_xyz(9.0 - 0.8 * t, 1.0, -4.0).looking_to(
+            Quat::from_rotation_y(yaw) * Vec3::new(0.42, 0.03, -1.0),
+            Vec3::Y,
+        );
     }
     Transform::from_xyz(-0.8 * t, 1.7, 9.0).looking_to(Vec3::new(0.15, 0.1, -1.0), Vec3::Y)
 }
