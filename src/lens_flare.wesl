@@ -174,39 +174,50 @@ fn luminance(color: vec3<f32>) -> f32 {
     return dot(color, vec3(0.2126, 0.7152, 0.0722));
 }
 
-// Each pixel's luminance in a 16 x 16 block of pixels and a border of one around it.
+// A 32 x 32 block of pixels and a border of one around it, each as half floats: red and green,
+// then blue and luminance.
 @if(COMPUTE)
-var<workgroup> tile: array<f32, 324>;
+var<workgroup> tile: array<vec2<u32>, 1156>;
 
-// Writes the source with each pixel's luminance limited to that of the brightest of its eight
-// neighbours. A lone bright pixel, a firefly, drops to its surroundings' level. The pixels of a
-// light more than a pixel across keep theirs.
+// Writes the source at half size, each texel the average of two by two pixels after each pixel's
+// luminance is limited to that of the brightest of its eight neighbours. A lone bright pixel, a
+// firefly, drops to its surroundings' level. The pixels of a light more than a pixel across keep
+// theirs. Each workgroup reads its block of pixels, and their border, once.
 @if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn clamp_fireflies(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
     let size = vec2<i32>(textureDimensions(source));
-    let origin = vec2<i32>(group.xy) * 16 - 1;
-    for (var i = thread; i < 324u; i += 256u) {
-        let q = clamp(origin + vec2(i32(i % 18u), i32(i / 18u)), vec2(0), size - 1);
-        tile[i] = luminance(textureLoad(source, q, 0).rgb);
+    let origin = vec2<i32>(group.xy) * 32 - 1;
+    for (var i = thread; i < 1156u; i += 256u) {
+        let q = clamp(origin + vec2(i32(i % 34u), i32(i / 34u)), vec2(0), size - 1);
+        let c = textureLoad(source, q, 0).rgb;
+        tile[i] = vec2(pack2x16float(c.rg), pack2x16float(vec2(c.b, luminance(c))));
     }
     workgroupBarrier();
-    let local = vec2(i32(thread % 16u), i32(thread / 16u));
-    let p = origin + 1 + local;
-    if any(p >= size) {
-        return;
-    }
-    var brightest = 0.0;
-    for (var y = 0; y < 3; y++) {
-        for (var x = 0; x < 3; x++) {
-            if x != 1 || y != 1 {
-                brightest = max(brightest, tile[(local.y + y) * 18 + local.x + x]);
+    // This thread's two by two pixels, in the tile.
+    let corner = vec2(i32(thread % 16u), i32(thread / 16u)) * 2 + 1;
+    var sum = vec3(0.0);
+    for (var j = 0; j < 2; j++) {
+        for (var i = 0; i < 2; i++) {
+            let p = corner + vec2(i, j);
+            var brightest = 0.0;
+            for (var y = -1; y <= 1; y++) {
+                for (var x = -1; x <= 1; x++) {
+                    if x != 0 || y != 0 {
+                        brightest = max(brightest, unpack2x16float(tile[(p.y + y) * 34 + p.x + x].y).y);
+                    }
+                }
             }
+            let t = tile[p.y * 34 + p.x];
+            let ba = unpack2x16float(t.y);
+            let color = vec3(unpack2x16float(t.x), ba.x);
+            sum += color * min(1.0, brightest / max(ba.y, 1e-6));
         }
     }
-    let l = tile[(local.y + 1) * 18 + local.x + 1];
-    let color = textureLoad(source, p, 0);
-    textureStore(output, p, vec4(color.rgb * min(1.0, brightest / max(l, 1e-6)), color.a));
+    let texel = (origin + corner) / 2;
+    if all(texel < vec2<i32>(textureDimensions(output))) {
+        textureStore(output, texel, vec4(sum * 0.25, 1.0));
+    }
 }
 
 // The image averaged over grid texel `texel` of the image region, with a 4 x 4 grid of bilinear
