@@ -131,21 +131,21 @@ footer a{color:#fff}
   </div>
 </div></header>
 
-<nav><div class="scroll"><a href="#why">Why</a><a href="#compare">Comparison</a><a href="#method">Method</a><a href="#optics">Glare and ghosts</a><a href="#lenses">Lenses</a><a href="#accuracy">Accuracy</a><a href="#cost">Performance</a><a href="#use">Usage</a><a href="#limits">Limits</a><a href="#refs">References</a></div></nav>
+<nav><div class="scroll"><a href="#why">Why</a><a href="#compare">Comparison</a><a href="#method">Method</a><a href="#steady">Steady glare</a><a href="#optics">Glare and ghosts</a><a href="#lenses">Lenses</a><a href="#accuracy">Accuracy</a><a href="#cost">Performance</a><a href="#use">Usage</a><a href="#limits">Limits</a><a href="#refs">References</a></div></nav>
 
-<section class="band alt" id="why"><div class="wrap">
+<section class="band" id="why"><div class="wrap">
   <h2>Why replace Bloom</h2>
   <p class="lede">Bloom imitates something that happens inside any lens, a camera's or the eye's. A lens cannot focus all of the light from a bright source onto one point. Diffraction at the edge of the aperture spreads some of it into a starburst. Scattering in the glass, or in the eye's tissue, spreads more of it into a wide glow, and reflections between the lens's surfaces form ghost images of the source. Bloom approximates all of this with a blur, so every light gets the same soft glow whatever the camera.</p>
   <p class="lede"><code>bevy_lens_flare</code> simulates these effects from the geometry of the lens, using published methods. The glare follows Ritschel et al. (2009), which computes the glare pattern of the eye's pupil from its shape and spreads each pixel's light by it. The ghosts follow Lee and Eisemann (2013) and Hullin et al. (2011), which model the reflections between the glass elements of a real lens. Other engines use the same approach, for example Unreal Engine's convolution bloom. At default settings this implementation runs faster than Bevy's Bloom.</p>
   <div class="why">
     <div><figure><img src="why-apertures.jpg" alt="Four glare patterns: six thin spikes, six spikes from six blades, a soft eighteen-point star, and six spikes with fine streaks from dust"><div class="labs l4"><span>3 blades</span><span>6 blades</span><span>9 blades</span><span>6 blades, dust</span></div></figure><h3>Based on the camera</h3><p>The starburst comes from the shape of the aperture. The number of iris blades sets the number of spikes, and curved blades soften them. The f-number sets how large and how bright the pattern is. Dust and scratches on the front element add fine streaks and a faint haze.</p></div>
     <div><figure><img src="why-ghosts.jpg" alt="The showroom with ghosts boosted twenty times: purple six-sided ghosts in a line from the spotlights through the centre of the frame"><div class="labs"><span>Ghosts at 20 times their physical strength, so they are easy to see.</span></div></figure><h3>Ghosts</h3><p>Light that reflects back and forth between lens elements forms ghosts, which are dim copies of bright sources mirrored across the centre of the frame. The plugin traces these reflections through a model of a real lens, which you can swap for another or write yourself. Each ghost takes the shape of the aperture and the tint of the lens coatings.</p></div>
-    <div><figure><div class="g2"><div><img src="why-ctl-a.jpg" alt="Default settings: six-point stars"><span class="lab">6 blades, f/8</span></div><div><img src="why-ctl-b.jpg" alt="Four blades at f/16: long four-point stars"><span class="lab">4 blades, f/16</span></div><div><img src="why-ctl-c.jpg" alt="Intensity 4 with a strong halo: a bright haze"><span class="lab">Intensity 4, halo 0.5</span></div><div><img src="why-ctl-d.jpg" alt="Nine rounded blades with dust: soft stars with streaks"><span class="lab">9 rounded blades, dust</span></div></div></figure><h3>Artist control</h3><p>Each setting is a camera property that an artist can reason about, such as blade count, blade rotation and curvature, f-number, halo and dust. Glare brightness defaults to its physical value. Ghosts are off by default, and a <code>ghost_intensity</code> of 1.0 is physical. Both can be pushed further for a stylised look. Both can change every frame at no extra cost.</p></div>
+    <div><figure><div class="g2"><div><img src="why-ctl-a.jpg" alt="Six blades at f/8: six-point stars"><span class="lab">6 blades, f/8</span></div><div><img src="why-ctl-b.jpg" alt="Four blades at f/16: long four-point stars"><span class="lab">4 blades, f/16</span></div><div><img src="why-ctl-c.jpg" alt="Intensity 4 with a strong halo: a bright haze"><span class="lab">Intensity 4, halo 0.5</span></div><div><img src="why-ctl-d.jpg" alt="Nine rounded blades with dust: soft stars with streaks"><span class="lab">9 rounded blades, dust</span></div></div></figure><h3>Artist control</h3><p>Each setting is a camera property that an artist can reason about, such as blade count, blade rotation and curvature, f-number, halo and dust. Glare brightness defaults to its physical value. Ghosts are off by default, and a <code>ghost_intensity</code> of 1.0 is physical. Both can be pushed further for a stylised look. Both can change every frame at no extra cost.</p></div>
     <div><figure><div class="g2"><img src="why-occ-1.jpg" alt="The low sun between two pillars, with a starburst"><img src="why-occ-2.jpg" alt="A moment later the sun is behind a pillar and the starburst is gone"></div><div class="labs l2"><span>Sun between the pillars</span><span>Behind a pillar</span></div></figure><h3>Image-based</h3><p>Like Bloom, the effect works on the rendered image. Lamps, the sun, emissive materials and highlights on glossy paint all flare without any setup, and a light hidden behind an object stops flaring. The methods it implements are listed under <a href="#refs">References</a>.</p></div>
   </div>
 </div></section>
 
-<section class="band" id="compare"><div class="wrap">
+<section class="band alt" id="compare"><div class="wrap">
   <div class="split">
     <div>
       <h2>Comparison with Bloom</h2>
@@ -163,16 +163,53 @@ footer a{color:#fff}
       <p class="cap" id="cmpCap"></p>
     </div>
   </div>
+  <div class="split" style="margin-top:clamp(32px,5vw,64px)">
+    <div>
+      <h3>Bloom's look by FFT</h3>
+      <p>The effect can also reproduce Bloom itself, for a like-for-like comparison. Bloom keeps 85% of the image and replaces the other 15% with a blur, built by shrinking the image through a chain of ever smaller copies and blending them back up. The first copy is 512 pixels tall at any screen size, so the blur scales with the screen. Simulating that chain from Bevy's shaders gives its blur exactly. A sum of 14 Gaussians fits it within 2.4%, and <code>LensFlare::bevy_bloom()</code> uses that sum as its glare pattern. Most of the blur's light spreads wide, up to about half the screen.</p>
+      <p>Bloom also divides each small patch of the image by 1 + its brightness / 4 before blurring it, so everything much brighter than 4 makes about the same small glow, lamps and the sun included. <code>bevy_bloom()</code> does the same, with the <code>fireflies</code> setting below. It runs on the default 1024 grid. Bloom's narrowest blur is about 2.4 pixels wide at 1080p, and on smaller grids it shows as blocks. At 1080p the result usually takes 1.17 ms and at best 0.90, against Bloom's 1.75.</p>
+    </div>
+    <div>
+      <img src="bloom-match.jpg" alt="Bevy's Bloom and bevy_bloom() side by side in three scenes">
+      <p class="cap">Bevy's Bloom (left) and <code>bevy_bloom()</code> (right). The average difference is 0.3 in the first two scenes and 1.0 in the showroom, on a 0–255 scale. It is about the same at 4K.</p>
+    </div>
+  </div>
 </div></section>
 
-<section class="band alt" id="method"><div class="wrap">
+<section class="band" id="method"><div class="wrap">
   <h2>Method</h2>
   <p>Adding glare means placing a copy of the glare pattern at every pixel, scaled by that pixel's brightness, and adding them all up. This operation is called a convolution. Done pixel by pixel it would take billions of operations per frame. A fast Fourier transform (FFT) turns the image into a form in which the whole convolution becomes a single multiplication per pixel, and a second FFT turns the result back into an image. The plugin does this on a square grid smaller than the screen, 1024 by 1024 by default.</p>
-  <p>All of this runs on the GPU in one compute pass, followed by one full-screen pass that adds the glare to the image. The effect runs just before TAA. It can also run after TAA and motion blur, just before tonemapping, where Bevy's Bloom runs.</p>
+  <p>All of this runs on the GPU in one compute pass, followed by one full-screen pass that adds the glare to the image. The effect runs just before TAA, so TAA smooths the glare along with the rest of the image. The next section explains why.</p>
   <div class="pipe" id="pipe"></div>
-  <p style="margin-top:28px">Running after TAA, as Bloom does, means the glare is computed from the antialiased image, and it doesn't lag behind moving lights. TAA doesn't fully settle small, very bright lights, though. Its sub-pixel jitter catches a different share of each lamp every frame, and it trusts its history less next to such high-contrast pixels, so the lamp's brightness still wobbles by a few percent. The glare is proportional to the light that feeds it, so the whole starburst pulses with the lamp. Run before TAA, the glare is computed from the raw frame and then passes through TAA, which blends a smooth, spread-out image like glare over many frames. In a showroom shot, the glare over the black ceiling changed by 5.7% from frame to frame after TAA, and by 1.0% before it. Lamps twice as wide steadied it further, to 0.6%. Running after TAA also costs a little light. TAA compresses very bright values before blending each frame with the ones before it, which dims small bright lights while the camera moves: in a pan past the showroom's lamps, their glare was 10 to 25% weaker than with the effect before TAA. Running before TAA, the glare can trail a fast-moving light through TAA's history. The <code>after_taa</code> setting chooses.</p>
-  <p>Without TAA, specular highlights alias: single pixels glint and vanish from frame to frame. Spread by the glare, each glint becomes a glowing spot that flickers with it. The <code>fireflies</code> setting's <code>Clamp</code> option limits each pixel to the brightness of the brightest of its eight neighbours before the glare is computed. A lone glint drops to the level around it, and a light more than a pixel across keeps all of its glare. On a test floor that glints in single pixels, the image then flickers as much as with no flare at all, where without the clamp it flickered 28% more. The clamp works on a half-size copy of the image, which the glare is computed at anyway, and costs about 0.2 ms at 1080p. It is off by default.</p>
-  <p>A sun glint in a car's curved paint is the hardest case: a few pixels across, and thousands of times brighter than the paint around it. Over three seconds of the sunlit shot, the glare's frame-to-frame jitter averaged 3.4%, and reached 32%, with the effect after TAA. Before TAA it averaged 1.8% and reached 8%, and with the clamp as well, 1.0% and 5%. Turning TAA off removes the jitter, but leaves the paint's highlights aliasing: the car body flickered 64% more than with TAA. The sunlit shots in the video use TAA, the clamp, and the effect before TAA.</p>
+</div></section>
+
+<section class="band alt" id="steady"><div class="wrap">
+  <h2>Keeping the glare steady</h2>
+  <div class="split">
+    <div>
+      <p>Glare is proportional to the light that feeds it. When a bright light flickers by a few percent from frame to frame, its whole starburst pulses with it, and the pulse is far easier to see than the flicker of a few pixels.</p>
+      <h3>Before TAA</h3>
+      <p>TAA doesn't fully settle small, very bright lights. Its sub-pixel jitter catches a different share of each lamp every frame, and it trusts its history less next to such high-contrast pixels. Glare computed after TAA pulses with them. Run before TAA, the glare is computed from the raw frame and then passes through TAA, which averages a smooth, spread-out image like glare over many frames.</p>
+      <p>Running after TAA also costs light. TAA compresses very bright values before blending frames, which dims small bright lights while the camera moves: in a pan past the showroom's lamps, their glare was 10 to 25% weaker than with the effect before TAA. Running before TAA has one drawback: glare can trail behind a fast-moving light through TAA's history. The <code>after_taa</code> setting moves the effect after TAA, where Bloom runs.</p>
+      <h3>Fireflies</h3>
+      <p>Specular highlights alias: single pixels glint and vanish from frame to frame. The <code>fireflies</code> setting's <code>Clamp</code> option limits each pixel to the brightness of the brightest of its eight neighbours before the glare is computed. A lone glint drops to the level around it, and a light more than a pixel across keeps all of its glare. Without TAA, on a test floor that glints in single pixels, the clamp brings the flicker down to that of the image with no flare at all; without it, the image flickered 28% more. It works on a half-size copy of the image, which the glare is computed at anyway, and costs about 0.2 ms at 1080p. It is off by default.</p>
+    </div>
+    <div>
+      <div class="tw"><table>
+        <thead><tr><th>Scene and setup</th><th>Glare change per frame</th></tr></thead>
+        <tbody>
+          <tr><td>Showroom lamps, after TAA</td><td class="n">5.7%</td></tr>
+          <tr><td>Showroom lamps, before TAA</td><td class="n">1.0%</td></tr>
+          <tr><td>Showroom lamps twice as wide, before TAA</td><td class="n">0.6%</td></tr>
+          <tr><td>Sun glint in the paint, after TAA</td><td class="n">3.4%, up to 32%</td></tr>
+          <tr><td>Sun glint, before TAA</td><td class="n">1.8%, up to 8%</td></tr>
+          <tr><td>Sun glint, before TAA, with the clamp</td><td class="n">1.0%, up to 5%</td></tr>
+          <tr><td>Sun glint, no TAA, with the clamp</td><td class="n">1.4%, up to 5%</td></tr>
+        </tbody>
+      </table></div>
+      <p class="cap">How much the glare changes from one frame to the next, beyond the camera's own smooth motion, on average and at most. The showroom figure is measured over the black ceiling, where only glare lands. The sun glint is the hardest case: a few pixels across, and thousands of times brighter than the paint around it. Without TAA its glare is steady, but the paint's highlights alias, and the car body flickered 64% more than with TAA.</p>
+    </div>
+  </div>
 </div></section>
 
 <section class="band" id="optics"><div class="wrap">
@@ -256,11 +293,6 @@ footer a{color:#fff}
       <p>These are GPU times for the whole effect at 1920×1080 on a base MacBook Air with an M5 and its 10-core GPU. Each run renders 480 frames and reports the median of every 120. A value is the lowest of those medians, since higher ones come from other work on the machine. Every setting was run twice, and the pale part of each bar shows the difference between the two runs. At default settings the effect costs less than Bloom.</p>
       <div class="bars" id="bars"></div>
       <p class="cap">Bloom was timed in Bevy's <code>bloom_3d</code> example with the same timing code. Its cost does not depend on the scene. The lens flare was timed in the sun scene.</p>
-      <h3 style="margin-top:22px">Bloom's look, for comparison</h3>
-      <p>The effect can also reproduce Bloom itself, for a like-for-like comparison. Bloom keeps 85% of the image and replaces the other 15% with a blur, built by shrinking the image through a chain of ever smaller copies and blending them back up. The first copy is 512 pixels tall at any screen size, so the blur scales with the screen. Simulating that chain from Bevy's shaders gives its blur exactly. A sum of 14 Gaussians fits it within 2.4%, and <code>LensFlare::bevy_bloom()</code> uses that sum as its glare pattern. Most of the blur's light spreads wide, up to about half the screen.</p>
-      <p>Bloom also divides each small patch of the image by 1 + its brightness / 4 before blurring it, so everything much brighter than 4 makes about the same small glow, lamps and the sun included. <code>bevy_bloom()</code> does the same, with the <code>fireflies</code> setting below. It runs on the default 1024 grid. Bloom's narrowest blur is about 2.4 pixels wide at 1080p, and on smaller grids it shows as blocks. At 1080p the result usually takes 1.17 ms and at best 0.90, against Bloom's 1.75.</p>
-      <img src="bloom-match.jpg" alt="Bevy's Bloom and bevy_bloom() side by side in three scenes">
-      <p class="cap">Bevy's Bloom (left) and <code>bevy_bloom()</code> (right). The average difference is 0.3 in the first two scenes and 1.0 in the showroom, on a 0–255 scale. It is about the same at 4K.</p>
     </div>
     <div>
       <img src="grids.jpg" alt="The same point source at the 1024, 512 and 256 grids">
@@ -290,6 +322,7 @@ App::new()
       <h3>The example</h3>
       <p>The <code>lens_flare_eval</code> example has three scenes built on downloaded models, <code>studio</code>, <code>neon</code> and <code>arcade</code>. It also has three procedural test scenes, <code>sun</code>, <code>night</code> and <code>points</code>. The models are not in the repository.</p>
       <div class="code"><button type="button" data-copy="run1">Copy</button><pre><code id="run1">LF_PLAY=1 LF_SCENE=studio LF_ANIMATE=1 cargo run --release --example lens_flare_eval</code></pre></div>
+      <p>The video at the top was rendered with this example, offscreen at 1920×1080 and 60 fps, then scaled to 1280×720. Each shot names its lens. The showroom shots use SSR, SSAO, shadowed spotlights and TAA, and the sunlit shots also use the firefly clamp.</p>
       <p>The example also runs in the browser on WebGPU, with all of its settings in the page. The <a href="https://aevyrie.github.io/bevy_lens_flare/demo/?scene=studio">live demo</a> works in Chrome, Edge and Safari 26. It downloads about 60 MB, plus up to 100 MB for a scene's model. To serve it yourself, build it and run the server below. The <code>--lan</code> flag serves HTTPS with a self-signed certificate, which lets other machines on the network use WebGPU.</p>
       <div class="code"><button type="button" data-copy="run2">Copy</button><pre><code id="run2">tools/build-web.sh && tools/.venv/bin/python tools/serve-web.py 8790 target-web/site</code></pre></div>
     </div>
@@ -322,7 +355,7 @@ App::new()
 </div></section>
 
 <footer class="band"><div class="wrap">
-  <p>"FREE 1975 Porsche 911 (930) Turbo" by Lionsharp Studios, "HW 4 Cyberpunk Sci-fi Building" by Eh and "Medieval Arcade" by dark_igorek, all CC-BY 4.0 from Sketchfab. The video was rendered offscreen at 1920×1080 and 60 fps and scaled to 1280×720, with the 1024 grid and the effect before TAA. Each shot names its lens; apertures are at f/8, and f/16 for the sun glint. The showroom uses SSR, SSAO, shadowed spotlights and TAA, and the sunlit shots also the firefly clamp.</p>
+  <p>"FREE 1975 Porsche 911 (930) Turbo" by Lionsharp Studios, "HW 4 Cyberpunk Sci-fi Building" by Eh and "Medieval Arcade" by dark_igorek, all CC-BY 4.0 from Sketchfab.</p>
   <p style="margin:0"><a href="https://github.com/aevyrie/bevy_lens_flare">github.com/aevyrie/bevy_lens_flare</a></p>
 </div></footer>
 
@@ -330,7 +363,7 @@ App::new()
 {
 const scenes=[
   {id:'studio',name:'Showroom',cap:'A Porsche 911 under a light ceiling and eight shadowed spotlights at EV 14.9, with a 6-blade aperture and the 1024 grid. The stars come from the spotlights.'},
-  {id:'sun',name:'Sun behind pillars',cap:'A low sun just off centre, seen through Bevy's atmosphere at EV 14. This is a procedural test scene.'},
+  {id:'sun',name:'Sun behind pillars',cap:'A low sun just off centre, seen through Bevy\'s atmosphere at EV 14. This is a procedural test scene.'},
   {id:'night',name:'Night street',cap:'Sixteen street lamps at 200,000 nits, exposed for the dark street at EV 5. At physical strength the halo washes out the frame, as a real lens would when pointed at lamps this bright.'},
   {id:'points',name:'Point sources',cap:'Five emitters from 100,000 to 10,000,000 nits and a 400-nit card at EV 9.7. This scene is used for the accuracy check.'}
 ];
@@ -345,7 +378,7 @@ const acc=[['Point sources','3.3%','3.0%','0.999'],['Sun','3.2%','3.6%','0.999']
 const bars=[
   ['Lens flare, 1024','default, no ghosts',0.87,1.17,'me'],
   ['Bevy Bloom','NATURAL',1.75,1.76,'ref'],
-  ['Bloom's look by FFT','bevy_bloom(), 1024 grid',0.90,1.17,''],
+  ['Bloom\'s look by FFT','bevy_bloom(), 1024 grid',0.90,1.17,''],
   ['Lens flare, 512','no ghosts',0.50,0.80,''],
   ['Lens flare, 512','with ghosts',1.25,1.54,''],
   ['Lens flare, 1024','with ghosts',3.13,3.14,'']
@@ -354,8 +387,8 @@ const wins=[
   'Ghosts are drawn at a low resolution and then scaled up, instead of once per screen pixel. This cut the effect from 6.9 to 2.5 ms with the 512 grid. Even with ghosts at 30 times their normal brightness, the average change in the image was 0.014 on a 0–255 scale.',
   'Ghost blurs are computed on a half-size grid. They are blurry enough that the detail this loses cannot be seen, and it halves the cost of the compute pass.',
   'Steps that each read and wrote the whole grid were merged into the FFT passes, and the empty parts of the grid are skipped. The output is exactly the same.',
-  'The grid is stored column by column. The passes down the columns, which touch the whole grid, then read memory in order, and only the two small passes over the image's rows read across it. With the 1024 grid this took about a quarter off the time, with exactly the same output.',
-  'Two FFT stages are done at once in registers (radix-4), halving the trips through the GPU's shared memory. The inverse transform does each column of the grid together with its mirror image, whose values it needs anyway, so the image's frequencies and the glare pattern's are read once instead of twice. Together these took off another quarter.'
+  'The grid is stored column by column. The passes down the columns, which touch the whole grid, then read memory in order, and only the two small passes over the image\'s rows read across it. With the 1024 grid this took about a quarter off the time, with exactly the same output.',
+  'Two FFT stages are done at once in registers (radix-4), halving the trips through the GPU\'s shared memory. The inverse transform does each column of the grid together with its mirror image, whose values it needs anyway, so the image\'s frequencies and the glare pattern\'s are read once instead of twice. Together these took off another quarter.'
 ];
 const settings=[
   ['intensity','1.0','Glare strength. 1.0 matches a real lens at this f-number.'],
@@ -366,9 +399,9 @@ const settings=[
   ['lens','double-Gauss 50 mm','The lens design whose reflections produce the ghosts. Six presets, or your own list of surfaces.'],
   ['ghost_intensity','0.0','Ghost brightness. 1.0 matches the coated lens.'],
   ['resolution','1024','FFT grid size, 256, 512 or 1024.'],
-  ['glare','Lens','The lens's diffraction and halo, or Bloom: the blur of Bevy's Bloom.'],
+  ['glare','Lens','The lens\'s diffraction and halo, or Bloom: the blur of Bevy\'s Bloom.'],
   ['after_taa','false','Run before TAA, so TAA smooths the glare, or after it, as Bloom does.'],
-  ['fireflies','Off','Off; Clamp, which keeps single bright pixels from flaring when rendering without TAA; or Bloom, which dims all bright pixels as Bevy's Bloom does.']
+  ['fireflies','Off','Off; Clamp, which keeps single bright pixels from flaring when rendering without TAA; or Bloom, which dims all bright pixels as Bevy\'s Bloom does.']
 ];
 const lim=[
   ['Off-screen lights','Lights outside the view produce no glare or ghosts.'],
@@ -377,7 +410,7 @@ const lim=[
   ['Round lenses only','Lens designs are rotationally symmetric, so the horizontal streaks and oval ghosts of anamorphic lenses are not modelled.'],
   ['Veiling glare','Sources much brighter than the exposure wash out the frame through the halo, as they do with a real lens. Lowering the halo or intensity reduces it.'],
   ['Compute shaders','The effect needs compute shaders. It runs on WebGPU but not on WebGL2.'],
-  ['One GPU measured','All timings come from a base M5 MacBook Air, a fanless laptop. Bloom's many small passes may be relatively cheaper on discrete GPUs.']
+  ['One GPU measured','All timings come from a base M5 MacBook Air, a fanless laptop. Bloom\'s many small passes may be relatively cheaper on discrete GPUs.']
 ];
 const $=id=>document.getElementById(id);
 const max=Math.max(...bars.map(b=>b[3]));
