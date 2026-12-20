@@ -16,17 +16,19 @@
 //!   down and up, Shift faster, scroll to change speed. The web build is always interactive,
 //!   takes its scene from the page's `?scene=`, and takes its settings from the page's controls
 //!   through [`set_controls`].
-//! - Otherwise renders offscreen and saves `out/<tag>-fNNN.png` at the frames in `LF_SHOTS`
-//!   (comma separated, ranges like `60-90`), then exits. `LF_TAG` names the files.
+//! - Otherwise renders into a window of `LF_SIZE` (offscreen when headless or with `LF_HDR`) and
+//!   saves `out/<tag>-fNNN.png` at the frames in `LF_SHOTS` (comma separated, ranges like
+//!   `60-90`), then exits. `LF_TAG` names the files.
 //! - `LF_HDR=1`: saves the linear image before tonemapping as raw half floats
 //!   (`.hdr16`: width and height as little-endian u32, then RGBA f16 rows).
 //! - `LF_POINT_SCALE`: scales the point sources' brightness.
 //! - `LF_OFF=1`: no lens flare. `LF_BLOOM=1`: Bevy's `Bloom::NATURAL` instead.
-//! - `LF_HEADLESS=1`: no window. `LF_UNCAPPED=1`: no 60 fps cap, for timing: at the cap the GPU
-//!   idles between frames and lowers its clock, and the effect's times swing.
+//! - `LF_HEADLESS=1`: no window. `LF_UNCAPPED=1`: no 60 fps cap headless, and no vsync in a
+//!   window, for timing: at a cap the GPU idles between frames and lowers its clock, and the
+//!   effect's times swing.
 //! - `LF_INTENSITY`, `LF_BLADES`, `LF_GHOSTS` (ghost brightness), `LF_FNUMBER`, `LF_RES`,
 //!   `LF_STARBURST`, `LF_HALO`, `LF_ROUNDNESS`, `LF_DUST`: settings.
-//! - `LF_SIZE=WxH`: offscreen size, 1920x1080 by default. `LF_FOV`: vertical field of view in
+//! - `LF_SIZE=WxH`: the rendered size, 1920x1080 by default. `LF_FOV`: vertical field of view in
 //!   degrees, 40 by default.
 //! - `LF_LENS=triplet|tessar|wide|tele|eye`, `LF_UNCOATED=1`, `LF_APERTURE=pupil|reflector`,
 //!   `LF_GLARE=bloom` (Bevy's bloom by FFT), `LF_AFTER_TAA=0|1` (run before or after TAA),
@@ -243,12 +245,22 @@ fn main() {
                 ..default()
             });
     } else {
+        let mut window = Window {
+            title: format!("lens flare: {}", scene.name()),
+            resolution: bevy::window::WindowResolution::new(1600, 900),
+            ..default()
+        };
+        if !play {
+            // Captures and timings are at `LF_SIZE`, so one pixel per window pixel on a 2x display.
+            let (w, h) = frame_size();
+            window.resolution =
+                bevy::window::WindowResolution::new(w, h).with_scale_factor_override(1.0);
+            if flag("LF_UNCAPPED") {
+                window.present_mode = bevy::window::PresentMode::AutoNoVsync;
+            }
+        }
         plugins = plugins.set(WindowPlugin {
-            primary_window: Some(Window {
-                title: format!("lens flare: {}", scene.name()),
-                resolution: bevy::window::WindowResolution::new(1600, 900),
-                ..default()
-            }),
+            primary_window: Some(window),
             ..default()
         });
     }
@@ -614,9 +626,20 @@ fn lens_flare_from_env(scene: Scene) -> LensFlare {
     flare
 }
 
-/// The offscreen image and the frames to save.
+/// The image the camera renders into, or `None` for the window, and the frames to save.
 #[derive(Resource)]
-struct Offscreen(Handle<Image>, Vec<u32>);
+struct Capture(Option<Handle<Image>>, Vec<u32>);
+
+/// `LF_SIZE`, or 1920x1080.
+fn frame_size() -> (u32, u32) {
+    std::env::var("LF_SIZE")
+        .ok()
+        .and_then(|s| {
+            let (w, h) = s.split_once('x')?;
+            Some((w.parse().ok()?, h.parse().ok()?))
+        })
+        .unwrap_or((1920, 1080))
+}
 
 fn shot_list() -> Vec<u32> {
     let mut shots = Vec::new();
@@ -749,27 +772,25 @@ fn setup_camera(
         camera.insert(Fly::default());
         return;
     }
-    let (w, h) = std::env::var("LF_SIZE")
-        .ok()
-        .and_then(|s| {
-            let (w, h) = s.split_once('x')?;
-            Some((w.parse().ok()?, h.parse().ok()?))
-        })
-        .unwrap_or((1920u32, 1080u32));
-    let format = if hdr {
-        TextureFormat::Rgba16Float
-    } else {
-        TextureFormat::Rgba8UnormSrgb
-    };
-    let target = images.add(Image::new_target_texture(w, h, format, None));
     // Remove earlier captures, so a stale file can't count as this run's.
     let tag = std::env::var("LF_TAG").unwrap_or_else(|_| scene.name().into());
     let ext = if hdr { "hdr16" } else { "png" };
     for f in shot_list() {
         let _ = std::fs::remove_file(format!("out/{tag}-f{f:03}.{ext}"));
     }
-    camera.insert(RenderTarget::Image(target.clone().into()));
-    commands.insert_resource(Offscreen(target, shot_list()));
+    // The window's swapchain is 8-bit, so HDR captures render offscreen too.
+    let target = (flag("LF_HEADLESS") || hdr).then(|| {
+        let (w, h) = frame_size();
+        let format = if hdr {
+            TextureFormat::Rgba16Float
+        } else {
+            TextureFormat::Rgba8UnormSrgb
+        };
+        let target = images.add(Image::new_target_texture(w, h, format, None));
+        camera.insert(RenderTarget::Image(target.clone().into()));
+        target
+    });
+    commands.insert_resource(Capture(target, shot_list()));
 }
 
 /// A smooth fly camera: looking and moving ease toward the input rather than snapping.
@@ -2325,21 +2346,24 @@ fn studio_camera(t: f32) -> Transform {
 
 fn capture(
     mut commands: Commands,
-    offscreen: Option<Res<Offscreen>>,
+    capture: Option<Res<Capture>>,
     frame: Res<Frame>,
     scene: Res<Scene>,
     mut exit: MessageWriter<AppExit>,
 ) {
-    let Some(offscreen) = offscreen else { return };
+    let Some(capture) = capture else { return };
     let Some(f) = frame.scene_frame() else { return };
     let hdr = flag("LF_HDR");
     let ext = if hdr { "hdr16" } else { "png" };
     let tag = std::env::var("LF_TAG").unwrap_or_else(|_| scene.name().into());
     std::fs::create_dir_all("out").ok();
     let path_of = |f: u32| format!("out/{tag}-f{f:03}.{ext}");
-    if offscreen.1.contains(&f) {
+    if capture.1.contains(&f) {
         let path = path_of(f);
-        let mut screenshot = commands.spawn(Screenshot::image(offscreen.0.clone()));
+        let mut screenshot = commands.spawn(match &capture.0 {
+            Some(image) => Screenshot::image(image.clone()),
+            None => Screenshot::primary_window(),
+        });
         if hdr {
             screenshot.observe(move |captured: On<ScreenshotCaptured>| {
                 let image = &captured.image;
@@ -2356,8 +2380,8 @@ fn capture(
             screenshot.observe(save_to_disk(path));
         }
     }
-    let last = offscreen.1.iter().max().copied().unwrap_or(0);
-    let written = offscreen
+    let last = capture.1.iter().max().copied().unwrap_or(0);
+    let written = capture
         .1
         .iter()
         .all(|&f| std::path::Path::new(&path_of(f)).exists());
