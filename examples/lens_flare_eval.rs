@@ -13,7 +13,8 @@
 //! Building" by Eh.
 //!
 //! - `LF_PLAY=1`: interactive, in a window: drag with the left button to look, WASD to fly, Q E
-//!   down and up, Shift faster, scroll to change speed. The web build is always interactive,
+//!   down and up, Shift faster, scroll to change speed. In the showroom, drag to circle the car
+//!   and scroll to move in and out, inside the room. The web build is always interactive,
 //!   takes its scene from the page's `?scene=`, and takes its settings from the page's controls
 //!   through [`set_controls`].
 //! - Otherwise renders offscreen and saves `out/<tag>-fNNN.png` at the frames in `LF_SHOTS`
@@ -301,7 +302,7 @@ fn main() {
     );
     if play {
         app.add_plugins(bevy::diagnostic::FrameTimeDiagnosticsPlugin::default())
-            .add_systems(Update, (apply_controls, report_frame_time, fly));
+            .add_systems(Update, (apply_controls, report_frame_time, fly, orbit));
     } else {
         app.add_systems(Update, capture);
         #[cfg(not(target_arch = "wasm32"))]
@@ -743,9 +744,14 @@ fn setup_camera(
             ));
         }
     }
-    // Interactive (and always on the web): render to the window and fly.
+    // Interactive (and always on the web): render to the window. The showroom orbits the car;
+    // the other scenes fly.
     if cfg!(target_arch = "wasm32") || flag("LF_PLAY") {
-        camera.insert(Fly::default());
+        if *scene == Scene::Studio {
+            camera.insert(Orbit::default());
+        } else {
+            camera.insert(Fly::default());
+        }
         return;
     }
     let (w, h) = std::env::var("LF_SIZE")
@@ -842,6 +848,88 @@ fn fly(
         let accelerate = 1.0 - (-dt * 6.0).exp();
         fly.velocity = fly.velocity.lerp(wanted, accelerate);
         transform.translation += fly.velocity * dt;
+    }
+}
+
+/// The showroom's interactive camera: drag to circle the car, scroll to move in and out. It
+/// stays inside the room, clear of the walls, the floor and the lamps overhead.
+#[derive(Component, Default)]
+struct Orbit {
+    /// Yaw, pitch and distance, and the values they ease toward; `None` until read from the
+    /// transform.
+    view: Option<(Vec3, Vec3)>,
+}
+
+/// The point the showroom's camera circles: the middle of the car.
+const ORBIT_TARGET: Vec3 = Vec3::new(0.0, 0.7, 0.0);
+
+/// The room the showroom's camera stays in, a little inside the walls and below the lamps.
+fn orbit_bounds() -> (Vec3, Vec3) {
+    const MARGIN: f32 = 0.3;
+    (
+        Vec3::new(-ROOM_HALF.x + MARGIN, 0.25, -ROOM_HALF.y + MARGIN),
+        Vec3::new(ROOM_HALF.x - MARGIN, 2.8, ROOM_HALF.y - MARGIN),
+    )
+}
+
+/// The direction from the target to the camera at a yaw and pitch.
+fn orbit_direction(yaw: f32, pitch: f32) -> Vec3 {
+    Quat::from_euler(EulerRot::YXZ, yaw, -pitch, 0.0) * Vec3::Z
+}
+
+/// How far the camera can be from the target in `direction` before it meets a wall or the
+/// height of the lamps. The floor doesn't stop it: the camera slides along it instead, so it can
+/// sit low and far back, looking up past the car.
+fn orbit_reach(direction: Vec3) -> f32 {
+    let (min, max) = orbit_bounds();
+    let mut reach = f32::MAX;
+    for axis in 0..3 {
+        let d = direction[axis];
+        if d > 1e-4 {
+            reach = reach.min((max[axis] - ORBIT_TARGET[axis]) / d);
+        } else if d < -1e-4 && axis != 1 {
+            reach = reach.min((min[axis] - ORBIT_TARGET[axis]) / d);
+        }
+    }
+    reach
+}
+
+fn orbit(
+    time: Res<Time>,
+    buttons: Res<ButtonInput<MouseButton>>,
+    motion: Res<AccumulatedMouseMotion>,
+    scroll: Res<AccumulatedMouseScroll>,
+    mut cameras: Query<(&mut Transform, &mut Orbit)>,
+) {
+    // Close enough to fill the frame with the car, without entering it.
+    const NEAREST: f32 = 3.2;
+    let dt = time.delta_secs();
+    for (mut transform, mut orbit) in &mut cameras {
+        let (mut current, mut target) = orbit.view.unwrap_or_else(|| {
+            let offset = transform.translation - ORBIT_TARGET;
+            let distance = offset.length().max(NEAREST);
+            let direction = offset / offset.length().max(1e-4);
+            let view = Vec3::new(direction.x.atan2(direction.z), direction.y.asin(), distance);
+            (view, view)
+        });
+        if buttons.pressed(MouseButton::Left) {
+            target.x -= motion.delta.x * 0.005;
+            // From a little below the target, looking up past the car into the lamps, to well
+            // above it.
+            target.y = (target.y + motion.delta.y * 0.004).clamp(-0.3, 1.2);
+        }
+        target.z *= (-scroll.delta.y * 0.1).exp();
+        // As far as the room allows in this direction, so the far wall stops it.
+        let reach = orbit_reach(orbit_direction(target.x, target.y));
+        target.z = target.z.clamp(NEAREST.min(reach), reach);
+        // Ease toward the target: most of the way in about a tenth of a second.
+        current = current.lerp(target, 1.0 - (-dt * 18.0).exp());
+        orbit.view = Some((current, target));
+        let direction = orbit_direction(current.x, current.y);
+        let distance = current.z.min(orbit_reach(direction));
+        let mut position = ORBIT_TARGET + direction * distance;
+        position.y = position.y.max(orbit_bounds().0.y);
+        *transform = Transform::from_translation(position).looking_at(ORBIT_TARGET, Vec3::Y);
     }
 }
 

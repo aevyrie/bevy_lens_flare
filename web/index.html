@@ -58,6 +58,7 @@ const scenes=[['studio','Showroom'],['neon','Neon'],['sun','Sunlit colonnade'],[
 const params=new URLSearchParams(location.search);
 const current=params.get('scene')||'studio';
 if(!params.get('scene'))history.replaceState(null,'','?scene=studio');
+if(current==='studio')document.querySelector('.hint').textContent='Drag to circle the car, scroll to move in and out. Needs WebGPU.';
 document.getElementById('scenes').innerHTML=scenes.map(([id,name])=>`<a class="scene" href="?scene=${id}"${id===current?' aria-current="page"':''}>${name}</a>`).join(' ');
 // Each preset is a whole camera: a lens design and the aperture it comes with.
 // blades: fewer than 3 is round, 100 the human pupil, 101 a reflecting telescope's mirrors.
