@@ -145,8 +145,8 @@ pub struct LensFlare {
     /// to half of its width, and the rest keeps the glare from wrapping around the screen. Each
     /// grid cell covers a whole number of screen pixels: at 1080p, 2 x 2 with `2048`, 4 x 4 with
     /// `1024` and 8 x 8 with `512`, and twice as wide at 4K. Larger is sharper and slower. `2048`
-    /// needs 32 KiB of workgroup memory, more than WebGPU guarantees; on devices with less, such
-    /// as browsers, it runs at `1024`.
+    /// needs 32 KiB of workgroup memory, more than WebGPU guarantees; on devices with less, it
+    /// runs at `1024`.
     pub resolution: u32,
     /// What spreads the light: a lens's diffraction and scattering (the default), or the same
     /// blur as Bevy's `Bloom`, for comparing.
