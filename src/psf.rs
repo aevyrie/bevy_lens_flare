@@ -530,6 +530,42 @@ pub const BLOOM_GAUSSIANS: [(f32, f32); 14] = {
 /// The share of the image Bevy's `Bloom::NATURAL` replaces with its blur.
 pub const BLOOM_INTENSITY: f32 = 0.15;
 
+/// The variance, in grid texels squared, that the FFT path adds to any kernel: the box average
+/// into each cell (1/12), the kernel's own average over each texel (1/12), and the cubic B-spline
+/// that reads the result back (1/3).
+const GRID_VARIANCE: f32 = 0.5;
+
+/// The narrowest kernel left on the grid, as a variance in texels squared.
+const MIN_GRID_VARIANCE: f32 = 0.1;
+
+/// [`BLOOM_GAUSSIANS`] divided between the grid and a blur at screen resolution, for an image
+/// region `texels_per_height` grid texels tall.
+pub struct BloomSplit {
+    /// The Gaussians wide enough for the grid, each narrowed by the grid's own blur so that it
+    /// comes out at its fitted width. Their weights sum to `1 - core.1`.
+    pub grid: Vec<(f32, f32)>,
+    /// The Gaussians too narrow for the grid, merged into one `(sigma, weight)` with their total
+    /// weight and their weighted variance. `sigma` is a fraction of the image's height.
+    pub core: Option<(f32, f32)>,
+}
+
+pub fn split_bloom(texels_per_height: f32) -> BloomSplit {
+    let texel_variance = 1.0 / (texels_per_height * texels_per_height);
+    let mut grid = Vec::new();
+    let (mut core_weight, mut core_moment) = (0.0, 0.0);
+    for &(sigma, weight) in &BLOOM_GAUSSIANS {
+        let variance = sigma * sigma;
+        if variance >= (GRID_VARIANCE + MIN_GRID_VARIANCE) * texel_variance {
+            grid.push(((variance - GRID_VARIANCE * texel_variance).sqrt(), weight));
+        } else {
+            core_weight += weight;
+            core_moment += weight * variance;
+        }
+    }
+    let core = (core_weight > 0.0).then(|| ((core_moment / core_weight).sqrt(), core_weight));
+    BloomSplit { grid, core }
+}
+
 /// A kernel for an `n` by `n` grid from a sum of Gaussians `(sigma, weight)` whose
 /// sigmas are fractions of the image's height: `texels_per_height` is the image region's height
 /// in grid texels. Each Gaussian is averaged over each texel and normalized on the grid, so ones

@@ -21,9 +21,12 @@
 // 5. `ghosts` (fragment): every ghost is drawn into a texture twice the size of the image
 //    region, far smaller than the screen. Each ghost reads the blurs, which are no sharper than
 //    that, so drawing them at full resolution costs several times more for no detail.
-// 6. `composite` (fragment): the full resolution image keeps `1 - intensity` of its light and
-//    gets the glare and the ghosts added. `intensity` here is the glare's share of the light,
-//    set from the lens's diffraction.
+// 6. With Bevy bloom's glare, `core_shrink` shrinks the image to about 512 pixels tall, the size
+//    of the first mip of Bevy's bloom, and `core_across` and `core_down` blur it with the part of
+//    the glare too narrow for the grid's cells.
+// 7. `composite` (fragment): the full resolution image keeps `1 - intensity` of its light and
+//    gets the glare, the core blur and the ghosts added. `intensity` here is the glare's share of
+//    the light, set from the lens's diffraction.
 //
 // The grids are stored column by column: element (x, y) is at `x * size + y`. The passes over
 // every column then read and write memory in order, and only the passes over the image region's
@@ -71,6 +74,12 @@ struct Params {
     // 1 when `shrink_columns` has already averaged each column down the cells' height: `source`
     // is then the screen's width and the region's height, and `downsample` only averages rows.
     rows_shrunk: u32,
+    // The share of the glare in the core blur (`core_across`, `core_down`), or 0 without one.
+    core_weight: f32,
+    // The core blur's sigma, in texels of the core textures.
+    core_sigma: f32,
+    // How many pixels of `source` each core texel covers along each axis.
+    core_scale: u32,
     ghosts: array<Ghost, MAX_GHOSTS>,
 }
 
@@ -263,6 +272,74 @@ fn shrink_columns(@builtin(global_invocation_id) id: vec3<u32>) {
         total += width;
     }
     textureStore(output, id.xy, vec4(color / total, 0.0));
+}
+
+// The weight of the core blur's tap `i` texels from the centre, not yet normalized.
+@if(COMPUTE)
+fn core_tap_weight(i: i32) -> f32 {
+    let x = f32(i);
+    return exp(-x * x / (2.0 * params.core_sigma * params.core_sigma));
+}
+
+// The image shrunk by `core_scale` along each axis for the core blur, each texel the average of
+// its block of pixels from bilinear taps two pixels apart.
+@if(COMPUTE)
+@compute @workgroup_size(8, 8, 1)
+fn core_shrink(@builtin(global_invocation_id) id: vec3<u32>) {
+    if any(id.xy >= textureDimensions(output)) {
+        return;
+    }
+    let pixels = vec2<f32>(textureDimensions(source));
+    let cell = f32(params.core_scale);
+    let origin = vec2<f32>(id.xy) * cell;
+    let taps = u32(ceil(cell * 0.5 - 0.01));
+    var color = vec3(0.0);
+    var total = 0.0;
+    for (var j = 0u; j < taps; j++) {
+        for (var i = 0u; i < taps; i++) {
+            let start = 2.0 * vec2(f32(i), f32(j));
+            let width = min(vec2(2.0), cell - start);
+            var tap = textureSampleLevel(source, linear_sampler, (origin + start + width * 0.5) / pixels, 0.0).rgb;
+            if params.compress == 2u {
+                tap = bloom_compress(tap);
+            }
+            let weight = width.x * width.y;
+            color += tap * weight;
+            total += weight;
+        }
+    }
+    textureStore(output, id.xy, vec4(color / total, 1.0));
+}
+
+// The core blur along one axis of `source`, which is the size of `output`.
+@if(COMPUTE)
+fn core_blur(texel: vec2<i32>, axis: vec2<i32>) -> vec4<f32> {
+    let last = vec2<i32>(textureDimensions(source)) - 1;
+    let radius = min(i32(ceil(3.0 * params.core_sigma)), 16);
+    var color = vec3(0.0);
+    var total = 0.0;
+    for (var i = -radius; i <= radius; i++) {
+        let weight = core_tap_weight(i);
+        color += textureLoad(source, clamp(texel + axis * i, vec2(0), last), 0).rgb * weight;
+        total += weight;
+    }
+    return vec4(color / total, 1.0);
+}
+
+@if(COMPUTE)
+@compute @workgroup_size(8, 8, 1)
+fn core_across(@builtin(global_invocation_id) id: vec3<u32>) {
+    if all(id.xy < textureDimensions(output)) {
+        textureStore(output, id.xy, core_blur(vec2<i32>(id.xy), vec2(1, 0)));
+    }
+}
+
+@if(COMPUTE)
+@compute @workgroup_size(8, 8, 1)
+fn core_down(@builtin(global_invocation_id) id: vec3<u32>) {
+    if all(id.xy < textureDimensions(output)) {
+        textureStore(output, id.xy, core_blur(vec2<i32>(id.xy), vec2(0, 1)));
+    }
 }
 
 // The image averaged over grid texel `texel` of the image region, from bilinear taps. After
@@ -525,6 +602,9 @@ fn fft_rows_inverse_blur(@builtin(workgroup_id) group: vec3<u32>, @builtin(local
 // The ghosts, at twice the size of the image region. Not read by `ghosts`, which draws into it.
 @if(COMPOSITE)
 @group(0) @binding(6) var ghost_texture: texture_2d<f32>;
+// The glare too narrow for the grid, shrunk (see `core_shrink`).
+@if(COMPOSITE)
+@group(0) @binding(7) var core_texture: texture_2d<f32>;
 
 // Reads the blurred image at `uv` (0 to 1 across the image), which may be outside the image:
 // the grid's border holds the light the blur spread past the image's edges.
@@ -595,7 +675,10 @@ fn sample_cubic(texture: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
 fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
     let uv = in.uv;
     let original = textureSampleLevel(source, linear_sampler, uv, 0.0);
-    let glare = sample_cubic(glare_texture, uv).rgb;
+    var glare = sample_cubic(glare_texture, uv).rgb;
+    if params.core_weight > 0.0 {
+        glare += params.core_weight * textureSampleLevel(core_texture, linear_sampler, uv, 0.0).rgb;
+    }
     var color = original.rgb * (1.0 - params.intensity) + glare * params.intensity;
     if params.bin_count > 0u {
         color += textureSampleLevel(ghost_texture, linear_sampler, uv, 0.0).rgb;

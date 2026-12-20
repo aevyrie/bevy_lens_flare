@@ -208,9 +208,7 @@ impl Default for LensFlare {
 
 impl LensFlare {
     /// Bevy's `Bloom::NATURAL`, done by FFT: the same blur and the same dimming of bright pixels.
-    /// No ghosts. On the 512 grid, where it costs about half as much as Bloom at 1080p and two
-    /// thirds at 4K. Its glow around small lights is slightly softer than Bloom's, which the 1024
-    /// grid matches more closely.
+    /// No ghosts. On the 512 grid, where it costs about two thirds as much as Bloom at 4K.
     pub fn bevy_bloom() -> Self {
         Self {
             glare: Glare::Bloom,
@@ -408,6 +406,12 @@ struct Params {
     compress: u32,
     /// 1 when `shrink_columns` runs first (see [`shrunk_columns_size`]).
     rows_shrunk: u32,
+    /// The share of the glare in the core blur, or 0 without one.
+    core_weight: f32,
+    /// The core blur's sigma, in texels of the core textures.
+    core_sigma: f32,
+    /// How many pixels of the shrink source each core texel covers along each axis.
+    core_scale: u32,
     ghosts: [GpuGhost; MAX_GHOSTS],
 }
 
@@ -435,6 +439,9 @@ struct ViewKernels {
     bin_count: u32,
     /// Ghosts, with their blur radius as an index into the radii.
     ghosts: Vec<GpuGhost>,
+    /// The part of the glare too narrow for the grid, blurred at half the screen's resolution
+    /// instead: `(sigma as a fraction of the image's height, weight)`.
+    core: Option<(f32, f32)>,
     /// The grid the forward FFT runs on, which then holds the image's spectrum.
     spectrum: Buffer,
     /// The grid for each inverse FFT.
@@ -458,6 +465,22 @@ pub struct LensFlareTextures {
     clamped: Option<CachedTexture>,
     /// The image averaged down each cell's height, for large cells (see [`shrunk_columns_size`]).
     rows: Option<CachedTexture>,
+    core: Option<CoreTextures>,
+}
+
+/// The core blur's two textures, each the shrink source made `scale` times smaller. The shrink
+/// writes `blurred`, the blur across reads it into `across`, and the blur down reads that back
+/// into `blurred`.
+struct CoreTextures {
+    blurred: CachedTexture,
+    across: CachedTexture,
+    scale: u32,
+}
+
+/// How many times smaller than the shrink source the core blur runs: about 512 pixels tall, the
+/// height of the first mip of Bevy's bloom, which sets how sharp its glow can be.
+fn core_scale(source: UVec2) -> u32 {
+    ((source.y as f32 / 512.0).round() as u32).max(1)
 }
 
 /// The size of the image the shrink reads: the view, or half of it with fireflies clamped.
@@ -566,10 +589,17 @@ fn prepare_kernels(
         }
 
         let start = bevy::platform::time::Instant::now();
-        let kernels = match settings.glare {
-            Glare::Lens => psf::glare_kernel(&glare_settings(settings, region, mask), n as usize),
+        let (kernels, core) = match settings.glare {
+            Glare::Lens => (
+                psf::glare_kernel(&glare_settings(settings, region, mask), n as usize),
+                None,
+            ),
             Glare::Bloom => {
-                psf::gaussian_kernel(&psf::BLOOM_GAUSSIANS, region.y as f32, n as usize)
+                let split = psf::split_bloom(region.y as f32);
+                (
+                    psf::gaussian_kernel(&split.grid, region.y as f32, n as usize),
+                    split.core,
+                )
             }
         };
         let ghosts = ghost_setup.ghosts();
@@ -615,6 +645,7 @@ fn prepare_kernels(
                     .collect(),
                 bin_count: ghosts.radii.len() as u32,
                 ghosts: ghosts.ghosts,
+                core,
                 spectrum,
                 scratch,
             },
@@ -671,12 +702,25 @@ fn prepare_textures(
                 1,
             )
         });
-        let source = shrink_source_size(UVec2::new(view.viewport.z, view.viewport.w), extracted.settings.fireflies);
+        let source = shrink_source_size(
+            UVec2::new(view.viewport.z, view.viewport.w),
+            extracted.settings.fireflies,
+        );
         let rows = shrunk_columns_size(region, source)
             .map(|size| texture("lens_flare_rows", size.x, size.y, 1));
+        let core = kernels.core.map(|_| {
+            let scale = core_scale(source);
+            let (width, height) = (source.x.div_ceil(scale), source.y.div_ceil(scale));
+            CoreTextures {
+                blurred: texture("lens_flare_core", width, height, 1),
+                across: texture("lens_flare_core_across", width, height, 1),
+                scale,
+            }
+        });
         commands.entity(entity).insert(LensFlareTextures {
             clamped,
             rows,
+            core,
             glare: texture("lens_flare_glare", region.x, region.y, 1),
             blurs: texture("lens_flare_blurs", half, half, blur_layers),
             // At the image region's size: the ghosts come from blurs at half that, so drawing them
@@ -717,6 +761,9 @@ struct ComputePipelines {
     rows_inverse_blur: CachedComputePipelineId,
     clamp_fireflies: CachedComputePipelineId,
     shrink_columns: CachedComputePipelineId,
+    core_shrink: CachedComputePipelineId,
+    core_across: CachedComputePipelineId,
+    core_down: CachedComputePipelineId,
 }
 
 fn init_pipeline(
@@ -759,6 +806,7 @@ fn init_pipeline(
                 texture_2d(TextureSampleType::Float { filterable: true }),
                 texture_2d_array(TextureSampleType::Float { filterable: true }),
                 sampler(SamplerBindingType::Filtering),
+                texture_2d(TextureSampleType::Float { filterable: true }),
                 texture_2d(TextureSampleType::Float { filterable: true }),
             ),
         ),
@@ -836,6 +884,9 @@ fn prepare_pipelines(
             rows_inverse_blur: queue("fft_rows_inverse_blur", true),
             clamp_fireflies: queue("clamp_fireflies", true),
             shrink_columns: queue("shrink_columns", true),
+            core_shrink: queue("core_shrink", true),
+            core_across: queue("core_across", true),
+            core_down: queue("core_down", true),
         };
         pipeline.compute.push((n, pipelines));
     }
@@ -916,6 +967,9 @@ pub fn lens_flare<const AFTER_TAA: bool>(
         Some(rows_inverse_blur),
         Some(clamp_fireflies),
         Some(shrink_columns),
+        Some(core_shrink),
+        Some(core_across),
+        Some(core_down),
         Some(composite),
         Some(ghosts),
     ) = (
@@ -929,6 +983,9 @@ pub fn lens_flare<const AFTER_TAA: bool>(
         get(ids.rows_inverse_blur),
         get(ids.clamp_fireflies),
         get(ids.shrink_columns),
+        get(ids.core_shrink),
+        get(ids.core_across),
+        get(ids.core_down),
         pipeline
             .composite
             .iter()
@@ -963,6 +1020,14 @@ pub fn lens_flare<const AFTER_TAA: bool>(
         rows_shrunk: textures.rows.is_some() as u32,
         ..default()
     };
+    if let (Some((sigma, weight)), Some(core)) = (kernels.core, &textures.core) {
+        // In core texels: the shrink and the bilinear read back add 1/12 and 1/6 of a texel
+        // squared to the blur's variance.
+        let texels = sigma * core.blurred.texture.height() as f32;
+        params.core_weight = weight;
+        params.core_sigma = (texels * texels - 0.25).max(0.0).sqrt();
+        params.core_scale = core.scale;
+    }
     for (slot, ghost) in params.ghosts.iter_mut().zip(&kernels.ghosts) {
         *slot = GpuGhost {
             gain: ghost.gain * settings.ghost_intensity.max(0.0),
@@ -1050,6 +1115,20 @@ pub fn lens_flare<const AFTER_TAA: bool>(
             texture.texture.size(),
         )
     });
+    // The core blur's passes, each a source and an output: the shrink, across, then down.
+    let core = textures.core.as_ref().map(|core| {
+        let reading = |source| {
+            compute_group_from(source, &kernels.spectrum, &kernels.scratch, &kernels.glare)
+        };
+        (
+            [
+                (reading(shrink_source), output(&core.blurred, 0)),
+                (reading(&core.blurred.default_view), output(&core.across, 0)),
+                (reading(&core.across.default_view), output(&core.blurred, 0)),
+            ],
+            core.blurred.texture.size(),
+        )
+    });
     let forward = compute_group_from(
         match &textures.rows {
             Some(texture) => &texture.default_view,
@@ -1074,6 +1153,11 @@ pub fn lens_flare<const AFTER_TAA: bool>(
         dimension: Some(TextureViewDimension::D2Array),
         ..default()
     });
+    // Without a core blur, the glare is bound in the core's place and never read.
+    let core_view = match &textures.core {
+        Some(core) => &core.blurred.default_view,
+        None => &textures.glare.default_view,
+    };
     // The ghosts pass draws into the ghost texture, so it binds the glare in its place.
     let composite_group = |label, ghosts| {
         render_device.create_bind_group(
@@ -1087,6 +1171,7 @@ pub fn lens_flare<const AFTER_TAA: bool>(
                 &blurs_view,
                 &pipeline.repeat_sampler,
                 ghosts,
+                core_view,
             )),
         )
     };
@@ -1128,6 +1213,16 @@ pub fn lens_flare<const AFTER_TAA: bool>(
                 pass.set_bind_group(1, output, &[]);
                 pass.set_pipeline(clamp_fireflies);
                 pass.dispatch_workgroups(size.width.div_ceil(32), size.height.div_ceil(32), 1);
+            }
+            if let Some((passes, size)) = &core {
+                for ((group, output), pipeline) in
+                    passes.iter().zip([core_shrink, core_across, core_down])
+                {
+                    pass.set_bind_group(0, group, &[]);
+                    pass.set_bind_group(1, output, &[]);
+                    pass.set_pipeline(pipeline);
+                    pass.dispatch_workgroups(size.width.div_ceil(8), size.height.div_ceil(8), 1);
+                }
             }
             if let Some((group, output, size)) = &rows {
                 pass.set_bind_group(0, group, &[]);
