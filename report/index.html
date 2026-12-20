@@ -323,7 +323,7 @@ App::new()
     })
     .run();</code></pre></div>
       <h3>The example</h3>
-      <p>The <code>lens_flare_eval</code> example has three scenes built on downloaded models, <code>studio</code>, <code>neon</code> and <code>arcade</code>. It also has three procedural test scenes, <code>sun</code>, <code>night</code> and <code>points</code>. The models are not in the repository.</p>
+      <p>The <code>lens_flare_eval</code> example has two scenes built on downloaded models, <code>studio</code> and <code>neon</code>. It also has three procedural test scenes, <code>sun</code>, <code>night</code> and <code>points</code>. The models are not in the repository.</p>
       <div class="code"><button type="button" data-copy="run1">Copy</button><pre><code id="run1">LF_PLAY=1 LF_SCENE=studio LF_ANIMATE=1 cargo run --release --example lens_flare_eval</code></pre></div>
       <p>The video at the top was rendered with this example, offscreen at 1920×1080 and 60 fps, then scaled to 1280×720. Each shot names its lens. The showroom shots use SSR, SSAO, shadowed spotlights and TAA, and the sunlit shots also use the firefly clamp.</p>
       <p>The example also runs in the browser on WebGPU, with all of its settings in the page. The <a href="https://aevyrie.github.io/bevy_lens_flare/demo/?scene=studio">live demo</a> works in Chrome, Edge and Safari 26. It downloads about 60 MB, plus up to 100 MB for a scene's model. To serve it yourself, build it and run the server below. The <code>--lan</code> flag serves HTTPS with a self-signed certificate, which lets other machines on the network use WebGPU.</p>
@@ -361,7 +361,7 @@ App::new()
 </div></section>
 
 <footer class="band"><div class="wrap">
-  <p>"FREE 1975 Porsche 911 (930) Turbo" by Lionsharp Studios, "HW 4 Cyberpunk Sci-fi Building" by Eh and "Medieval Arcade" by dark_igorek, all CC-BY 4.0 from Sketchfab.</p>
+  <p>"FREE 1975 Porsche 911 (930) Turbo" by Lionsharp Studios and "HW 4 Cyberpunk Sci-fi Building" by Eh, both CC-BY 4.0 from Sketchfab.</p>
   <p style="margin:0"><a href="https://github.com/aevyrie/bevy_lens_flare">github.com/aevyrie/bevy_lens_flare</a></p>
 </div></footer>
 

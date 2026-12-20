@@ -8,7 +8,7 @@ cd "$(dirname "$0")/.."
 stage=target-web/demo
 rm -rf "$stage" && mkdir -p "$stage/assets/scenes"
 cp -R target-web/site/index.html target-web/site/lens_flare_eval.js target-web/site/lens_flare_eval_bg.wasm target-web/site/snippets "$stage/"
-for m in free_1975_porsche_911_930_turbo hw_4_cyberpunk_sci-fi_building medieval_arcade; do
+for m in free_1975_porsche_911_930_turbo hw_4_cyberpunk_sci-fi_building; do
     cp "assets/scenes/$m.glb" "$stage/assets/scenes/"
 done
 tar -czf target-web/demo-site.tar.gz -C "$stage" .

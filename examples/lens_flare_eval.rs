@@ -4,13 +4,13 @@
 //! `sun` (a low sun through an earth atmosphere, behind pillars), `night` (a street of lamps),
 //! `studio` (a Porsche 911 in a showroom, under a rig of visible spotlights; `LF_CAR=bmw` for a
 //! BMW M3; `LF_ANIMATE=1` plays a
-//! sequence of camera shots, some looking up into the lamps), `neon` (a neon-signed building at night), `arcade` (a tavern lit by fire and lamps).
+//! sequence of camera shots, some looking up into the lamps), `neon` (a neon-signed building at night).
 //! `LF_ANIMATE=1` moves the point sources, or moves the camera.
 //!
 //! The downloaded scenes are under `assets/scenes/` (not in the repository), from Sketchfab, all
 //! CC-BY 4.0: "FREE 1975 Porsche 911 (930) Turbo" by Lionsharp Studios, "[FREE] BMW M3 E30" by
 //! Martin Trafas, "HW 4 Cyberpunk Sci-fi
-//! Building" by Eh, "Medieval Arcade" by dark_igorek.
+//! Building" by Eh.
 //!
 //! - `LF_PLAY=1`: interactive, in a window: drag with the left button to look, WASD to fly, Q E
 //!   down and up, Shift faster, scroll to change speed. The web build is always interactive,
@@ -70,7 +70,6 @@ enum Scene {
     Night,
     Studio,
     Neon,
-    Arcade,
 }
 
 impl Scene {
@@ -80,7 +79,6 @@ impl Scene {
             "night" => Scene::Night,
             "studio" => Scene::Studio,
             "neon" => Scene::Neon,
-            "arcade" => Scene::Arcade,
 
             _ => Scene::Sun,
         }
@@ -92,7 +90,6 @@ impl Scene {
             Scene::Night => "night",
             Scene::Studio => "studio",
             Scene::Neon => "neon",
-            Scene::Arcade => "arcade",
         }
     }
 }
@@ -299,7 +296,6 @@ fn main() {
             // The glint camera, when set, overrides the scene's own camera move.
             (animate, glint_camera).chain(),
             scale_emissive,
-            window_casts_no_shadow,
             polish_car,
         ),
     );
@@ -693,7 +689,7 @@ fn setup_camera(
                 AtmosphereEnvironmentMapLight::default(),
             ));
         }
-        Scene::Neon | Scene::Arcade => {
+        Scene::Neon => {
             let model = model_scene(*scene);
             camera.insert((
                 model_camera(&model, 0.0),
@@ -1036,11 +1032,10 @@ fn setup_scene(
             spawn_showroom_room(&mut commands, &mut meshes, &mut materials);
             spawn_showroom_panels(&mut commands, &mut meshes, &mut materials);
         }
-        Scene::Neon | Scene::Arcade => {
+        Scene::Neon => {
             let model = model_scene(*scene);
             commands.insert_resource(GlobalAmbientLight {
-                // `LF_AMBIENT=cd/m²` overrides it.
-                brightness: env::<f32>("LF_AMBIENT").unwrap_or(model.ambient),
+                brightness: model.ambient,
                 ..default()
             });
             commands.insert_resource(EmissiveScale(model.emissive));
@@ -1049,9 +1044,6 @@ fn setup_scene(
                 Transform::from_scale(Vec3::splat(model.scale)),
                 Loading,
             ));
-            if *scene == Scene::Arcade {
-                spawn_arcade_lights(&mut commands);
-            }
         }
         Scene::Night => {
             // `LF_SPARKLE=1`: glossy metal with a random normal in every texel and no mipmaps, so
@@ -1165,7 +1157,7 @@ fn animate(
                 *transform = studio_camera(t);
             }
         }
-        Scene::Neon | Scene::Arcade => {
+        Scene::Neon => {
             let model = model_scene(*scene);
             for mut transform in &mut cameras {
                 *transform = model_camera(&model, t);
@@ -1531,69 +1523,19 @@ struct ModelScene {
     period: f32,
 }
 
-fn model_scene(scene: Scene) -> ModelScene {
-    match scene {
-        // A neon-signed building at night.
-        Scene::Neon => ModelScene {
-            path: "scenes/hw_4_cyberpunk_sci-fi_building.glb",
-            scale: 1.0,
-            ambient: 5.0,
-            ev100: 4.0,
-            emissive: 3000.0,
-            from: (Vec3::new(-6.0, 4.0, 12.0), Vec3::new(0.0, 4.5, 0.0)),
-            to: (Vec3::new(6.0, 4.0, 12.0), Vec3::new(0.0, 4.5, 0.0)),
-            period: 16.0,
-        },
-        // A tavern arcade lit by its fire, lamps and stained glass.
-        _ => ModelScene {
-            path: "scenes/medieval_arcade.glb",
-            scale: 1.0,
-            // Stands in for the sunlight the room would scatter: the renderer doesn't bounce it.
-            ambient: 40.0,
-            ev100: 7.0,
-            emissive: 2000.0,
-            from: (Vec3::new(4.0, 2.5, 6.0), Vec3::new(-1.0, 1.5, 0.0)),
-            to: (Vec3::new(-1.0, 2.5, 7.0), Vec3::new(-2.0, 1.5, 0.0)),
-            period: 16.0,
-        },
+/// The scene's model: only `neon` has one.
+fn model_scene(_scene: Scene) -> ModelScene {
+    // A neon-signed building at night.
+    ModelScene {
+        path: "scenes/hw_4_cyberpunk_sci-fi_building.glb",
+        scale: 1.0,
+        ambient: 5.0,
+        ev100: 4.0,
+        emissive: 3000.0,
+        from: (Vec3::new(-6.0, 4.0, 12.0), Vec3::new(0.0, 4.5, 0.0)),
+        to: (Vec3::new(6.0, 4.0, 12.0), Vec3::new(0.0, 4.5, 0.0)),
+        period: 16.0,
     }
-}
-
-/// The arcade model has no lights: its flames and window only glow. A light at each flame, the
-/// chandelier's brightest, and the sun shining in through the window.
-fn spawn_arcade_lights(commands: &mut Commands) {
-    let flame = Color::srgb(1.0, 0.62, 0.3);
-    // `LF_FLAME=x` and `LF_SUN=lux` set the flames' and the sun's strength.
-    let flames = env::<f32>("LF_FLAME").unwrap_or(1.0);
-    for (position, lumens) in [
-        (Vec3::new(-0.68, 1.5, 3.4), 1.2e3),
-        (Vec3::new(-4.06, 1.5, 1.94), 1.2e3),
-        (Vec3::new(-1.96, 4.7, 0.73), 4.0e3),
-    ] {
-        commands.spawn((
-            PointLight {
-                color: flame,
-                intensity: lumens * flames,
-                range: 30.0,
-                radius: 0.08,
-                // Each point light's shadow is six views a frame, too many for the web demo at
-                // 60 fps; the dim flames' shadows show little next to the sun's.
-                ..default()
-            },
-            Transform::from_translation(position),
-        ));
-    }
-    // Sunlight through the window: only the window lets it in, so its frame shapes the patches
-    // it throws, far brighter than the flames. A third of full sun.
-    commands.spawn((
-        DirectionalLight {
-            color: Color::srgb(1.0, 0.93, 0.82),
-            illuminance: env::<f32>("LF_SUN").unwrap_or(3.0e4),
-            shadow_maps_enabled: true,
-            ..default()
-        },
-        Transform::default().looking_to(Vec3::new(-0.25, -0.75, 1.0), Vec3::Y),
-    ));
 }
 
 /// The luminance of a showroom spotlight's lens as seen, in cd/m²: the LED's, seen through the
@@ -1905,30 +1847,6 @@ fn paint_car(paint: &mut StandardMaterial, metallic: bool) {
         paint.metallic = 0.0;
         // The gloss is the clear coat's; the pigment under it adds little of its own.
         paint.reflectance = 0.1;
-    }
-}
-
-/// The arcade's window is an opaque glowing plane: it casts no shadow, so the sun shines through.
-/// Its glow is raised to a sunlit view's, four times the model's; `LF_WINDOW=x` sets that.
-fn window_casts_no_shadow(
-    mut commands: Commands,
-    names: Query<
-        (
-            Entity,
-            &bevy::gltf::GltfMaterialName,
-            &MeshMaterial3d<StandardMaterial>,
-        ),
-        Added<bevy::gltf::GltfMaterialName>,
-    >,
-    mut materials: ResMut<Assets<StandardMaterial>>,
-) {
-    for (entity, name, material) in &names {
-        if name.0 == "room_window_mat" {
-            commands.entity(entity).insert(bevy::light::NotShadowCaster);
-            if let Some(mut material) = materials.get_mut(&material.0) {
-                material.emissive = material.emissive * env::<f32>("LF_WINDOW").unwrap_or(4.0);
-            }
-        }
     }
 }
 
