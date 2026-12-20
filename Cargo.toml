@@ -35,3 +35,13 @@ required-features = ["timing"]
 
 [profile.release]
 debug = "line-tables-only"
+
+# The web demo's build: smaller download, at some CPU speed. Its frame time is set by the GPU.
+# Not stripped here: wasm-bindgen reads the wasm's feature section, and wasm-opt strips after.
+[profile.web]
+inherits = "release"
+opt-level = "s"
+lto = "fat"
+codegen-units = 1
+debug = false
+panic = "abort"
