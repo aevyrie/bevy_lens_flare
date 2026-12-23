@@ -13,9 +13,10 @@ pub use psf::{Aperture, Obstruction};
 use std::sync::Arc;
 
 use bevy::{
-    app::{App, Plugin, PostUpdate},
+    app::{App, Plugin, PostUpdate, SubApp},
     asset::{
-        AssetEvent, AssetId, AssetServer, Assets, Handle, embedded_asset, load_embedded_asset,
+        AssetEvent, AssetId, AssetServer, Assets, Handle, embedded_asset,
+        io::embedded::EmbeddedAssetRegistry, load_embedded_asset,
     },
     camera::{Camera, Hdr, MainPassResolutionOverride, Projection},
     core_pipeline::{
@@ -26,10 +27,10 @@ use bevy::{
         component::Component,
         entity::{Entity, EntityHashMap},
         message::MessageReader,
-        query::{QueryItem, With},
+        query::{Has, QueryItem, With},
         reflect::ReflectComponent,
         resource::Resource,
-        schedule::IntoScheduleConfigs,
+        schedule::{InternedSystemSet, IntoScheduleConfigs, NodeId, Schedule, Schedules},
         system::{Commands, Local, Query, Res, ResMut},
     },
     image::Image,
@@ -37,6 +38,7 @@ use bevy::{
     log::warn,
     math::{UVec2, UVec4, Vec2, Vec4},
     platform::collections::{HashMap, HashSet},
+    post_process::dof::{DepthOfField, DepthOfFieldPlugin},
     reflect::{Reflect, std_traits::ReflectDefault},
     render::{
         Render, RenderApp, RenderStartup, RenderSystems,
@@ -156,8 +158,10 @@ pub struct LensFlare {
     /// blur as Bevy's `Bloom`, for comparing.
     pub glare: Glare,
     /// Run after temporal antialiasing, as Bevy's bloom does, rather than before it (the
-    /// default). See the type's docs for the difference. With an upscaler such as DLSS, it always
-    /// runs after, on the upscaled image.
+    /// default). See the type's docs for the difference. On a camera with depth of field, or with
+    /// an upscaler such as DLSS, it always runs after them: a flare forms in the lens, so depth of
+    /// field must not blur it. With motion blur, set this to keep the flare from being smeared by
+    /// the motion of what is behind it.
     pub after_taa: bool,
     /// How to keep "fireflies", single pixels of specular aliasing that flicker from frame to
     /// frame, from making glare that flickers with them. Off by default: temporal antialiasing
@@ -248,6 +252,18 @@ impl LensFlare {
 pub struct ExtractedLensFlare {
     settings: LensFlare,
     vertical_fov: f32,
+    /// Whether the camera has depth of field.
+    depth_of_field: bool,
+}
+
+impl ExtractedLensFlare {
+    /// Whether the effect runs after temporal antialiasing, motion blur and depth of field, rather
+    /// than before them.
+    fn runs_late(&self, upscaled: bool) -> bool {
+        // Until an upscaler has run, the image fills only a corner of the texture. Depth of field
+        // would blur the flare by the depth of whatever is behind it.
+        self.settings.after_taa || self.depth_of_field || upscaled
+    }
 }
 
 impl SyncComponent<RenderApp> for LensFlare {
@@ -255,11 +271,17 @@ impl SyncComponent<RenderApp> for LensFlare {
 }
 
 impl ExtractComponent<RenderApp> for LensFlare {
-    type QueryData = (&'static Self, Option<&'static Projection>);
+    type QueryData = (
+        &'static Self,
+        Option<&'static Projection>,
+        Has<DepthOfField>,
+    );
     type QueryFilter = With<Camera>;
     type Out = ExtractedLensFlare;
 
-    fn extract_component((settings, projection): QueryItem<Self::QueryData>) -> Option<Self::Out> {
+    fn extract_component(
+        (settings, projection, depth_of_field): QueryItem<Self::QueryData>,
+    ) -> Option<Self::Out> {
         let vertical_fov = match projection {
             Some(Projection::Perspective(perspective)) => perspective.fov,
             _ => 50f32.to_radians(),
@@ -267,6 +289,7 @@ impl ExtractComponent<RenderApp> for LensFlare {
         Some(ExtractedLensFlare {
             settings: settings.clone(),
             vertical_fov,
+            depth_of_field,
         })
     }
 }
@@ -388,24 +411,73 @@ impl Plugin for LensFlarePlugin {
                         .in_set(RenderSystems::PrepareResources),
                 ),
             )
-            // Each camera runs in one of the two, by its `after_taa`.
+            // Each camera runs in this one or the one added in `finish`: see `runs_late`.
             .add_systems(
                 Core3d,
-                (
-                    lens_flare::<false>
-                        .before(bevy::anti_alias::taa::temporal_anti_alias)
-                        .in_set(Core3dSystems::EarlyPostProcess),
-                    // Where Bevy's bloom runs, which puts it before depth of field too.
-                    lens_flare::<true>
-                        .after(bevy::post_process::motion_blur::motion_blur)
-                        .before(bevy::post_process::bloom::bloom)
-                        .before(bevy::core_pipeline::tonemapping::tonemapping)
-                        .in_set(Core3dSystems::PostProcess),
-                ),
+                lens_flare::<false>
+                    .before(bevy::anti_alias::taa::temporal_anti_alias)
+                    .in_set(Core3dSystems::EarlyPostProcess),
             );
         #[cfg(feature = "timing")]
         timing::install(app);
     }
+
+    // Once Bevy's own passes are in the schedule.
+    fn finish(&self, app: &mut App) {
+        let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
+            return;
+        };
+        // Flares form in the lens, from the image it focuses, so nothing in the scene is in front of
+        // them or behind them: they come after motion blur and depth of field.
+        let mut late = lens_flare::<true>
+            .after(bevy::post_process::motion_blur::motion_blur)
+            .after(bevy::post_process::bloom::bloom)
+            .before(bevy::core_pipeline::tonemapping::tonemapping)
+            .in_set(Core3dSystems::PostProcess);
+        let mut schedules = render_app.world_mut().resource_mut::<Schedules>();
+        let core_3d = schedules.entry(Core3d);
+        for depth_of_field in depth_of_field_sets() {
+            // Vignettes and lens distortion follow depth of field, and apply to flares too.
+            for next in systems_after(core_3d, depth_of_field) {
+                late = late.before(next);
+            }
+            late = late.after(depth_of_field);
+        }
+        core_3d.add_systems(late);
+    }
+}
+
+/// The set of Bevy's depth of field pass, for ordering against it: the pass itself is private.
+/// Found by adding its plugin to an empty app, which never runs.
+fn depth_of_field_sets() -> Vec<InternedSystemSet> {
+    let mut render_app = SubApp::new();
+    render_app.init_schedule(Core3d);
+    let mut app = App::empty();
+    app.init_resource::<EmbeddedAssetRegistry>()
+        .insert_sub_app(RenderApp, render_app);
+    DepthOfFieldPlugin.build(&mut app);
+    let schedules = app.sub_app(RenderApp).world().resource::<Schedules>();
+    schedules
+        .get(Core3d)
+        .into_iter()
+        .flat_map(|schedule| schedule.graph().systems.iter())
+        .flat_map(|(_, system, _)| system.default_system_sets())
+        .collect()
+}
+
+/// The sets of the systems ordered directly after `set`.
+fn systems_after(schedule: &Schedule, set: InternedSystemSet) -> Vec<InternedSystemSet> {
+    let graph = schedule.graph();
+    let Some(key) = graph.system_sets.get_key(set) else {
+        return Vec::new();
+    };
+    graph
+        .dependency()
+        .graph()
+        .neighbors(NodeId::Set(key))
+        .filter_map(|node| graph.systems.get(node.as_system()?))
+        .flat_map(|system| system.system().default_system_sets())
+        .collect()
 }
 
 /// One ghost: a value per channel in each member.
@@ -1094,8 +1166,8 @@ fn prepare_pipelines(
 }
 
 /// Runs the lens flare passes: see the top of `lens_flare.wesl`.
-/// Renders the effect for cameras whose `after_taa` is `AFTER_TAA`.
-pub fn lens_flare<const AFTER_TAA: bool>(
+/// `LATE` is which cameras it does: see `ExtractedLensFlare::runs_late`.
+pub fn lens_flare<const LATE: bool>(
     view: ViewQuery<(
         Entity,
         &ExtractedView,
@@ -1112,9 +1184,7 @@ pub fn lens_flare<const AFTER_TAA: bool>(
     mut ctx: RenderContext,
 ) {
     let (entity, extracted_view, view_target, extracted, textures, upscaled) = view.into_inner();
-    // Until an upscaler has run, the image fills only a corner of the texture.
-    let after_taa = extracted.settings.after_taa || upscaled.is_some();
-    if after_taa != AFTER_TAA {
+    if extracted.runs_late(upscaled.is_some()) != LATE {
         return;
     }
     #[cfg(feature = "timing")]
@@ -1470,6 +1540,13 @@ pub fn lens_flare<const AFTER_TAA: bool>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The late flare runs right after this one pass. If a Bevy update changes that, the ordering
+    /// needs another look.
+    #[test]
+    fn finds_bevys_private_depth_of_field_pass() {
+        assert_eq!(depth_of_field_sets().len(), 1);
+    }
 
     /// At f/8 the default glare matches real diffraction with about 3% of the light, whatever the
     /// grid size, and halves with the f-number.

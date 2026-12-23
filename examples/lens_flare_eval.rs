@@ -31,6 +31,8 @@
 //! - `LF_SIZE=WxH`: offscreen size, 1920x1080 by default. `LF_FOV`: vertical field of view in
 //!   degrees, 40 by default.
 //! - `LF_SPLIT=1|2`: split screen, with the lens flare on the left or the right camera only.
+//! - `LF_DOF=metres,f-number`: depth of field, focused at that distance. `LF_MOTION_BLUR=shutter`:
+//!   motion blur, with the shutter open for that share of a frame.
 //! - `LF_LENS=triplet|tessar|wide|tele|eye`, `LF_UNCOATED=1`, `LF_APERTURE=pupil|reflector`,
 //!   `LF_GLARE=bloom` (Bevy's bloom by FFT), `LF_AFTER_TAA=0|1` (run before or after TAA),
 //!   `LF_FIREFLY=off|clamp|bloom` (firefly treatment),
@@ -726,6 +728,26 @@ fn setup_camera(
     // `LF_TAA=0` leaves it off.
     if *scene != Scene::Points && std::env::var("LF_TAA").as_deref() != Ok("0") {
         camera.insert(bevy::anti_alias::taa::TemporalAntiAliasing::default());
+    }
+    // `LF_DOF=metres,f-number`: depth of field, focused at that distance.
+    if let Ok(v) = std::env::var("LF_DOF") {
+        use bevy::post_process::dof::{DepthOfField, DepthOfFieldMode};
+        let mut v = v.split(',').filter_map(|v| v.trim().parse::<f32>().ok());
+        camera.insert(DepthOfField {
+            mode: DepthOfFieldMode::Bokeh,
+            focal_distance: v.next().unwrap_or(10.0),
+            aperture_f_stops: v.next().unwrap_or(1.0),
+            // Bevy leaves an infinitely far sky sharp.
+            max_depth: 1000.0,
+            ..default()
+        });
+    }
+    // `LF_MOTION_BLUR=shutter`: motion blur, with the shutter open for that share of a frame.
+    if let Some(shutter_angle) = env::<f32>("LF_MOTION_BLUR") {
+        camera.insert(bevy::post_process::motion_blur::MotionBlur {
+            shutter_angle,
+            samples: 8,
+        });
     }
     if flag("LF_BLOOM") {
         camera.insert(Bloom::NATURAL);
