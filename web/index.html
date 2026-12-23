@@ -11,8 +11,6 @@ header{grid-column:1/3;display:flex;flex-wrap:wrap;gap:8px;align-items:center;pa
 a.scene{color:#ecebe6;text-decoration:none;border:1px solid #2a2b33;border-radius:999px;padding:6px 14px}
 a.scene[aria-current=page]{background:#ecebe6;color:#0d0e12}
 main{min-height:0;min-width:0;position:relative;overflow:hidden}
-/* On phones the script lays the view out larger and scales it down, for more pixels to render. */
-#view{width:100%;height:100%;transform-origin:0 0}
 canvas{width:100%;height:100%;display:block;outline:none;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 #status{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;color:#a3a2a8;pointer-events:none}
 #load{box-sizing:border-box;width:min(300px,100%);padding:16px 18px;border-radius:12px;background:#16171de6;color:#ecebe6;font-variant-numeric:tabular-nums}
@@ -89,7 +87,7 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{ou
 </head>
 <body>
 <header><nav id="scenes"></nav><a class="scene report" href="https://aevyrie.github.io/bevy_lens_flare/">Report</a></header>
-<main><div id="view"><canvas id="bevy" tabindex="0"></canvas></div><div id="status"><div id="load"><div id="stage" role="status">Loading…</div><div id="progress" class="unknown" role="progressbar" aria-label="Loading" aria-valuemin="0" aria-valuemax="100"><i></i></div></div></div><div id="tip" hidden></div><div id="stick" role="img" aria-label="Move" hidden><i></i></div></main>
+<main><canvas id="bevy" tabindex="0"></canvas><div id="status"><div id="load"><div id="stage" role="status">Loading…</div><div id="progress" class="unknown" role="progressbar" aria-label="Loading" aria-valuemin="0" aria-valuemax="100"><i></i></div></div></div><div id="tip" hidden></div><div id="stick" role="img" aria-label="Move" hidden><i></i></div></main>
 <aside>
  <div id="bar">
   <div id="time"><h2>Frame time</h2><div class="stat"><span id="ms">–</span> ms</div></div>
@@ -145,7 +143,10 @@ $('toggle').onclick=()=>$('toggle').setAttribute('aria-expanded',$('panel').clas
 document.querySelector('#scenes [aria-current]')?.scrollIntoView({inline:'center',block:'nearest'});
 let mode=0;
 const status=$('status'),bar=$('progress');
-const models={studio:'the car',neon:'the building'};
+const model={
+  studio:{name:'the car',file:'assets/scenes/free_1975_porsche_911_930_turbo.glb'},
+  neon:{name:'the building',file:'assets/scenes/hw_4_cyberpunk_sci-fi_building.glb'},
+}[current];
 // `part` is from 0 to 1, or left out when there's no telling.
 const progress=(label,part)=>{
   $('stage').textContent=label+(part===undefined?'…':` ${Math.floor(Math.min(part,1)*100)}%`);
@@ -190,15 +191,6 @@ else{
   };
   send();
   const canvas=$('bevy');
-  // The engine renders one pixel per CSS pixel, which is coarse on a phone's small, dense screen:
-  // render 1.5 there, by laying the view out larger and scaling it down to fill its place.
-  const fit=()=>{
-    const small=Math.min(screen.width,screen.height)<=700;
-    const k=small?Math.min(devicePixelRatio,1.5):1;
-    const view=$('view').style;
-    view.width=view.height=k*100+'%';view.transform=k>1?`scale(${1/k})`:'';
-  };
-  fit();addEventListener('resize',fit);
   // Touch: one finger turns the camera, two move it in and out. Touch events list every finger
   // that is down, so a missed release can't leave one behind.
   const spread=([a,b])=>Math.hypot(a.x-b.x,a.y-b.y);
@@ -239,40 +231,44 @@ else{
     document.querySelector('.hint').textContent=how(true)+' Needs WebGPU.';
   }
   if(matchMedia('(pointer:coarse)').matches)showTouch();
-  // The model's download, watched as the engine fetches it. A GLB's header has its length.
-  const engineFetch=window.fetch;
+  // The engine and the scene's model download together, on one bar.
+  const engineFetch=window.fetch,downloads=[];
+  const label='Loading '+(model?'the engine and '+model.name:'the engine');
+  const show=()=>{
+    if(downloads.some(d=>!d.total))return;
+    const sum=key=>downloads.reduce((n,d)=>n+d[key],0);
+    if(downloads.every(d=>d.done))progress(model?'Preparing the scene':'Starting');
+    else progress(label,sum('got')/sum('total'));
+  };
+  const download=async(url,priority,size)=>{
+    const d={got:0,total:0,done:false};downloads.push(d);
+    const res=await engineFetch(url,{priority});
+    if(!res.ok)throw 'error '+res.status;
+    const reader=res.body.getReader(),parts=[];
+    for(;;){
+      const {done,value}=await reader.read();if(done)break;
+      d.total||=size(value,res);
+      parts.push(value);d.got+=value.length;show();
+    }
+    d.total=d.got;d.done=true;show();
+    return new Blob(parts);
+  };
+  // Content-Length is the compressed size, so the published page has the engine's real one, and
+  // a GLB's header has the model's.
+  const engine=download('lens_flare_eval_bg.wasm'+version,'high',(_,res)=>+'__ENGINE_BYTES__'||+res.headers.get('Content-Length')||1);
+  let ready=model&&download(model.file,'low',part=>part.length<12?0:new DataView(part.buffer,part.byteOffset).getUint32(8,true));
+  ready?.catch(e=>failed('The model failed to download: '+e));
+  // The engine asks for the model once it runs: give it the one already on its way.
   window.fetch=async(...args)=>{
-    if(!String(args[0]?.url??args[0]).split('?')[0].endsWith('.glb'))return engineFetch(...args);
-    const label=`Loading ${models[current]??'the model'}`;
-    progress(label,0);
-    let res;
-    try{res=await engineFetch(...args);}catch(e){failed('The model failed to download: '+e);throw e;}
-    if(!res.ok){failed('The model failed to download: error '+res.status);return res;}
-    let got=0,total=0;
-    const count=new TransformStream({transform(part,out){
-      if(!got&&part.length>=12)total=new DataView(part.buffer,part.byteOffset).getUint32(8,true);
-      got+=part.length;
-      if(got<total)progress(label,got/total);else progress('Preparing the scene');
-      out.enqueue(part);
-    }});
-    return new Response(res.body.pipeThrough(count),{status:res.status,headers:{'Content-Type':'model/gltf-binary'}});
+    const url=new URL(args[0]?.url??args[0],document.baseURI);
+    if(!ready||url.pathname!==new URL(model.file,document.baseURI).pathname)return engineFetch(...args);
+    const blob=ready;ready=null;
+    return new Response(await blob,{headers:{'Content-Type':'model/gltf-binary'}});
   };
   (async()=>{
     let bytes;
-    try{
-      const res=await engineFetch('lens_flare_eval_bg.wasm'+version);
-      if(!res.ok)throw 'error '+res.status;
-      // Content-Length is the compressed size, so the published page has the real one.
-      const total=+'__ENGINE_BYTES__'||+res.headers.get('Content-Length');
-      const reader=res.body.getReader(),parts=[];let got=0;
-      for(;;){
-        const {done,value}=await reader.read();if(done)break;
-        parts.push(value);got+=value.length;
-        progress('Loading the engine',total?got/total:undefined);
-      }
-      bytes=new Uint8Array(got);let o=0;for(const p of parts){bytes.set(p,o);o+=p.length;}
-    }catch(e){failed('The engine failed to download: '+e);return;}
-    progress('Starting');
+    try{bytes=await (await engine).arrayBuffer();}
+    catch(e){failed('The engine failed to download: '+e);return;}
     // Bevy's main loop starts by throwing, which ends `default()`; the controls go in after.
     try{await wasm.default({module_or_path:bytes});}
     catch(e){if(!String(e).includes('Using exceptions for control flow')){failed('Failed to start: '+e);return;}}
