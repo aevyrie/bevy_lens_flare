@@ -151,15 +151,20 @@ const model={
   studio:{name:'the car',file:'assets/scenes/free_1975_porsche_911_930_turbo.glb'},
   neon:{name:'the building',file:'assets/scenes/hw_4_cyberpunk_sci-fi_building.glb'},
 }[current];
+// Once something has failed, its message stays: the other downloads may still be going.
+let broken=false;
 // `part` is from 0 to 1, or left out when there's no telling.
 const progress=(label,part)=>{
+  if(broken)return;
   $('stage').textContent=label+(part===undefined?'…':` ${Math.floor(Math.min(part,1)*100)}%`);
   bar.classList.toggle('unknown',part===undefined);
   if(part===undefined)bar.removeAttribute('aria-valuenow');else bar.setAttribute('aria-valuenow',Math.floor(part*100));
   bar.firstElementChild.style.transform=part===undefined?'':`scaleX(${Math.min(part,1)})`;
 };
-const failed=message=>{$('stage').textContent=message;bar.hidden=true;};
+const failed=message=>{broken=true;$('stage').textContent=message;bar.hidden=true;};
 if(!navigator.gpu)failed('This browser has no WebGPU.');
+// The engine fails without a word if there's no adapter, as with hardware acceleration off.
+else if(!await navigator.gpu.requestAdapter().catch(()=>null))failed('WebGPU found no GPU it can use. Is hardware acceleration on?');
 else{
   // Browsers cache each file by itself. The published page names its build in the addresses, so
   // it can't get an older build's engine.
@@ -207,6 +212,9 @@ else{
     $('full-row').hidden=devicePixelRatio<=1;
   };
   fit();addEventListener('resize',fit);$('full').onchange=fit;
+  // Moving to a screen of another density may send no event at all.
+  let density=devicePixelRatio;
+  setInterval(()=>{if(density!==devicePixelRatio){density=devicePixelRatio;fit();}},500);
   // Touch: one finger turns the camera, two move it in and out. Touch events list every finger
   // that is down, so a missed release can't leave one behind.
   const spread=([a,b])=>Math.hypot(a.x-b.x,a.y-b.y);
