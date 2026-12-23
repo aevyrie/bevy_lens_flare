@@ -7,7 +7,12 @@ cd "$(dirname "$0")/.."
 [ -n "$SKIP_BUILD" ] || tools/build-web.sh
 stage=target-web/demo
 rm -rf "$stage" && mkdir -p "$stage/assets/scenes"
-cp -R target-web/site/index.html target-web/site/lens_flare_eval.js target-web/site/lens_flare_eval_bg.wasm target-web/site/snippets "$stage/"
+cp -R web/index.html target-web/site/lens_flare_eval.js target-web/site/lens_flare_eval_bg.wasm target-web/site/snippets "$stage/"
+# Name this build in the page (see `version` there), with the engine's uncompressed size.
+build=$(cat "$stage/lens_flare_eval.js" "$stage/lens_flare_eval_bg.wasm" | shasum | cut -c1-12)
+bytes=$(wc -c < "$stage/lens_flare_eval_bg.wasm" | tr -d ' ')
+sed -i.bak -e "s/__BUILD__/$build/" -e "s/__ENGINE_BYTES__/$bytes/" "$stage/index.html"
+rm "$stage/index.html.bak"
 for m in free_1975_porsche_911_930_turbo hw_4_cyberpunk_sci-fi_building; do
     cp "assets/scenes/$m.glb" "$stage/assets/scenes/"
 done

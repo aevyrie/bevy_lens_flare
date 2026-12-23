@@ -11,10 +11,16 @@ header{grid-column:1/3;display:flex;flex-wrap:wrap;gap:8px;align-items:center;pa
 a.scene{color:#ecebe6;text-decoration:none;border:1px solid #2a2b33;border-radius:999px;padding:6px 14px}
 a.scene[aria-current=page]{background:#ecebe6;color:#0d0e12}
 main{min-height:0;min-width:0;position:relative;overflow:hidden}
-/* On phones the script lays the view out smaller and scales it up, for fewer pixels to render. */
+/* On phones the script lays the view out larger and scales it down, for more pixels to render. */
 #view{width:100%;height:100%;transform-origin:0 0}
 canvas{width:100%;height:100%;display:block;outline:none;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
 #status{position:absolute;inset:0;display:grid;place-items:center;text-align:center;padding:24px;color:#a3a2a8;pointer-events:none}
+#load{box-sizing:border-box;width:min(300px,100%);padding:16px 18px;border-radius:12px;background:#16171de6;color:#ecebe6;font-variant-numeric:tabular-nums}
+#progress{height:6px;margin-top:12px;border-radius:3px;background:#2a2b33;overflow:hidden}
+#progress[hidden]{display:none}
+#progress i{display:block;height:100%;border-radius:3px;background:#ecebe6;transform-origin:0 0}
+#progress.unknown i{width:35%;animation:slide 1.4s ease-in-out infinite alternate}
+@keyframes slide{to{transform:translateX(186%)}}
 #tip{position:absolute;top:12px;left:50%;transform:translateX(-50%);width:max-content;max-width:calc(100% - 32px);box-sizing:border-box;padding:7px 14px;border-radius:999px;background:#16171dd9;text-align:center;pointer-events:none;transition:opacity .4s}
 #tip.gone{opacity:0}
 #stick{position:absolute;left:calc(18px + env(safe-area-inset-left,0px));bottom:18px;width:108px;height:108px;border-radius:50%;background:#16171d99;border:1px solid #ffffff40;touch-action:none;-webkit-user-select:none;user-select:none}
@@ -83,7 +89,7 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{ou
 </head>
 <body>
 <header><nav id="scenes"></nav><a class="scene report" href="https://aevyrie.github.io/bevy_lens_flare/">Report</a></header>
-<main><div id="view"><canvas id="bevy" tabindex="0"></canvas></div><div id="status">Loading…</div><div id="tip" hidden></div><div id="stick" role="img" aria-label="Move" hidden><i></i></div></main>
+<main><div id="view"><canvas id="bevy" tabindex="0"></canvas></div><div id="status"><div id="load"><div id="stage" role="status">Loading…</div><div id="progress" class="unknown" role="progressbar" aria-label="Loading" aria-valuemin="0" aria-valuemax="100"><i></i></div></div></div><div id="tip" hidden></div><div id="stick" role="img" aria-label="Move" hidden><i></i></div></main>
 <aside>
  <div id="bar">
   <div id="time"><h2>Frame time</h2><div class="stat"><span id="ms">–</span> ms</div></div>
@@ -115,10 +121,9 @@ const params=new URLSearchParams(location.search);
 const current=params.get('scene')||'studio';
 if(!params.get('scene'))history.replaceState(null,'','?scene=studio');
 const orbits={studio:'the car',neon:'the building',points:'the lights'};
-const touch=matchMedia('(pointer:coarse)').matches;
-const how=orbits[current]?`Drag to circle ${orbits[current]}, ${touch?'pinch':'scroll'} to move in and out.`
+const how=touch=>orbits[current]?`Drag to circle ${orbits[current]}, ${touch?'pinch':'scroll'} to move in and out.`
   :touch?'Drag to look, use the stick to move.':'';
-if(how)document.querySelector('.hint').textContent=how+' Needs WebGPU.';
+if(how(false))document.querySelector('.hint').textContent=how(false)+' Needs WebGPU.';
 document.getElementById('scenes').innerHTML=scenes.map(([id,name])=>`<a class="scene" href="?scene=${id}"${id===current?' aria-current="page"':''}>${name}</a>`).join(' ');
 // Each preset is a whole camera: a lens design and the aperture it comes with.
 // blades: fewer than 3 is round, 100 the human pupil, 101 a reflecting telescope's mirrors.
@@ -139,10 +144,23 @@ const $=id=>document.getElementById(id);
 $('toggle').onclick=()=>$('toggle').setAttribute('aria-expanded',$('panel').classList.toggle('open'));
 document.querySelector('#scenes [aria-current]')?.scrollIntoView({inline:'center',block:'nearest'});
 let mode=0;
-const status=$('status');
-if(!navigator.gpu){status.textContent='This browser has no WebGPU.';}
+const status=$('status'),bar=$('progress');
+const models={studio:'the car',neon:'the building'};
+// `part` is from 0 to 1, or left out when there's no telling.
+const progress=(label,part)=>{
+  $('stage').textContent=label+(part===undefined?'…':` ${Math.floor(Math.min(part,1)*100)}%`);
+  bar.classList.toggle('unknown',part===undefined);
+  if(part===undefined)bar.removeAttribute('aria-valuenow');else bar.setAttribute('aria-valuenow',Math.floor(part*100));
+  bar.firstElementChild.style.transform=part===undefined?'':`scaleX(${Math.min(part,1)})`;
+};
+const failed=message=>{$('stage').textContent=message;bar.hidden=true;};
+if(!navigator.gpu)failed('This browser has no WebGPU.');
 else{
-  const wasm=await import('./lens_flare_eval.js');
+  // Browsers cache each file by itself. The published page names its build in the addresses, so
+  // it can't get an older build's engine.
+  const version='?v=__BUILD__';
+  const wasm=await import('./lens_flare_eval.js'+version);
+  let running=false;
   const send=()=>{
     const intensity=Math.pow(10,+$('intensity').value);
     $('intensity-out').value=intensity.toFixed(2)+'×';
@@ -151,7 +169,7 @@ else{
     $('dust-out').value=(+$('dust').value).toFixed(2);
     $('fnum-out').value='f/'+(+$('fnum').value).toFixed(1);
     $('flare-only').hidden=mode!==0;
-    try{wasm.set_controls(mode,intensity,+$('halo').value,+$('ghosts').value,+presets[camera.value].blades,+$('fnum').value,+$('res').value,+presets[camera.value].lens,+$('dust').value,$('ssr').checked?1:0,+$('fireflies').value,$('taa').checked?1:0,$('metal').checked?1:0);}catch(e){}
+    if(running)wasm.set_controls(mode,intensity,+$('halo').value,+$('ghosts').value,+presets[camera.value].blades,+$('fnum').value,+$('res').value,+presets[camera.value].lens,+$('dust').value,$('ssr').checked?1:0,+$('fireflies').value,$('taa').checked?1:0,$('metal').checked?1:0);
   };
   for(const b of document.querySelectorAll('#mode button'))b.onclick=()=>{mode=+b.dataset.mode;for(const o of document.querySelectorAll('#mode button'))o.setAttribute('aria-pressed',o===b);send();};
   for(const id of ['intensity','halo','ghosts','dust','fnum'])$(id).oninput=send;
@@ -171,70 +189,100 @@ else{
     send();
   };
   send();
-  setInterval(()=>{try{const ms=wasm.frame_ms();if(ms>0)$('ms').textContent=ms.toFixed(1);}catch(e){}},500);
-  // Bevy's main loop starts by throwing, which ends `default()`; the controls go in after.
-  // The engine is large: show its download, then the scene's.
-  const mb=n=>(n/1048576).toFixed(0);
-  let bytes;
-  try{
-    const res=await fetch('lens_flare_eval_bg.wasm');
-    const total=+res.headers.get('Content-Length')||0;
-    const reader=res.body.getReader();const parts=[];let got=0;
-    for(;;){const {done,value}=await reader.read();if(done)break;parts.push(value);got+=value.length;
-      status.textContent=`Downloading the engine: ${mb(got)}${total?' of '+mb(total):''} MB`;}
-    bytes=new Uint8Array(got);let o=0;for(const p of parts){bytes.set(p,o);o+=p.length;}
-  }catch(e){status.textContent='Failed to download: '+e;}
-  status.textContent=current==='studio'||current==='neon'?'Loading the scene: its model is up to 100 MB…':'Starting…';
-  wasm.default({module_or_path:bytes}).then(send,e=>{if(String(e).includes('Using exceptions for control flow'))send();else status.textContent='Failed to start: '+e;});
   const canvas=$('bevy');
-  // Phones have up to three device pixels to a CSS pixel, and the scenes cost per pixel: render
-  // at most 1.5, by laying the view out smaller and scaling it up to fill its place.
+  // The engine renders one pixel per CSS pixel, which is coarse on a phone's small, dense screen:
+  // render 1.5 there, by laying the view out larger and scaling it down to fill its place.
   const fit=()=>{
     const small=Math.min(screen.width,screen.height)<=700;
-    const k=small?Math.min(1,1.5/devicePixelRatio):1;
+    const k=small?Math.min(devicePixelRatio,1.5):1;
     const view=$('view').style;
-    view.width=view.height=k*100+'%';view.transform=k<1?`scale(${1/k})`:'';
+    view.width=view.height=k*100+'%';view.transform=k>1?`scale(${1/k})`:'';
   };
   fit();addEventListener('resize',fit);
-  // Touch: one finger turns the camera, two move it in and out.
-  const fingers=new Map();
-  const spread=()=>{const [a,b]=[...fingers.values()];return Math.hypot(a.x-b.x,a.y-b.y);};
-  canvas.addEventListener('pointerdown',e=>{
-    if(e.pointerType!=='touch')return;
-    fingers.set(e.pointerId,{x:e.clientX,y:e.clientY});
-    $('tip').classList.add('gone');
-  });
-  canvas.addEventListener('pointermove',e=>{
-    const f=fingers.get(e.pointerId);if(!f)return;
-    const two=fingers.size===2,before=two?spread():0;
-    const dx=e.clientX-f.x,dy=e.clientY-f.y;
-    f.x=e.clientX;f.y=e.clientY;
-    try{
-      if(fingers.size===1)wasm.touch_view(dx,dy,0);
-      else if(two&&before>0&&spread()>0)wasm.touch_view(0,0,Math.log(spread()/before));
-    }catch(e){}
-  });
-  for(const end of ['pointerup','pointercancel','lostpointercapture'])canvas.addEventListener(end,e=>fingers.delete(e.pointerId));
-  if(touch){
-    $('tip').textContent=how;$('tip').hidden=false;
-    const stick=$('stick'),knob=stick.firstElementChild;
-    stick.hidden=!!orbits[current];
-    let held=null;
-    const push=(x,y)=>{
-      knob.style.transform=`translate(${x*32}px,${y*32}px)`;
-      try{wasm.touch_stick(x,-y);}catch(e){}
-    };
-    const lean=e=>{
+  // Touch: one finger turns the camera, two move it in and out. Touch events list every finger
+  // that is down, so a missed release can't leave one behind.
+  const spread=([a,b])=>Math.hypot(a.x-b.x,a.y-b.y);
+  let last=[];
+  const follow=e=>{
+    e.preventDefault();showTouch();
+    const now=[...e.targetTouches].map(t=>({id:t.identifier,x:t.clientX,y:t.clientY}));
+    // A finger coming or going starts the gesture again, so the view doesn't jump.
+    const same=e.type==='touchmove'&&now.length===last.length&&now.every((t,i)=>t.id===last[i].id);
+    if(same&&running){
+      if(now.length===1)wasm.touch_view(now[0].x-last[0].x,now[0].y-last[0].y,0);
+      else if(now.length===2&&spread(now)>0&&spread(last)>0)wasm.touch_view(0,0,Math.log(spread(now)/spread(last)));
+    }
+    last=now;
+    if(e.type==='touchmove')$('tip').classList.add('gone');
+  };
+  const events=['touchstart','touchmove','touchend','touchcancel'];
+  for(const type of events)canvas.addEventListener(type,follow,{passive:false});
+  const stick=$('stick'),knob=stick.firstElementChild;
+  const lean=e=>{
+    e.preventDefault();
+    const t=e.targetTouches[0];let x=0,y=0;
+    if(t){
       const r=stick.getBoundingClientRect();
-      let x=(e.clientX-r.left-r.width/2)/40,y=(e.clientY-r.top-r.height/2)/40;
-      const n=Math.max(1,Math.hypot(x,y));push(x/n,y/n);
-    };
-    stick.addEventListener('pointerdown',e=>{if(held!==null)return;held=e.pointerId;stick.setPointerCapture(held);$('tip').classList.add('gone');lean(e);});
-    stick.addEventListener('pointermove',e=>{if(e.pointerId===held)lean(e);});
-    for(const end of ['pointerup','pointercancel','lostpointercapture'])stick.addEventListener(end,e=>{if(e.pointerId===held){held=null;push(0,0);}});
-    stick.addEventListener('contextmenu',e=>e.preventDefault());
+      x=(t.clientX-r.left-r.width/2)/40;y=(t.clientY-r.top-r.height/2)/40;
+      const n=Math.max(1,Math.hypot(x,y));x/=n;y/=n;
+      $('tip').classList.add('gone');
+    }
+    knob.style.transform=`translate(${x*32}px,${y*32}px)`;
+    if(running)wasm.touch_stick(x,-y);
+  };
+  for(const type of events)stick.addEventListener(type,lean,{passive:false});
+  // Some touch screens don't report themselves as coarse: the first touch shows the controls too.
+  let shown=false;
+  function showTouch(){
+    if(shown)return;shown=true;
+    $('tip').textContent=how(true);$('tip').hidden=false;stick.hidden=!!orbits[current];
+    document.querySelector('.hint').textContent=how(true)+' Needs WebGPU.';
   }
-  new MutationObserver(()=>status.remove()).observe(canvas,{attributes:true});
+  if(matchMedia('(pointer:coarse)').matches)showTouch();
+  // The model's download, watched as the engine fetches it. A GLB's header has its length.
+  const engineFetch=window.fetch;
+  window.fetch=async(...args)=>{
+    if(!String(args[0]?.url??args[0]).split('?')[0].endsWith('.glb'))return engineFetch(...args);
+    const label=`Loading ${models[current]??'the model'}`;
+    progress(label,0);
+    let res;
+    try{res=await engineFetch(...args);}catch(e){failed('The model failed to download: '+e);throw e;}
+    if(!res.ok){failed('The model failed to download: error '+res.status);return res;}
+    let got=0,total=0;
+    const count=new TransformStream({transform(part,out){
+      if(!got&&part.length>=12)total=new DataView(part.buffer,part.byteOffset).getUint32(8,true);
+      got+=part.length;
+      if(got<total)progress(label,got/total);else progress('Preparing the scene');
+      out.enqueue(part);
+    }});
+    return new Response(res.body.pipeThrough(count),{status:res.status,headers:{'Content-Type':'model/gltf-binary'}});
+  };
+  (async()=>{
+    let bytes;
+    try{
+      const res=await engineFetch('lens_flare_eval_bg.wasm'+version);
+      if(!res.ok)throw 'error '+res.status;
+      // Content-Length is the compressed size, so the published page has the real one.
+      const total=+'__ENGINE_BYTES__'||+res.headers.get('Content-Length');
+      const reader=res.body.getReader(),parts=[];let got=0;
+      for(;;){
+        const {done,value}=await reader.read();if(done)break;
+        parts.push(value);got+=value.length;
+        progress('Loading the engine',total?got/total:undefined);
+      }
+      bytes=new Uint8Array(got);let o=0;for(const p of parts){bytes.set(p,o);o+=p.length;}
+    }catch(e){failed('The engine failed to download: '+e);return;}
+    progress('Starting');
+    // Bevy's main loop starts by throwing, which ends `default()`; the controls go in after.
+    try{await wasm.default({module_or_path:bytes});}
+    catch(e){if(!String(e).includes('Using exceptions for control flow')){failed('Failed to start: '+e);return;}}
+    running=true;send();
+    const wait=setInterval(()=>{
+      if(!wasm.scene_ready())return;
+      clearInterval(wait);status.remove();
+      setInterval(()=>{const ms=wasm.frame_ms();if(ms>0)$('ms').textContent=ms.toFixed(1);},500);
+    },200);
+  })();
   canvas.focus();
 }
 </script>

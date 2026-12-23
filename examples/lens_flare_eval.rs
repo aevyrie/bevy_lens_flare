@@ -157,6 +157,15 @@ static CONTROLS: std::sync::Mutex<Option<Controls>> = std::sync::Mutex::new(None
 /// The smoothed frame time, in milliseconds, for the page to show.
 static FRAME_MS: std::sync::Mutex<f64> = std::sync::Mutex::new(0.0);
 
+/// Whether the scene has loaded and is on screen, for the page's loading bar.
+static SCENE_READY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Polled by the page until it's true.
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn scene_ready() -> bool {
+    SCENE_READY.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// Called by the page whenever a control changes.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn set_controls(
@@ -273,8 +282,10 @@ fn main() {
                 primary_window: Some(Window {
                     canvas: Some("#bevy".into()),
                     fit_canvas_to_parent: true,
-                    // Logical pixels are the canvas's own. The canvas has one per device pixel;
-                    // on phones the page makes it smaller and scales it up.
+                    // One pixel per CSS pixel: on a 2x display that's a quarter of the pixels,
+                    // and the screen-space passes (reflections, AO, contact shadows) cost per
+                    // pixel. The browser upscales the canvas. On phones the page lays it out
+                    // larger, for more pixels.
                     resolution: bevy::window::WindowResolution::default()
                         .with_scale_factor_override(1.0),
                     prevent_default_event_handling: true,
@@ -570,6 +581,10 @@ fn count_frames(
     }
     let count = frame.count;
     let loaded_at = *frame.loaded.get_or_insert(count);
+    // The first frames with the scene compile its pipelines.
+    if count >= loaded_at + 10 {
+        SCENE_READY.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     // Pipelines compile in the render world, so give them a fixed number of frames after the
     // assets load.
     if frame.started.is_none() && frame.count >= 120 && frame.count >= loaded_at + 90 {
