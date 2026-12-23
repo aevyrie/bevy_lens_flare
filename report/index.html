@@ -128,7 +128,7 @@ footer a{color:#fff}
   </div>
   <video src="studio-shots.mp4" poster="studio-flare.jpg" autoplay loop muted playsinline aria-label="A red Porsche 911 under a showroom's spotlights, each shot through a different lens: the spotlights throw six-, ten- and nine-point stars, and the telephoto adds purple ghosts. A bright panel behind the car glares around its nose. A low slide and pan past a row of pillars, the sun blinking out behind each one and its ghost crossing the other way. Then the car in sunlight, the sun's reflection running over the rear quarter and flaring red"></video>
   <div class="figs">
-    <div><b class="r">0.50 ms</b><span>at 1080p with the default grid, about the same as Bevy's Bloom at 0.48 ms, and 1.07 ms at 4K against Bloom's 1.22, on a base MacBook Air (M5, 10-core GPU). The 512 grid takes 0.26 and 0.80 ms.</span></div>
+    <div><b class="r">0.47 ms</b><span>at 1080p with the default grid, close to Bevy's Bloom at 0.42 ms, and 1.26 ms at 4K against Bloom's 1.51, on a base MacBook Air (M5, 10-core GPU). The 512 grid takes 0.26 and 0.96 ms.</span></div>
     <div><b>6%</b><span>from an exact convolution at full resolution, and the image's total brightness stays within 0.1%</span></div>
   </div>
 </div></header>
@@ -387,7 +387,9 @@ const wins=[
   'Without ghosts, nothing else needs the image\'s frequencies, so one pass turns each pair of opposite columns into frequencies, applies the glare and turns them back, without storing the frequencies in between. Storing and re-reading them was about two fifths of the memory traffic. This took the 1024 grid from 0.79 to 0.60 ms, with the same output.',
   'Ghosts are drawn at a low resolution and then scaled up, instead of once per screen pixel. Even with ghosts at 30 times their normal brightness, the average change in the image was 0.014 on a 0–255 scale.',
   'Ghosts are drawn at the size of the grid\'s image region. They come from blurs at half that size, so drawing them larger adds no detail. Drawing them at twice the size meant four times the pixels, each of which reads every ghost.',
-  'Ghost blurs are computed on a half-size grid. They are blurry enough that the detail this loses cannot be seen, and it halves the cost of the compute pass.',
+  'Ghost blurs are computed on smaller grids: half size for the narrow ones, and a quarter or an eighth for the wide ones, which have less detail for their size. The edges of the largest ghosts get slightly softer.',
+  'Every pixel of the ghosts reads the blurs up to 120 times. All the arithmetic that does not depend on the pixel is done once on the CPU, so each read takes one multiply and add. With the smaller grids and kernels, this took a third off the cost of ghosts.',
+  'The glare and ghost patterns are stored compactly, and only the part that is read. The glare uses 21 bits per channel. Half floats would take the same space, but their rounding showed as mottling in the dark around bright lamps.',
   'Steps that each read and wrote the whole grid were merged into the FFT passes, and the empty parts of the grid are skipped. The output is exactly the same.',
   'The grid is stored column by column. The passes down the columns, which touch the whole grid, then read memory in order, and only the two small passes over the image\'s rows read across it. With the 1024 grid this took about a quarter off the time, with exactly the same output.',
   'Two FFT stages are done at once in registers (radix-4), halving the trips through the GPU\'s shared memory. The inverse transform does each column of the grid together with its mirror image, whose values it needs anyway, so the image\'s frequencies and the glare pattern\'s are read once instead of twice. Together these took off another quarter.'
