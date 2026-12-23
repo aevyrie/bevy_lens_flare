@@ -686,15 +686,31 @@ pub fn glare_kernel(settings: &GlareSettings, n: usize) -> Kernels {
     Kernels { glare, psf }
 }
 
-/// Spectra of aperture-shaped disks of the given radii (in grid pixels), each with unit energy.
+/// The size of the grid a ghost blur of `radius` texels of the `n` grid is transformed back at.
+///
+/// A blur of twice the radius has the same detail for its size at half the resolution. The taper
+/// in [`disk_kernels`] softens an edge by about 0.8 texels of the blur's own grid, and this keeps
+/// that under 6% of the radius.
+pub fn blur_grid_size(radius: f32, n: usize) -> usize {
+    match radius {
+        r if r >= BLUR_EIGHTH_RADIUS => n / 8,
+        r if r >= BLUR_QUARTER_RADIUS => n / 4,
+        _ => n / 2,
+    }
+}
+const BLUR_QUARTER_RADIUS: f32 = 54.0;
+const BLUR_EIGHTH_RADIUS: f32 = 108.0;
+
+/// Spectra of aperture-shaped disks of the given radii (in texels of the `n` grid), each with unit
+/// energy.
 ///
 /// A ghost is an out-of-focus image of the aperture, so blurring the image with these gives each
-/// ghost the aperture's shape. Returned as one `[re_a, im_a, re_b, im_b]` per frequency for each
-/// pair of radii.
-pub fn disk_kernels(aperture: &Aperture, radii: &[f32], n: usize) -> Vec<Vec<[f32; 4]>> {
+/// ghost the aperture's shape. Each is returned with the size `h` of its [`blur_grid_size`] grid,
+/// and has that grid's `h * h` frequencies, column by column.
+pub fn disk_kernels(aperture: &Aperture, radii: &[f32], n: usize) -> Vec<(usize, Vec<Complex32>)> {
     let mut planner = FftPlanner::new();
     let clean = aperture.outline();
-    let spectra: Vec<Grid> = radii
+    radii
         .iter()
         .map(|&radius| {
             let radius = radius.max(0.5);
@@ -731,31 +747,24 @@ pub fn disk_kernels(aperture: &Aperture, radii: &[f32], n: usize) -> Vec<Vec<[f3
                 *c /= sum as f32;
             }
             grid.fft(&mut planner, false);
-            // The GPU keeps only frequencies below n / 4 on each axis. Cutting the disk's
+            // The GPU keeps only frequencies below h / 2 on each axis. Cutting the disk's
             // spectrum off there leaves ripples around its edge, which show as dotted ghosts.
             // A Gaussian fade removes them, at the cost of softening the edge by about one
-            // texel of the half grid.
-            let sigma = n as f32 / 10.0;
+            // texel of the blur's grid.
+            let h = blur_grid_size(radius, n);
+            let sigma = h as f32 / 5.0;
             let taper = |k: f32| (-0.5 * (k / sigma).powi(2)).exp();
-            for y in 0..n {
-                let wy = taper(wrapped(y, n));
-                for x in 0..n {
-                    grid.data[y * n + x] *= wy * taper(wrapped(x, n));
+            // The blur grid's frequency `i` in the full grid, and its fade.
+            let at = |i: usize| (if i < h / 2 { i } else { i + n - h }, taper(wrapped(i, h)));
+            let mut spectrum = Vec::with_capacity(h * h);
+            for x in 0..h {
+                let (fx, wx) = at(x);
+                for y in 0..h {
+                    let (fy, wy) = at(y);
+                    spectrum.push(grid.data[fy * n + fx] * wx * wy);
                 }
             }
-            grid
-        })
-        .collect();
-    spectra
-        .chunks(2)
-        .map(|pair| {
-            (0..n * n)
-                .map(|i| {
-                    let a = pair[0].data[i];
-                    let b = pair.get(1).map_or(Complex32::default(), |g| g.data[i]);
-                    [a.re, a.im, b.re, b.im]
-                })
-                .collect()
+            (h, spectrum)
         })
         .collect()
 }
@@ -764,31 +773,24 @@ pub fn disk_kernels(aperture: &Aperture, radii: &[f32], n: usize) -> Vec<Vec<[f3
 mod tests {
     use super::*;
 
-    /// The GPU blurs ghosts with the low-frequency half of each disk's spectrum, transformed
-    /// back on the half grid. A small disk must come back without ripples around it.
+    /// Transformed back on its blur grid, each disk must come back without ripples around it.
     #[test]
-    fn small_ghost_disks_have_no_ripples() {
-        let n = 256;
-        let h = n / 2;
-        let kernels = disk_kernels(&Aperture::iris(6), &[1.5, 3.0], n);
-        for (layer, slot) in [(0, 0), (0, 1)] {
-            let mut half = Grid::new(h);
-            for y in 0..h {
-                for x in 0..h {
-                    // Half-grid frequency (x, y) is full-grid frequency (x, y), wrapped.
-                    let fy = if y < h / 2 { y } else { y + n - h };
-                    let fx = if x < h / 2 { x } else { x + n - h };
-                    let v = kernels[layer][fy * n + fx];
-                    half.data[y * h + x] = Complex32::new(v[2 * slot], v[2 * slot + 1]);
-                }
-            }
-            half.fft(&mut FftPlanner::new(), true);
-            let values: Vec<f32> = half.data.iter().map(|c| c.re).collect();
+    fn ghost_disks_have_no_ripples() {
+        let n = 1024;
+        let radii = [1.5, 3.0, 30.0, 60.0, 200.0];
+        let sizes = [n / 2, n / 2, n / 2, n / 4, n / 8];
+        let kernels = disk_kernels(&Aperture::iris(6), &radii, n);
+        for ((radius, size), (h, spectrum)) in radii.iter().zip(sizes).zip(kernels) {
+            assert_eq!(h, size, "radius {radius}");
+            let mut blur = Grid::new(h);
+            blur.data = spectrum;
+            blur.fft(&mut FftPlanner::new(), true);
+            let values: Vec<f32> = blur.data.iter().map(|c| c.re).collect();
             let max = values.iter().copied().fold(f32::MIN, f32::max);
             let min = values.iter().copied().fold(f32::MAX, f32::min);
             assert!(
                 min > -0.01 * max,
-                "disk {slot}: ripple {min} against peak {max}"
+                "radius {radius}: ripple {min} against peak {max}"
             );
         }
     }

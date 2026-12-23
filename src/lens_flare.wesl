@@ -13,10 +13,10 @@
 //    does a pair of opposite columns, whose spectra both of them need;
 //    `fft_rows_inverse_glare` transforms those rows back and writes the image region into a
 //    texture.
-// 4. Ghost blurs, for each blur radius: `fft_columns_inverse_disk_a` / `_b` multiply the
-//    spectrum's low-frequency half (N/2 x N/2 of it) by an aperture disk's spectrum as they load
-//    it. The inverse of that half is the blurred grid at half resolution: the disk has next to
-//    nothing above the half grid's Nyquist frequency. `fft_rows_inverse_blur` writes it into one
+// 4. Ghost blurs, for each blur radius: `fft_columns_inverse_disk` multiplies the spectrum's
+//    lowest frequencies (H x H of them) by an aperture disk's spectrum as it loads them. Their
+//    inverse is the blurred grid at a lower resolution: H is N/2, N/4 or N/8, the smallest at
+//    which the disk's edge stays sharp for its size. `fft_rows_inverse_blur` writes it into one
 //    layer of a texture array.
 // 5. `ghosts` (fragment): every ghost is drawn into a texture twice the size of the image
 //    region, far smaller than the screen. Each ghost reads the blurs, which are no sharper than
@@ -42,19 +42,27 @@ import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 @if(FFT_1024) const LOG2_N: u32 = 10u;
 @if(!FFT_1024 && !FFT_2048) const N: u32 = 512u;
 @if(!FFT_1024 && !FFT_2048) const LOG2_N: u32 = 9u;
-// The half grid the ghost blurs are transformed back at.
-const H: u32 = N / 2u;
+// The grid a ghost blur is transformed back at: wider blurs have less detail, and use smaller ones.
+@if(BLUR_EIGHTH) const H: u32 = N / 8u;
+@if(BLUR_EIGHTH) const LOG2_H: u32 = LOG2_N - 3u;
+@if(BLUR_QUARTER) const H: u32 = N / 4u;
+@if(BLUR_QUARTER) const LOG2_H: u32 = LOG2_N - 2u;
+@if(!BLUR_QUARTER && !BLUR_EIGHTH) const H: u32 = N / 2u;
+@if(!BLUR_QUARTER && !BLUR_EIGHTH) const LOG2_H: u32 = LOG2_N - 1u;
 const THREADS: u32 = 256u;
 const PI: f32 = 3.141592653589793;
 const MAX_GHOSTS: u32 = 32u;
+const MAX_BLURS: u32 = 8u;
 
+// Each member has a value per channel. Set by `GhostDraw` in lib.rs.
 struct Ghost {
-    // Ghost position relative to the image centre, as a multiple of the source's position, per
-    // channel.
-    scale: vec4<f32>,
-    // Which blur radius to read, as a fractional index into the radii, per channel.
-    bin: vec4<f32>,
-    // Intensity per channel.
+    // One over the ghost's position relative to the image centre, as a multiple of the source's.
+    inverse_scale: vec4<f32>,
+    // The ghost's blur is between this layer's and the next's,
+    layer: vec4<u32>,
+    // this far from the first to the second.
+    blend: vec4<f32>,
+    // Intensity.
     gain: vec4<f32>,
 }
 
@@ -73,6 +81,9 @@ struct Params {
     // 1 when `shrink_columns` has already averaged each column down the cells' height: `source`
     // is then the screen's width and the region's height, and `downsample` only averages rows.
     rows_shrunk: u32,
+    // Where each blur is in its layer: `.x` times a position in the full grid's texels from the
+    // image's centre, plus `.yz`, is where to read it, at most `.w`. See `BlurPlace` in lib.rs.
+    blurs: array<vec4<f32>, MAX_BLURS>,
     ghosts: array<Ghost, MAX_GHOSTS>,
 }
 
@@ -86,12 +97,13 @@ struct Params {
 // The forward spectrum, read by the multiply passes.
 @if(COMPUTE)
 @group(0) @binding(4) var<storage, read> spectrum: array<vec4<f32>>;
-// The glare kernel's spectrum: real, one value per channel.
+// The glare kernel's spectrum: real, 21 bits per channel (see `glare_at`). It is the same at
+// opposite frequencies, so only columns 0 to N / 2 are stored.
 @if(COMPUTE)
-@group(0) @binding(5) var<storage, read> glare_kernel: array<vec4<f32>>;
-// Two aperture-disk spectra, complex: `.xy` and `.zw`.
+@group(0) @binding(5) var<storage, read> glare_kernel: array<vec2<u32>>;
+// An aperture disk's spectrum at the blur grid's frequencies: complex, in half floats.
 @if(COMPUTE)
-@group(0) @binding(6) var<storage, read> disk_kernels: array<vec4<f32>>;
+@group(0) @binding(6) var<storage, read> disk_kernel: array<u32>;
 @if(COMPUTE)
 @group(1) @binding(0) var output: texture_storage_2d<rgba16float, write>;
 
@@ -332,6 +344,16 @@ fn fft_columns_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
     }
 }
 
+// The glare kernel's spectrum, for columns up to N / 2. Each channel is from -1 to 1 in 21 bits:
+// red then blue's low 11 bits, green then blue's high 10. Half floats would take the same space,
+// but their rounding showed as mottling in the dark around bright lamps.
+@if(COMPUTE)
+fn glare_at(x: u32, y: u32) -> vec3<f32> {
+    let k = glare_kernel[x * N + y];
+    let rgb = vec3(k.x & 0x1fffffu, k.y & 0x1fffffu, (k.x >> 21u) | ((k.y >> 21u) << 11u));
+    return vec3<f32>(rgb) * (1.0 / 1048575.0) - 1.0;
+}
+
 // The spectrum `s` at a frequency times the glare kernel's spectrum `k` there, given the spectrum
 // `sm` at the opposite frequency. The red and green channels share one complex FFT, but have
 // different kernels. Both kernels are real and symmetric, so with X the packed spectrum and
@@ -339,7 +361,7 @@ fn fft_columns_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
 //   R(k) = (X + X') / 2,   G(k) = (X - X') / 2i
 //   R K_r + i G K_g = X (K_r + K_g) / 2 + X' (K_r - K_g) / 2
 @if(COMPUTE)
-fn times_glare(s: vec4<f32>, sm: vec4<f32>, k: vec4<f32>) -> vec4<f32> {
+fn times_glare(s: vec4<f32>, sm: vec4<f32>, k: vec3<f32>) -> vec4<f32> {
     let conj_sm = vec2(sm.x, -sm.y);
     let rg = s.xy * (k.r + k.g) * 0.5 + conj_sm * (k.r - k.g) * 0.5;
     return vec4(rg, s.zw * k.b);
@@ -359,7 +381,7 @@ fn fft_columns_inverse_glare(@builtin(workgroup_id) group: vec3<u32>, @builtin(l
         let y = thread + j * THREADS;
         let s = spectrum[x * N + y];
         let sm = spectrum[xm * N + (N - y) % N];
-        let k = glare_kernel[x * N + y];
+        let k = glare_at(x, y);
         line[slot(y, LOG2_N)] = times_glare(s, sm, k);
         opposite[j] = times_glare(sm, s, k);
     }
@@ -422,7 +444,7 @@ fn fft_columns_glare(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_inv
         let y = thread + j * THREADS;
         let s = held[j];
         let sm = line[(N - y) % N];
-        let k = glare_kernel[x * N + y];
+        let k = glare_at(x, y);
         held[j] = times_glare(s, sm, k);
         opposite[j] = times_glare(sm, s, k);
     }
@@ -463,7 +485,7 @@ fn fft_rows_inverse_glare(@builtin(workgroup_id) group: vec3<u32>, @builtin(loca
     }
 }
 
-// The full grid's index of the half grid's frequency (x, y): the lowest H / 2 frequencies of
+// The full grid's index of the blur grid's frequency (x, y): the lowest H / 2 frequencies of
 // each sign, along each axis.
 @if(COMPUTE)
 fn full_frequency(x: u32, y: u32) -> u32 {
@@ -472,18 +494,19 @@ fn full_frequency(x: u32, y: u32) -> u32 {
     return fx * N + fy;
 }
 
-// Transforms back column `x` of the low frequencies of the spectrum times one aperture-disk
-// spectrum, in the half grid. The disk is the same for every channel, so the packed channels need
-// no separating. The factor of 1/4 makes the half grid's inverse, scaled by 1 / H per axis, match
-// the full grid's.
+// Transforms back column `x` of the low frequencies of the spectrum times an aperture disk's
+// spectrum, in the blur grid. The disk is the same for every channel, so the packed channels need
+// no separating. Scaling by (H / N)^2 makes the blur grid's inverse, scaled by 1 / H per axis,
+// match the full grid's.
 @if(COMPUTE)
-fn columns_inverse_disk(x: u32, thread: u32, swap: bool) {
+@compute @workgroup_size(256, 1, 1)
+fn fft_columns_inverse_disk(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
+    const SCALE: f32 = f32(H) / f32(N) * f32(H) / f32(N);
+    let x = group.x;
     for (var y = thread; y < H; y += THREADS) {
-        let i = full_frequency(x, y);
-        let kernels = disk_kernels[i];
-        let k = select(kernels.xy, kernels.zw, swap) * 0.25;
-        let s = spectrum[i];
-        line[slot(y, LOG2_N - 1u)] = vec4(complex_mul(s.xy, k), complex_mul(s.zw, k));
+        let k = unpack2x16float(disk_kernel[x * H + y]) * SCALE;
+        let s = spectrum[full_frequency(x, y)];
+        line[slot(y, LOG2_H)] = vec4(complex_mul(s.xy, k), complex_mul(s.zw, k));
     }
     butterflies(1.0, thread, H);
     for (var y = thread; y < H; y += THREADS) {
@@ -491,29 +514,20 @@ fn columns_inverse_disk(x: u32, thread: u32, swap: bool) {
     }
 }
 
-@if(COMPUTE)
-@compute @workgroup_size(256, 1, 1)
-fn fft_columns_inverse_disk_a(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
-    columns_inverse_disk(group.x, thread, false);
-}
-
-@if(COMPUTE)
-@compute @workgroup_size(256, 1, 1)
-fn fft_columns_inverse_disk_b(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
-    columns_inverse_disk(group.x, thread, true);
-}
-
+// Stores the blur with the image in the middle of its grid, so that reading around the image
+// never crosses the grid's edge.
 @if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn fft_rows_inverse_blur(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
     let y = group.x;
     for (var x = thread; x < H; x += THREADS) {
-        line[slot(x, LOG2_N - 1u)] = data[x * H + y];
+        line[slot(x, LOG2_H)] = data[x * H + y];
     }
     butterflies(1.0, thread, H);
+    let border = (vec2(N) - params.region) / 2u * H / N;
     for (var x = thread; x < H; x += THREADS) {
         let value = line[x] * (1.0 / f32(H));
-        textureStore(output, vec2(x, y), vec4(max(value.xyz, vec3(0.0)), 1.0));
+        textureStore(output, (vec2(x, y) + border) % H, vec4(max(value.xyz, vec3(0.0)), 1.0));
     }
 }
 
@@ -522,43 +536,39 @@ fn fft_rows_inverse_blur(@builtin(workgroup_id) group: vec3<u32>, @builtin(local
 // The image blurred by each aperture disk, over the whole grid.
 @if(COMPOSITE)
 @group(0) @binding(4) var blurs: texture_2d_array<f32>;
-@if(COMPOSITE)
-@group(0) @binding(5) var repeat_sampler: sampler;
 // The ghosts, at twice the size of the image region. Not read by `ghosts`, which draws into it.
 @if(COMPOSITE)
-@group(0) @binding(6) var ghost_texture: texture_2d<f32>;
+@group(0) @binding(5) var ghost_texture: texture_2d<f32>;
 
-// Reads the blurred image at `uv` (0 to 1 across the image), which may be outside the image:
-// the grid's border holds the light the blur spread past the image's edges.
+// Reads blur `layer` at `p`, in the full grid's texels from the image's centre.
 @if(COMPOSITE)
-fn ghost_sample(uv: vec2<f32>, bin: f32, channel: u32) -> f32 {
-    let grid = f32(params.grid);
-    let region = vec2<f32>(params.region);
-    // The border around the image, on each side. Further out, the grid wraps around.
-    let border = (grid - region) * 0.5;
-    let texel = uv * region;
-    if any(texel < -border) || any(texel > region + border) {
-        return 0.0;
-    }
-    let grid_uv = texel / grid;
-    let lo = clamp(floor(bin), 0.0, f32(params.bin_count - 1u));
-    let hi = min(lo + 1.0, f32(params.bin_count - 1u));
-    let t = clamp(bin - lo, 0.0, 1.0);
-    let a = textureSampleLevel(blurs, repeat_sampler, grid_uv, i32(lo), 0.0)[channel];
-    let b = textureSampleLevel(blurs, repeat_sampler, grid_uv, i32(hi), 0.0)[channel];
-    return mix(a, b, t);
+fn blur_sample(p: vec2<f32>, layer: u32) -> vec4<f32> {
+    let place = params.blurs[layer];
+    let uv = min(p * place.x + place.yz, vec2(place.w));
+    return textureSampleLevel(blurs, linear_sampler, uv, layer, 0.0);
 }
 
+// This runs for every ghost and channel at every pixel, so all that can be worked out beforehand
+// is, on the CPU.
 @if(COMPOSITE)
 @fragment
 fn ghosts(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
+    let position = (in.uv - 0.5) * vec2<f32>(params.region);
+    let edge = vec2(f32(params.grid) * 0.5);
     var color = vec3(0.0);
     for (var g = 0u; g < params.ghost_count; g++) {
         let ghost = params.ghosts[g];
         for (var c = 0u; c < 3u; c++) {
-            // A ghost's image is the image scaled about the centre by `scale`.
-            let ghost_uv = 0.5 + (in.uv - 0.5) / ghost.scale[c];
-            color[c] += ghost.gain[c] * ghost_sample(ghost_uv, ghost.bin[c], c);
+            // A ghost's image is the image scaled about the centre. The blurs reach past the
+            // image's edges, to the edge of the grid: it holds the light the blur spread there.
+            let p = position * ghost.inverse_scale[c];
+            if any(abs(p) > edge) {
+                continue;
+            }
+            let layer = ghost.layer[c];
+            let a = blur_sample(p, layer)[c];
+            let b = blur_sample(p, layer + 1u)[c];
+            color[c] += ghost.gain[c] * mix(a, b, ghost.blend[c]);
         }
     }
     return vec4(color, 1.0);

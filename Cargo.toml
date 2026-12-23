@@ -9,6 +9,8 @@ publish = false
 # loads .hdr skies.
 bevy = { git = "https://github.com/bevyengine/bevy", rev = "277894e176939340d808f8e277536874b20c7229", features = ["webgpu", "hdr", "exr"] }
 bytemuck = "1"
+# The ghosts' kernels are stored as half floats.
+half = { version = "2", features = ["bytemuck"] }
 # CPU FFT for building the kernels when settings change.
 rustfft = "6.4"
 # Timestamp queries for the `timing` feature. Same version as Bevy's, so the types unify.
@@ -17,8 +19,6 @@ wgpu = { version = "30", default-features = false, optional = true }
 # The demo's downloaded models have JPEG textures.
 [dev-dependencies]
 bevy = { git = "https://github.com/bevyengine/bevy", rev = "277894e176939340d808f8e277536874b20c7229", features = ["jpeg", "bluenoise_texture"] }
-# For the studio scene's half-float environment maps.
-half = "2"
 
 # The web demo reads its scene from the page's URL. Same version as Bevy's.
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]

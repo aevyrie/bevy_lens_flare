@@ -64,6 +64,8 @@ def run(env, size):
             "LF_SCENE": "sun",
             "LF_HEADLESS": "1",
             "LF_UNCAPPED": "1",
+            # Has the GPU to itself, where a gpuq daemon shares it out.
+            "LF_TIMING": "1",
             "LF_SHOTS": "1199-1199",
             "LF_TAG": "bench",
             "LF_GHOSTS": "0",

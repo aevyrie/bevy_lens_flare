@@ -35,7 +35,7 @@ use bevy::{
     image::Image,
     log::info,
     log::warn,
-    math::{UVec2, Vec2},
+    math::{UVec2, UVec4, Vec2, Vec4},
     platform::collections::{HashMap, HashSet},
     reflect::{Reflect, std_traits::ReflectDefault},
     render::{
@@ -69,6 +69,8 @@ use std::num::NonZeroU64;
 
 /// The most ghosts the shader takes. Must match `MAX_GHOSTS` in `lens_flare.wesl`.
 const MAX_GHOSTS: usize = 32;
+/// The most ghost blurs the shader has room for.
+const MAX_BLURS: usize = 8;
 /// The format of the glare and ghost blur layers.
 const LAYER_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
@@ -391,12 +393,42 @@ impl Plugin for LensFlarePlugin {
     }
 }
 
-/// One ghost, as the shader reads it.
-#[derive(ShaderType, Clone, Copy, Default)]
+/// One ghost: a value per channel in each member.
+#[derive(Clone, Copy, Default)]
 struct GpuGhost {
-    scale: bevy::math::Vec4,
-    bin: bevy::math::Vec4,
-    gain: bevy::math::Vec4,
+    /// The ghost's position relative to the image centre, as a multiple of the source's.
+    scale: Vec4,
+    /// Which blur radius to read, as a fractional index into the radii.
+    bin: Vec4,
+    /// Intensity.
+    gain: Vec4,
+}
+
+/// A ghost as the shader reads it, with everything it can work out per ghost done here.
+#[derive(ShaderType, Clone, Copy, Default)]
+struct GhostDraw {
+    inverse_scale: Vec4,
+    /// The first of the two blurs to read; the other is the next.
+    layer: UVec4,
+    /// How far from the first blur to the second.
+    blend: Vec4,
+    gain: Vec4,
+}
+
+impl GhostDraw {
+    fn new(ghost: &GpuGhost, intensity: f32, blurs: usize) -> Self {
+        let layer = ghost
+            .bin
+            .floor()
+            .clamp(Vec4::ZERO, Vec4::splat(blurs.max(2) as f32 - 2.0));
+        Self {
+            // The fourth channel is unused, and its scale is 0.
+            inverse_scale: ghost.scale.with_w(1.0).recip(),
+            layer: layer.as_uvec4(),
+            blend: (ghost.bin - layer).clamp(Vec4::ZERO, Vec4::ONE),
+            gain: ghost.gain * intensity,
+        }
+    }
 }
 
 #[derive(ShaderType, Clone, Default)]
@@ -410,7 +442,29 @@ struct Params {
     compress: u32,
     /// 1 when `shrink_columns` runs first (see [`shrunk_columns_size`]).
     rows_shrunk: u32,
-    ghosts: [GpuGhost; MAX_GHOSTS],
+    /// Where each blur is in its layer (see [`blur_place`]).
+    blurs: [Vec4; MAX_BLURS],
+    ghosts: [GhostDraw; MAX_GHOSTS],
+}
+
+/// How the ghosts read a blur made on a `size` grid: the scale, offset and limit that take a
+/// position in the full grid's texels, from the image's centre, to texture coordinates.
+///
+/// The blur's texel `i` holds the full grid's texel `i * n / size`, so their centres line up. The
+/// shader's `fft_rows_inverse_blur` puts the image's corner `border` texels in. A blur smaller than
+/// `n / 2`, the layers' size, fills only a corner of its layer: the limit stops reads at its edge.
+fn blur_place(n: u32, size: u32, region: UVec2) -> Vec4 {
+    let layer = (n / 2) as f32;
+    let scale = size as f32 / n as f32;
+    let border = ((UVec2::splat(n) - region) / 2 * size / n).as_vec2();
+    let centre = region.as_vec2() * 0.5;
+    let offset = (border + 0.5 + (centre - 0.5) * scale) / layer;
+    Vec4::new(
+        scale / layer,
+        offset.x,
+        offset.y,
+        (size as f32 - 0.5) / layer,
+    )
 }
 
 /// What the kernels depend on. When it changes, they are rebuilt.
@@ -431,10 +485,8 @@ struct ViewKernels {
     key: KernelKey,
     /// The glare kernel's spectrum.
     glare: Buffer,
-    /// Aperture-disk spectra, two per buffer.
-    disks: Vec<Buffer>,
-    /// The number of aperture-disk radii.
-    bin_count: u32,
+    /// Each aperture disk's spectrum, with the size of the grid it is transformed back at.
+    disks: Vec<(u32, Buffer)>,
     /// Ghosts, with their blur radius as an index into the radii.
     ghosts: Vec<GpuGhost>,
     /// The grid the forward FFT runs on, which then holds the image's spectrum.
@@ -629,10 +681,10 @@ fn prepare_kernels(
             start.elapsed()
         );
 
-        let storage = |label: &'static str, data: &[[f32; 4]]| {
+        let storage = |label: &'static str, contents: &[u8]| {
             render_device.create_buffer_with_data(&BufferInitDescriptor {
                 label: Some(label),
-                contents: bytemuck::cast_slice(data),
+                contents,
                 usage: BufferUsages::STORAGE,
             })
         };
@@ -655,13 +707,20 @@ fn prepare_kernels(
                 key,
                 glare: storage(
                     "lens_flare_glare_kernel",
-                    &column_major(&kernels.glare, n as usize),
+                    bytemuck::cast_slice(&pack_glare(&kernels.glare, n as usize)),
                 ),
                 disks: disks
                     .iter()
-                    .map(|pair| storage("lens_flare_disk_kernels", &column_major(pair, n as usize)))
+                    .map(|(size, spectrum)| {
+                        let packed: Vec<[half::f16; 2]> = spectrum
+                            .iter()
+                            .map(|c| [c.re, c.im].map(half::f16::from_f32))
+                            .collect();
+                        let buffer =
+                            storage("lens_flare_disk_kernel", bytemuck::cast_slice(&packed));
+                        (*size as u32, buffer)
+                    })
                     .collect(),
-                bin_count: ghosts.radii.len() as u32,
                 ghosts: ghosts.ghosts,
                 spectrum,
                 scratch,
@@ -670,9 +729,18 @@ fn prepare_kernels(
     }
 }
 
-/// A row-major `n` x `n` grid stored column by column, as the shader keeps its grids.
-fn column_major(grid: &[[f32; 4]], n: usize) -> Vec<[f32; 4]> {
-    (0..n * n).map(|i| grid[(i % n) * n + i / n]).collect()
+/// The glare kernel's spectrum as the shader's `glare_at` reads it: columns 0 to `n / 2`, one after
+/// another, with 21 bits per channel. The other columns mirror them. The kernel has unit energy
+/// and is nowhere negative, so its spectrum is from -1 to 1.
+fn pack_glare(spectrum: &[[f32; 4]], n: usize) -> Vec<[u32; 2]> {
+    let pack = |v: f32| ((v.clamp(-1.0, 1.0) as f64 + 1.0) * 1048575.0).round() as u32;
+    (0..=n / 2)
+        .flat_map(|x| (0..n).map(move |y| spectrum[y * n + x]))
+        .map(|[r, g, b, _]| {
+            let (r, g, b) = (pack(r), pack(g), pack(b));
+            [r | (b << 21), g | ((b >> 11) << 21)]
+        })
+        .collect()
 }
 
 fn prepare_textures(
@@ -710,7 +778,7 @@ fn prepare_textures(
         let region = kernels.key.region;
         let half = kernels.key.n / 2;
         // Two layers at least, so the view is always an array.
-        let blur_layers = kernels.bin_count.max(2);
+        let blur_layers = (kernels.disks.len() as u32).max(2);
         let clamped = (extracted.settings.fireflies == Fireflies::Clamp).then(|| {
             texture(
                 "lens_flare_clamped",
@@ -744,8 +812,6 @@ pub struct LensFlarePipeline {
     output_layout: BindGroupLayoutDescriptor,
     composite_layout: BindGroupLayoutDescriptor,
     sampler: Sampler,
-    /// For the blurs, which wrap around the grid like the FFT does.
-    repeat_sampler: Sampler,
     shader: Handle<Shader>,
     fullscreen_shader: FullscreenShader,
     /// Pipelines for each FFT grid size, queued on first use.
@@ -756,6 +822,14 @@ pub struct LensFlarePipeline {
     ghosts: Option<CachedRenderPipelineId>,
 }
 
+/// The grids a ghost blur can be transformed back at (see [`psf::blur_grid_size`]): the full
+/// grid's size over the blur's, and the shader def for it.
+const BLUR_GRIDS: [(u32, Option<&'static str>); 3] = [
+    (2, None),
+    (4, Some("BLUR_QUARTER")),
+    (8, Some("BLUR_EIGHTH")),
+];
+
 #[derive(Clone, Copy)]
 struct ComputePipelines {
     rows_forward: CachedComputePipelineId,
@@ -763,9 +837,8 @@ struct ComputePipelines {
     columns_inverse_glare: CachedComputePipelineId,
     columns_glare: CachedComputePipelineId,
     rows_inverse_glare: CachedComputePipelineId,
-    columns_inverse_disk_a: CachedComputePipelineId,
-    columns_inverse_disk_b: CachedComputePipelineId,
-    rows_inverse_blur: CachedComputePipelineId,
+    /// The ghost blurs' columns and rows, for each of [`BLUR_GRIDS`].
+    blurs: [(CachedComputePipelineId, CachedComputePipelineId); BLUR_GRIDS.len()],
     clamp_fireflies: CachedComputePipelineId,
     shrink_columns: CachedComputePipelineId,
 }
@@ -809,7 +882,6 @@ fn init_pipeline(
                 sampler(SamplerBindingType::Filtering),
                 texture_2d(TextureSampleType::Float { filterable: true }),
                 texture_2d_array(TextureSampleType::Float { filterable: true }),
-                sampler(SamplerBindingType::Filtering),
                 texture_2d(TextureSampleType::Float { filterable: true }),
             ),
         ),
@@ -818,14 +890,6 @@ fn init_pipeline(
         label: Some("lens_flare_sampler"),
         mag_filter: FilterMode::Linear,
         min_filter: FilterMode::Linear,
-        ..default()
-    });
-    let repeat_sampler = render_device.create_sampler(&SamplerDescriptor {
-        label: Some("lens_flare_repeat_sampler"),
-        mag_filter: FilterMode::Linear,
-        min_filter: FilterMode::Linear,
-        address_mode_u: bevy::render::render_resource::AddressMode::Repeat,
-        address_mode_v: bevy::render::render_resource::AddressMode::Repeat,
         ..default()
     });
     let shader = match &shader_path.0 {
@@ -837,7 +901,6 @@ fn init_pipeline(
         output_layout,
         composite_layout,
         sampler,
-        repeat_sampler,
         shader,
         fullscreen_shader: fullscreen_shader.clone(),
         compute: Vec::new(),
@@ -857,8 +920,9 @@ fn prepare_pipelines(
         if pipeline.compute.iter().any(|(size, _)| *size == n) {
             continue;
         }
-        let queue = |entry: &'static str, with_output: bool| {
+        let queue_with = |entry: &'static str, with_output: bool, def: Option<&'static str>| {
             let mut shader_defs: Vec<ShaderDefVal> = vec!["COMPUTE".into()];
+            shader_defs.extend(def.map(ShaderDefVal::from));
             match n {
                 1024 => shader_defs.push("FFT_1024".into()),
                 2048 => shader_defs.push("FFT_2048".into()),
@@ -878,15 +942,19 @@ fn prepare_pipelines(
                 ..default()
             })
         };
+        let queue = |entry, with_output| queue_with(entry, with_output, None);
         let pipelines = ComputePipelines {
             rows_forward: queue("fft_rows_forward", false),
             columns_forward: queue("fft_columns_forward", false),
             columns_inverse_glare: queue("fft_columns_inverse_glare", false),
             columns_glare: queue("fft_columns_glare", false),
             rows_inverse_glare: queue("fft_rows_inverse_glare", true),
-            columns_inverse_disk_a: queue("fft_columns_inverse_disk_a", false),
-            columns_inverse_disk_b: queue("fft_columns_inverse_disk_b", false),
-            rows_inverse_blur: queue("fft_rows_inverse_blur", true),
+            blurs: BLUR_GRIDS.map(|(_, def)| {
+                (
+                    queue_with("fft_columns_inverse_disk", false, def),
+                    queue_with("fft_rows_inverse_blur", true, def),
+                )
+            }),
             clamp_fireflies: queue("clamp_fireflies", true),
             shrink_columns: queue("shrink_columns", true),
         };
@@ -964,9 +1032,6 @@ pub fn lens_flare<const AFTER_TAA: bool>(
         Some(columns_inverse_glare),
         Some(columns_glare),
         Some(rows_inverse_glare),
-        Some(columns_inverse_disk_a),
-        Some(columns_inverse_disk_b),
-        Some(rows_inverse_blur),
         Some(clamp_fireflies),
         Some(shrink_columns),
         Some(composite),
@@ -977,9 +1042,6 @@ pub fn lens_flare<const AFTER_TAA: bool>(
         get(ids.columns_inverse_glare),
         get(ids.columns_glare),
         get(ids.rows_inverse_glare),
-        get(ids.columns_inverse_disk_a),
-        get(ids.columns_inverse_disk_b),
-        get(ids.rows_inverse_blur),
         get(ids.clamp_fireflies),
         get(ids.shrink_columns),
         pipeline
@@ -995,10 +1057,17 @@ pub fn lens_flare<const AFTER_TAA: bool>(
         return;
     };
 
+    let blurs = ids
+        .blurs
+        .map(|(columns, rows)| Some((get(columns)?, get(rows)?)));
+    if blurs.iter().any(Option::is_none) {
+        return;
+    }
+
     // Ghost brightness is applied here, so that changing it needs no new kernels. With no ghosts,
     // their blurs are skipped.
     let bin_count = if settings.ghost_intensity > 0.0 {
-        kernels.bin_count
+        kernels.disks.len() as u32
     } else {
         0
     };
@@ -1016,11 +1085,15 @@ pub fn lens_flare<const AFTER_TAA: bool>(
         rows_shrunk: textures.rows.is_some() as u32,
         ..default()
     };
+    for (bin, (size, _)) in kernels.disks.iter().enumerate() {
+        params.blurs[bin] = blur_place(n, *size, kernels.key.region);
+    }
     for (slot, ghost) in params.ghosts.iter_mut().zip(&kernels.ghosts) {
-        *slot = GpuGhost {
-            gain: ghost.gain * settings.ghost_intensity.max(0.0),
-            ..*ghost
-        };
+        *slot = GhostDraw::new(
+            ghost,
+            settings.ghost_intensity.max(0.0),
+            kernels.disks.len(),
+        );
     }
     let render_device = ctx.render_device().clone();
     let mut uniform = UniformBuffer::from(params);
@@ -1116,10 +1189,10 @@ pub fn lens_flare<const AFTER_TAA: bool>(
     let inverse_disks: Vec<_> = kernels
         .disks
         .iter()
-        .map(|disks| compute_group(&kernels.scratch, &kernels.spectrum, disks))
+        .map(|(_, disk)| compute_group(&kernels.scratch, &kernels.spectrum, disk))
         .collect();
     let glare_output = output(&textures.glare, 0);
-    let blur_outputs: Vec<_> = (0..kernels.bin_count)
+    let blur_outputs: Vec<_> = (0..kernels.disks.len() as u32)
         .map(|layer| output(&textures.blurs, layer))
         .collect();
     let blurs_view = textures.blurs.texture.create_view(&TextureViewDescriptor {
@@ -1138,7 +1211,6 @@ pub fn lens_flare<const AFTER_TAA: bool>(
                 &pipeline.sampler,
                 &textures.glare.default_view,
                 &blurs_view,
-                &pipeline.repeat_sampler,
                 ghosts,
             )),
         )
@@ -1215,19 +1287,17 @@ pub fn lens_flare<const AFTER_TAA: bool>(
             pass.set_pipeline(rows_inverse_glare);
             pass.dispatch_workgroups(region.y, 1, 1);
         }
-        let half = n / 2;
-        for bin in 0..bin_count as usize {
-            let columns = if bin % 2 == 0 {
-                columns_inverse_disk_a
-            } else {
-                columns_inverse_disk_b
+        for (bin, (size, _)) in kernels.disks.iter().enumerate().take(bin_count as usize) {
+            let grid = BLUR_GRIDS.iter().position(|(over, _)| n / over == *size);
+            let Some((columns, rows)) = grid.and_then(|grid| blurs[grid]) else {
+                continue;
             };
-            pass.set_bind_group(0, &inverse_disks[bin / 2], &[]);
+            pass.set_bind_group(0, &inverse_disks[bin], &[]);
             pass.set_bind_group(1, &blur_outputs[bin], &[]);
             pass.set_pipeline(columns);
-            pass.dispatch_workgroups(half, 1, 1);
-            pass.set_pipeline(rows_inverse_blur);
-            pass.dispatch_workgroups(half, 1, 1);
+            pass.dispatch_workgroups(*size, 1, 1);
+            pass.set_pipeline(rows);
+            pass.dispatch_workgroups(*size, 1, 1);
         }
     }
     if bin_count > 0 {
@@ -1317,6 +1387,25 @@ mod tests {
         let region = image_region(1024, size);
         let at_f8 = glare_fraction(&LensFlare::default(), 1024, region);
         assert!((0.02..0.04).contains(&at_f8), "{at_f8}");
+    }
+
+    /// Every value comes back from [`pack_glare`] to within half a step, whichever channel it's in.
+    #[test]
+    fn packed_glare_unpacks() {
+        let n = 4;
+        let value = |i: usize| ((i * 37 % 101) as f32 / 50.0 - 1.0).clamp(-1.0, 1.0);
+        let spectrum: Vec<[f32; 4]> = (0..n * n)
+            .map(|i| [value(i), value(i + 5), value(i + 11), 0.0])
+            .collect();
+        for (i, [x, y]) in pack_glare(&spectrum, n).into_iter().enumerate() {
+            let source = spectrum[(i % n) * n + i / n];
+            // As in `glare_at`.
+            let rgb = [x & 0x1fffff, y & 0x1fffff, (x >> 21) | ((y >> 21) << 11)];
+            for c in 0..3 {
+                let unpacked = rgb[c] as f64 / 1048575.0 - 1.0;
+                assert!((unpacked - source[c] as f64).abs() < 5e-7, "{i} {c}");
+            }
+        }
     }
 
     /// The halo puts the same light into the image on every grid and at every starburst size,
