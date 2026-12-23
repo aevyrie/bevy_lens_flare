@@ -294,7 +294,7 @@ footer a{color:#fff}
   <div class="split rev">
     <div>
       <h2>Performance</h2>
-      <p>With the default grid, the lens flare costs about the same as Bloom at 1080p and less at 4K. Bloom's own look, computed by FFT, costs about half as much as Bloom at 1080p and two thirds at 4K. On the M5, Bloom's time at 1080p ranged from 0.42 to 0.56 ms between runs.</p>
+      <p>With the default grid, the lens flare costs about the same as Bloom at 1080p and less at 4K. Bloom's own look, computed by FFT, costs about half as much as Bloom at 1080p and two thirds at 4K. On the M5, Bloom's time at 1080p ranged from 0.42 to 0.68 ms between runs.</p>
       <div class="seg" id="machines" role="group" aria-label="Machine"></div>
       <table class="perf" id="bars"></table>
       <p class="cap" id="benchCap"></p>
@@ -340,7 +340,7 @@ App::new()
         <thead><tr><th>Field</th><th>Default</th><th>What it sets</th></tr></thead>
         <tbody id="settings"></tbody>
       </table></div>
-      <p class="cap">Intensity and ghost brightness can change every frame at no extra cost. Changing the aperture, halo, f-number, lens or grid rebuilds the kernel on the CPU. This takes 0.1 to 0.9 s, depending on the grid size.</p>
+      <p class="cap">Intensity and ghost brightness can change every frame at no extra cost. Changing the aperture, halo, starburst size or grid rebuilds the glare kernel on the CPU. This takes from under 0.1 s on the 512 grid to 0.7 s on the 2048 grid. With ghosts on, a change of lens, f-number or field of view can also rebuild their blurs, which takes about as long.</p>
     </div>
   </div>
 </div></section>
@@ -380,7 +380,7 @@ const pipe=[
   ['Shrink','The HDR image is averaged down into one corner of the square grid. Each grid cell covers a whole number of screen pixels, and every pixel counts exactly once. The rest of the grid stays empty, so that glare near one edge of the image does not wrap around to the opposite edge.'],
   ['Transform','An FFT turns the grid into frequencies, first along the rows and then along the columns. Empty rows are skipped.'],
   ['Glare','The frequencies are multiplied by those of the glare pattern. An FFT then turns the result back into an image of the glare.'],
-  ['Ghost blurs','If ghosts are on, six blurred copies of the image are made the same way. Each one is blurred by the aperture shape at a different size.'],
+  ['Ghost blurs','If ghosts are on, up to twelve blurred copies of the image are made the same way. Each one is blurred by the aperture shape at a different size. With an odd number of blades, some ghosts show the aperture upside down, so they have copies of their own.'],
   ['Composite','A full-screen pass scales the glare up to the screen with a smooth cubic filter, adds it to the image and takes the same amount of light away from each pixel, so the total light stays the same. Each ghost is drawn as an enlarged or shrunk, flipped copy of the image, using the blurred copy that matches it.']
 ];
 const acc=[['Point sources','6.1%','1.1%','0.9995'],['Sun','6.5%','1.1%','0.9995']];
@@ -435,7 +435,7 @@ const showBench=i=>{
   const cell=t=>`<td><div class="b"><i style="--v:${t/max}"></i>${t.toFixed(2)}</div></td>`;
   $('bars').innerHTML=`<colgroup><col class="name">${sizes.map(()=>'<col>').join('')}</colgroup><thead><tr><th scope="col">GPU time, ms</th>${sizes.map(z=>`<th scope="col">${names[z]||z}</th>`).join('')}</tr></thead>`
     +groups.map(([title,rows])=>`<tbody><tr><th scope="rowgroup" colspan="${sizes.length+1}">${title}</th></tr>`+rows.filter(([id])=>times[id]).map(([id,label,kind])=>`<tr class="${kind||''}"><th scope="row">${label}</th>${sizes.map(z=>cell(times[id][z])).join('')}</tr>`).join('')+'</tbody>').join('');
-  $('benchCap').textContent=`${m.machine} (${m.gpu}, ${m.backend}), ${m.date}, commit ${m.commit}. Median of ${m.runs} runs of 1200 frames of the sun scene, with no frame cap: at 60 fps the GPU lowers its clock and times swing.`;
+  $('benchCap').textContent=`${m.machine} (${m.gpu}, ${m.backend}), ${m.date}, commit ${m.commit}. Median of ${m.runs} runs of 1200 frames of the sun scene, with no frame cap: at 60 fps the GPU lowers its clock and times swing.${m.note?' '+m.note:''}`;
   for(const b of $('machines').children)b.setAttribute('aria-pressed',b.dataset.i==i);
 };
 if(bench.length){

@@ -78,12 +78,12 @@ window.BENCH = [
     "label": "Lens flare, 1024",
     "detail": "with ghosts",
     "ms": {
-     "1920x1080": 1.13,
-     "3840x2160": 1.788
+     "1920x1080": 1.284,
+     "3840x2160": 1.997
     },
     "median_of_medians": {
-     "1920x1080": 1.171,
-     "3840x2160": 2.181
+     "1920x1080": 1.316,
+     "3840x2160": 2.375
     }
    },
    {
@@ -91,14 +91,15 @@ window.BENCH = [
     "label": "Lens flare, 512",
     "detail": "with ghosts",
     "ms": {
-     "1920x1080": 0.448,
-     "3840x2160": 1.114
+     "1920x1080": 0.502,
+     "3840x2160": 1.283
     },
     "median_of_medians": {
-     "1920x1080": 0.467,
-     "3840x2160": 1.289
+     "1920x1080": 0.542,
+     "3840x2160": 1.537
     }
    }
-  ]
+  ],
+  "note": "The rows with ghosts were timed again at commit a4358f4."
  }
 ];
