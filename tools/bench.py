@@ -7,8 +7,8 @@ Builds the `lens_flare_eval` example with the `timing` feature, then times each 
 1920x1080 and 3840x2160. Each run renders 1200 frames of the procedural sun scene offscreen with
 no frame cap (at a frame cap the GPU lowers its clock and times swing), and logs the median GPU
 time of every 120 frames. The report shows the median of those over all of a setting's runs; the
-lowest is recorded too (`ms`). Bloom's times vary more from run to run than the lens flare's, so
-comparing the lowest favours it.
+lowest is recorded too (`ms`). At 1080p Bloom's times vary more from run to run than the lens
+flare's, so comparing the lowest favours it.
 
 Bevy's Bloom is timed in the same program, with the same timestamps around its passes as the lens
 flare (see `src/timing.rs`).

@@ -128,7 +128,7 @@ footer a{color:#fff}
   </div>
   <video src="studio-shots.mp4" poster="studio-flare.jpg" autoplay loop muted playsinline aria-label="A red Porsche 911 under a showroom's spotlights, each shot through a different lens: the spotlights throw six-, ten- and nine-point stars, and the telephoto adds purple ghosts. A bright panel behind the car glares around its nose. A low slide and pan past a row of pillars, the sun blinking out behind each one and its ghost crossing the other way. Then the car in sunlight, the sun's reflection running over the rear quarter and flaring red"></video>
   <div class="figs">
-    <div><b class="r">0.47 ms</b><span>at 1080p with the default grid, close to Bevy's Bloom at 0.42 ms, and 1.26 ms at 4K against Bloom's 1.51, on a base MacBook Air (M5, 10-core GPU). The 512 grid takes 0.26 and 0.96 ms.</span></div>
+    <div><b class="r">0.46 ms</b><span>at 1080p with the default grid, about the same as Bevy's Bloom at 0.50 ms, and 1.27 ms at 4K against Bloom's 1.49, on a base MacBook Air (M5, 10-core GPU). The 512 grid takes 0.26 and 0.97 ms.</span></div>
     <div><b>6%</b><span>from an exact convolution at full resolution, and the image's total brightness stays within 0.1%</span></div>
   </div>
 </div></header>
@@ -292,7 +292,7 @@ footer a{color:#fff}
   <div class="split rev">
     <div>
       <h2>Performance</h2>
-      <p>GPU time for the whole effect, at 1080p and 4K. With the default grid it costs about the same as Bloom at 1080p and less at 4K. The 512 grid costs about half as much as Bloom at 1080p and two thirds at 4K. Each run renders 1200 frames with no frame cap, since at a 60 fps cap the GPU lowers its clock and times swing. A value is the lowest median of 120 frames over three runs; higher ones come from other work on the machine.</p>
+      <p>GPU time for the whole effect, at 1080p and 4K. With the default grid it costs about the same as Bloom at 1080p and less at 4K. The 512 grid costs about half as much as Bloom at 1080p and two thirds at 4K. Each run renders 1200 frames with no frame cap, since at a 60 fps cap the GPU lowers its clock and times swing. Each run gives a median for every 120 frames, and a value is the median of those over all runs. At 1080p Bloom's times vary more from run to run than the lens flare's.</p>
       <div class="seg" id="machines" role="group" aria-label="Machine"></div>
       <div id="bars"></div>
       <p class="cap" id="benchCap"></p>
@@ -423,9 +423,9 @@ const bench=window.BENCH||[];
 const kind={bloom:'ref',lf1024:'me'};
 const showBench=i=>{
   const m=bench[i],sizes=Object.keys(m.results[0].ms);
-  const max=Math.max(...m.results.flatMap(r=>Object.values(r.ms)));
-  $('bars').innerHTML=sizes.map(sz=>`<h3 style="margin-top:18px">${sz.replace('x','×')}</h3><div class="bars">`+m.results.map(r=>`<div class="bar ${kind[r.id]||''}"><span>${r.label}<small>${r.detail}</small></span><div class="t"><i style="width:${r.ms[sz]/max*100}%"></i></div><em>${r.ms[sz].toFixed(2)} ms</em></div>`).join('')+'</div>').join('');
-  $('benchCap').textContent=`${m.machine} (${m.gpu}, ${m.backend}), ${m.date}, commit ${m.commit}. Each value is the lowest median of 120 frames over ${m.runs} runs. Bloom is timed in the same program, around its own passes. The lens flare is timed in the sun scene; Bloom's cost does not depend on the scene.`;
+  const max=Math.max(...m.results.flatMap(r=>Object.values(r.median_of_medians)));
+  $('bars').innerHTML=sizes.map(sz=>`<h3 style="margin-top:18px">${sz.replace('x','×')}</h3><div class="bars">`+m.results.map(r=>`<div class="bar ${kind[r.id]||''}"><span>${r.label}<small>${r.detail}</small></span><div class="t"><i style="width:${r.median_of_medians[sz]/max*100}%"></i></div><em>${r.median_of_medians[sz].toFixed(2)} ms</em></div>`).join('')+'</div>').join('');
+  $('benchCap').textContent=`${m.machine} (${m.gpu}, ${m.backend}), ${m.date}, commit ${m.commit}. Each value is the median over ${m.runs} runs. Bloom is timed in the same program, around its own passes. The lens flare is timed in the sun scene; Bloom's cost does not depend on the scene.`;
   for(const b of $('machines').children)b.setAttribute('aria-pressed',b.dataset.i==i);
 };
 if(bench.length){
