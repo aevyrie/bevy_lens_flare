@@ -72,14 +72,16 @@ button:focus-visible,a:focus-visible,.cmp:focus-within{outline:2px solid var(--r
 .pipe p{font-size:15px;color:var(--dim);margin:0}
 .pipe small{display:block;font-size:13px;color:var(--red);font-weight:600;margin-bottom:6px}
 
-.bars{display:grid;gap:14px;margin:20px 0 8px}
-.bar{display:grid;grid-template-columns:minmax(0,11em) minmax(0,1fr) 7em;gap:14px;align-items:center;font-size:15px}
-.bar .t{position:relative;height:26px}
-.bar i{position:absolute;inset:0 auto 0 0;background:var(--dim);border-radius:2px}
-.bar.me i{background:var(--red)}
-.bar.ref i{background:var(--ink)}
-.bar em{font-style:normal;text-align:right;font-variant-numeric:tabular-nums;font-weight:600}
-.bar span small{display:block;color:var(--dim);font-size:13px}
+.perf{width:100%;table-layout:fixed;border-collapse:collapse;font-size:15px;margin:16px 0 10px}
+.perf th,.perf td{border:0;padding:3px 0;text-align:left;font-weight:400;vertical-align:middle}
+.perf col.name{width:36%}
+.perf tbody th{color:var(--ink)}
+.perf thead th{color:var(--dim);font-size:13px;padding-bottom:0}
+.perf tbody th[colspan]{font-weight:600;padding-top:14px}
+.perf .b{display:flex;align-items:center;gap:8px;font-variant-numeric:tabular-nums}
+.perf i{flex:none;height:12px;width:calc((100% - 3.4em)*var(--v));background:var(--dim);border-radius:0 4px 4px 0}
+.perf .me i{background:var(--red)}.perf .me th,.perf .me td{font-weight:600}
+.perf .ref i{background:var(--ink)}
 
 table{border-collapse:collapse;width:100%;font-size:15px}
 th,td{text-align:left;padding:10px 14px 10px 0;border-bottom:1px solid var(--line);vertical-align:top}
@@ -108,7 +110,7 @@ li::marker{color:var(--red)}
 footer{background:#000;color:#a3a3aa;font-size:14px}
 footer a{color:#fff}
 @media(max-width:900px){.split,.split.rev{grid-template-columns:minmax(0,1fr)}.pipe{grid-template-columns:minmax(0,1fr)}.pipe div+div{padding-left:0;border-left:0;border-top:1px solid var(--line)}.limits{grid-template-columns:minmax(0,1fr) minmax(0,1fr)}.hero .top{grid-template-columns:minmax(0,1fr)}}
-@media(max-width:600px){.figs,.why{grid-template-columns:minmax(0,1fr)}.limits{grid-template-columns:minmax(0,1fr)}.bar{grid-template-columns:minmax(0,1fr) 7em}.bar .t{grid-column:1/-1;grid-row:2}table{font-size:13px}}
+@media(max-width:600px){.figs,.why{grid-template-columns:minmax(0,1fr)}.limits{grid-template-columns:minmax(0,1fr)}table{font-size:13px}}
 </style>
 </head>
 <body>
@@ -292,9 +294,9 @@ footer a{color:#fff}
   <div class="split rev">
     <div>
       <h2>Performance</h2>
-      <p>GPU time for the whole effect, at 1080p and 4K. With the default grid it costs about the same as Bloom at 1080p and less at 4K. The 512 grid costs about half as much as Bloom at 1080p and two thirds at 4K. Each run renders 1200 frames with no frame cap, since at a 60 fps cap the GPU lowers its clock and times swing. Each run gives a median for every 120 frames, and a value is the median of those over all runs. At 1080p Bloom's times vary more from run to run than the lens flare's.</p>
+      <p>With the default grid, the lens flare costs about the same as Bloom at 1080p and less at 4K. Bloom's own look, computed by FFT, costs about half as much as Bloom at 1080p and two thirds at 4K. On the M5, Bloom's time at 1080p ranged from 0.42 to 0.56 ms between runs.</p>
       <div class="seg" id="machines" role="group" aria-label="Machine"></div>
-      <div id="bars"></div>
+      <table class="perf" id="bars"></table>
       <p class="cap" id="benchCap"></p>
     </div>
     <div>
@@ -420,12 +422,20 @@ const $=id=>document.getElementById(id);
 $('pipe').innerHTML=pipe.map(([h,p],i)=>`<div><small>Step ${i+1}</small><h3>${h}</h3><p>${p}</p></div>`).join('');
 $('acc').innerHTML=acc.map(r=>`<tr>${r.map((c,i)=>`<td${i?' class="n"':''}>${c}</td>`).join('')}</tr>`).join('');
 const bench=window.BENCH||[];
-const kind={bloom:'ref',lf1024:'me'};
+const groups=[
+  ["Bloom's look",[['bloom',"Bevy's Bloom",'ref'],['bloomlook512','By FFT']]],
+  ['Lens flare',[['lf512','512 grid'],['lf1024','1024, default','me'],['lf2048','2048 grid']]],
+  ['Lens flare with ghosts',[['lf512g','512 grid'],['lf1024g','1024 grid']]]
+];
 const showBench=i=>{
-  const m=bench[i],sizes=Object.keys(m.results[0].ms);
-  const max=Math.max(...m.results.flatMap(r=>Object.values(r.median_of_medians)));
-  $('bars').innerHTML=sizes.map(sz=>`<h3 style="margin-top:18px">${sz.replace('x','×')}</h3><div class="bars">`+m.results.map(r=>`<div class="bar ${kind[r.id]||''}"><span>${r.label}<small>${r.detail}</small></span><div class="t"><i style="width:${r.median_of_medians[sz]/max*100}%"></i></div><em>${r.median_of_medians[sz].toFixed(2)} ms</em></div>`).join('')+'</div>').join('');
-  $('benchCap').textContent=`${m.machine} (${m.gpu}, ${m.backend}), ${m.date}, commit ${m.commit}. Each value is the median over ${m.runs} runs. Bloom is timed in the same program, around its own passes. The lens flare is timed in the sun scene; Bloom's cost does not depend on the scene.`;
+  const m=bench[i],sizes=Object.keys(m.results[0].ms),names={'1920x1080':'1080p','3840x2160':'4K'};
+  const times=Object.fromEntries(m.results.map(r=>[r.id,r.median_of_medians]));
+  // Both sizes share one scale, so their bars can be compared.
+  const max=Math.max(...Object.values(times).flatMap(t=>Object.values(t)));
+  const cell=t=>`<td><div class="b"><i style="--v:${t/max}"></i>${t.toFixed(2)}</div></td>`;
+  $('bars').innerHTML=`<colgroup><col class="name">${sizes.map(()=>'<col>').join('')}</colgroup><thead><tr><th scope="col">GPU time, ms</th>${sizes.map(z=>`<th scope="col">${names[z]||z}</th>`).join('')}</tr></thead>`
+    +groups.map(([title,rows])=>`<tbody><tr><th scope="rowgroup" colspan="${sizes.length+1}">${title}</th></tr>`+rows.filter(([id])=>times[id]).map(([id,label,kind])=>`<tr class="${kind||''}"><th scope="row">${label}</th>${sizes.map(z=>cell(times[id][z])).join('')}</tr>`).join('')+'</tbody>').join('');
+  $('benchCap').textContent=`${m.machine} (${m.gpu}, ${m.backend}), ${m.date}, commit ${m.commit}. Median of ${m.runs} runs of 1200 frames of the sun scene, with no frame cap: at 60 fps the GPU lowers its clock and times swing.`;
   for(const b of $('machines').children)b.setAttribute('aria-pressed',b.dataset.i==i);
 };
 if(bench.length){
