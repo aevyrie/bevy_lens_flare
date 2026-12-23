@@ -22,7 +22,8 @@ cost, with comparisons to Bloom. It is built from `report/` on every push to `ma
   blur, taken from Bloom's mip chain, and `Fireflies::Bloom`, Bloom's dimming of bright pixels.
 - It runs before temporal antialiasing by default, so TAA smooths the glare itself: small, very
   bright lights flare steadily and keep their glare. `after_taa: true` runs it after, like Bloom.
-  With depth of field it always runs after both, so the flare itself stays sharp.
+  With depth of field or motion blur it always runs after them, so they don't blur the flare. It is
+  then corrected for the light TAA takes from bright lights, and stays as steady.
   `Fireflies::Clamp` keeps single glinting pixels from flaring.
 
 ```rust

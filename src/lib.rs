@@ -4,6 +4,7 @@
 //! how it works.
 
 mod lens;
+mod light;
 mod psf;
 #[cfg(feature = "timing")]
 pub mod timing;
@@ -13,6 +14,7 @@ pub use psf::{Aperture, Obstruction};
 use std::sync::Arc;
 
 use bevy::{
+    anti_alias::taa::TemporalAntiAliasing,
     app::{App, Plugin, PostUpdate, SubApp},
     asset::{
         AssetEvent, AssetId, AssetServer, Assets, Handle, embedded_asset,
@@ -38,7 +40,10 @@ use bevy::{
     log::warn,
     math::{UVec2, UVec4, Vec2, Vec4},
     platform::collections::{HashMap, HashSet},
-    post_process::dof::{DepthOfField, DepthOfFieldPlugin},
+    post_process::{
+        dof::{DepthOfField, DepthOfFieldPlugin},
+        motion_blur::MotionBlur,
+    },
     reflect::{Reflect, std_traits::ReflectDefault},
     render::{
         Render, RenderApp, RenderStartup, RenderSystems,
@@ -53,7 +58,7 @@ use bevy::{
             RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler,
             SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType, StorageTextureAccess,
             StoreOp, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
-            TextureUsages, TextureViewDescriptor, TextureViewDimension, UniformBuffer,
+            TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension, UniformBuffer,
             binding_types::{
                 sampler, storage_buffer_read_only_sized, storage_buffer_sized, texture_2d,
                 texture_2d_array, texture_storage_2d, uniform_buffer,
@@ -103,13 +108,13 @@ const LAYER_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 /// This replaces [`Bloom`](bevy::post_process::bloom::Bloom); don't use both on one camera.
 ///
 /// By default it runs before temporal antialiasing, so the glare itself goes through TAA. TAA
-/// doesn't fully settle small, very bright lights: its sub-pixel jitter catches a different share
-/// of each one every frame. Glare computed after TAA pulses with them, and TAA, which averages
-/// frames after compressing them (`x / (1 + x)`), also takes some of their light while the camera
-/// moves. In the showroom example, glare run before TAA changed 1.0% from frame to frame against
-/// 5.7% after it, and kept 10 to 25% more light in a pan past the lamps. Run before TAA, glare
-/// can trail behind a fast-moving light through TAA's history. Set
-/// [`after_taa`](Self::after_taa) to `true` to run after TAA, as Bevy's bloom does.
+/// dims small, very bright lights and leaves them pulsing with its sub-pixel jitter, and glare made
+/// from its result would do the same. With depth of field, motion blur or
+/// [`after_taa`](Self::after_taa), the glare is made after TAA, and corrected: the light before
+/// and after TAA is measured, the glare is brightened by what TAA took, and it is averaged over
+/// frames itself. In the showroom and night street examples that brings it from about 60% of its
+/// true brightness to 97 to 101%, and its flicker from 1.5% a frame to under 0.1%, the same as glare
+/// made before TAA. It costs about 0.13 ms at 1080p on an M5.
 ///
 /// Limitations:
 /// - Only what is on screen flares: a light just outside the view casts no ghosts.
@@ -158,10 +163,9 @@ pub struct LensFlare {
     /// blur as Bevy's `Bloom`, for comparing.
     pub glare: Glare,
     /// Run after temporal antialiasing, as Bevy's bloom does, rather than before it (the
-    /// default). See the type's docs for the difference. On a camera with depth of field, or with
-    /// an upscaler such as DLSS, it always runs after them: a flare forms in the lens, so depth of
-    /// field must not blur it. With motion blur, set this to keep the flare from being smeared by
-    /// the motion of what is behind it.
+    /// default). See the type's docs for the difference. On a camera with depth of
+    /// field, motion blur or an upscaler such as DLSS, it always runs after them: a flare forms in
+    /// the lens, so what is behind it must not blur it.
     pub after_taa: bool,
     /// How to keep "fireflies", single pixels of specular aliasing that flicker from frame to
     /// frame, from making glare that flickers with them. Off by default: temporal antialiasing
@@ -252,8 +256,10 @@ impl LensFlare {
 pub struct ExtractedLensFlare {
     settings: LensFlare,
     vertical_fov: f32,
-    /// Whether the camera has depth of field.
-    depth_of_field: bool,
+    /// Whether the camera has depth of field or motion blur.
+    blurred: bool,
+    /// Whether the camera has temporal antialiasing.
+    taa: bool,
 }
 
 impl ExtractedLensFlare {
@@ -261,8 +267,14 @@ impl ExtractedLensFlare {
     /// than before them.
     fn runs_late(&self, upscaled: bool) -> bool {
         // Until an upscaler has run, the image fills only a corner of the texture. Depth of field
-        // would blur the flare by the depth of whatever is behind it.
-        self.settings.after_taa || self.depth_of_field || upscaled
+        // and motion blur would blur the flare by the depth and motion of whatever is behind it.
+        self.settings.after_taa || self.blurred || upscaled
+    }
+
+    /// Whether to make up for what TAA does to the light the flare is made from: see `light.rs`.
+    /// Bloom's look is left as Bevy's Bloom would have it.
+    fn corrects_light(&self) -> bool {
+        self.taa && self.runs_late(false) && self.settings.glare == Glare::Lens
     }
 }
 
@@ -275,12 +287,14 @@ impl ExtractComponent<RenderApp> for LensFlare {
         &'static Self,
         Option<&'static Projection>,
         Has<DepthOfField>,
+        Has<MotionBlur>,
+        Has<TemporalAntiAliasing>,
     );
     type QueryFilter = With<Camera>;
     type Out = ExtractedLensFlare;
 
     fn extract_component(
-        (settings, projection, depth_of_field): QueryItem<Self::QueryData>,
+        (settings, projection, depth_of_field, motion_blur, taa): QueryItem<Self::QueryData>,
     ) -> Option<Self::Out> {
         let vertical_fov = match projection {
             Some(Projection::Perspective(perspective)) => perspective.fov,
@@ -289,7 +303,8 @@ impl ExtractComponent<RenderApp> for LensFlare {
         Some(ExtractedLensFlare {
             settings: settings.clone(),
             vertical_fov,
-            depth_of_field,
+            blurred: depth_of_field || motion_blur,
+            taa,
         })
     }
 }
@@ -387,6 +402,8 @@ struct ShaderPathOverride(Option<String>);
 impl Plugin for LensFlarePlugin {
     fn build(&self, app: &mut App) {
         embedded_asset!(app, "lens_flare.wesl");
+        embedded_asset!(app, "light.wesl");
+        embedded_asset!(app, "settle.wesl");
         app.add_plugins(ExtractComponentPlugin::<LensFlare>::default());
         if app.get_sub_app(RenderApp).is_some() {
             app.init_resource::<ApertureMasks>()
@@ -400,13 +417,14 @@ impl Plugin for LensFlarePlugin {
         render_app
             .insert_resource(ShaderPathOverride(self.shader_path.clone()))
             .init_resource::<KernelCache>()
-            .add_systems(RenderStartup, init_pipeline)
+            .init_resource::<light::Light>()
+            .add_systems(RenderStartup, (init_pipeline, light::init_light_pipeline))
             .add_systems(
                 Render,
                 (
                     prepare_pipelines.in_set(RenderSystems::Prepare),
                     // The textures' sizes come from the kernels.
-                    (prepare_kernels, prepare_textures)
+                    (prepare_kernels, prepare_textures, light::prepare_light)
                         .chain()
                         .in_set(RenderSystems::PrepareResources),
                 ),
@@ -414,9 +432,17 @@ impl Plugin for LensFlarePlugin {
             // Each camera runs in this one or the one added in `finish`: see `runs_late`.
             .add_systems(
                 Core3d,
-                lens_flare::<false>
-                    .before(bevy::anti_alias::taa::temporal_anti_alias)
-                    .in_set(Core3dSystems::EarlyPostProcess),
+                (
+                    lens_flare::<false>
+                        .before(bevy::anti_alias::taa::temporal_anti_alias)
+                        .in_set(Core3dSystems::EarlyPostProcess),
+                    light::measure_light::<false>
+                        .before(bevy::anti_alias::taa::temporal_anti_alias)
+                        .in_set(Core3dSystems::EarlyPostProcess),
+                    light::measure_light::<true>
+                        .after(bevy::anti_alias::taa::temporal_anti_alias)
+                        .in_set(Core3dSystems::EarlyPostProcess),
+                ),
             );
         #[cfg(feature = "timing")]
         timing::install(app);
@@ -613,6 +639,10 @@ pub struct LensFlareTextures {
     clamped: Option<CachedTexture>,
     /// The image averaged down each cell's height, for large cells (see [`shrunk_columns_size`]).
     rows: Option<CachedTexture>,
+    /// What to multiply the image's light by, for flares after TAA (see `light.rs`).
+    gain: Option<CachedTexture>,
+    /// One texel, bound in its place when there is none.
+    no_gain: CachedTexture,
 }
 
 /// The size of the image the shrink reads: the view, or half of it with fireflies clamped.
@@ -962,9 +992,15 @@ fn prepare_textures(
         );
         let rows = shrunk_columns_size(region, source)
             .map(|size| texture("lens_flare_rows", size.x, size.y, 1));
+        let gain = extracted.corrects_light().then(|| {
+            let tiles = light::tiles(view.viewport);
+            texture("lens_flare_gain", tiles.x, tiles.y, 1)
+        });
         commands.entity(entity).insert(LensFlareTextures {
             clamped,
             rows,
+            gain,
+            no_gain: texture("lens_flare_no_gain", 1, 1, 1),
             glare: texture("lens_flare_glare", region.x, region.y, 1),
             blurs: texture("lens_flare_blurs", half, half, blur_layers),
             // At the image region's size: the ghosts come from blurs at half that, so drawing them
@@ -1031,6 +1067,7 @@ fn init_pipeline(
                 storage_buffer_read_only_sized(false, None),
                 storage_buffer_read_only_sized(false, None),
                 storage_buffer_read_only_sized(false, None),
+                texture_2d(TextureSampleType::Float { filterable: true }),
             ),
         ),
     );
@@ -1180,6 +1217,8 @@ pub fn lens_flare<const LATE: bool>(
     pipeline_cache: Res<PipelineCache>,
     cache: Res<KernelCache>,
     render_queue: Res<RenderQueue>,
+    light: Res<light::Light>,
+    light_pipeline: Res<light::LightPipeline>,
     #[cfg(feature = "timing")] timing: Option<Res<timing::Timing>>,
     mut ctx: RenderContext,
 ) {
@@ -1285,28 +1324,31 @@ pub fn lens_flare<const LATE: bool>(
     let compute_layout = pipeline_cache.get_bind_group_layout(&pipeline.compute_layout);
     let output_layout = pipeline_cache.get_bind_group_layout(&pipeline.output_layout);
     let grid_size = NonZeroU64::new((n as u64) * (n as u64) * 16);
-    let compute_group_from = |source: &bevy::render::render_resource::TextureView,
-                              data: &Buffer,
-                              spectrum: &Buffer,
-                              disks: &Buffer| {
-        render_device.create_bind_group(
-            Some("lens_flare_compute_bind_group"),
-            &compute_layout,
-            &BindGroupEntries::sequential((
-                uniform.clone(),
-                source,
-                &pipeline.sampler,
-                bevy::render::render_resource::BufferBinding {
-                    buffer: data,
-                    offset: 0,
-                    size: grid_size,
-                },
-                spectrum.as_entire_buffer_binding(),
-                kernels.glare.as_entire_buffer_binding(),
-                disks.as_entire_buffer_binding(),
-            )),
-        )
-    };
+    let compute_group_from =
+        |source: &TextureView, data: &Buffer, spectrum: &Buffer, disks: &Buffer| {
+            render_device.create_bind_group(
+                Some("lens_flare_compute_bind_group"),
+                &compute_layout,
+                &BindGroupEntries::sequential((
+                    uniform.clone(),
+                    source,
+                    &pipeline.sampler,
+                    bevy::render::render_resource::BufferBinding {
+                        buffer: data,
+                        offset: 0,
+                        size: grid_size,
+                    },
+                    spectrum.as_entire_buffer_binding(),
+                    kernels.glare.as_entire_buffer_binding(),
+                    disks.as_entire_buffer_binding(),
+                    &textures
+                        .gain
+                        .as_ref()
+                        .unwrap_or(&textures.no_gain)
+                        .default_view,
+                )),
+            )
+        };
     let output = |texture: &CachedTexture, layer: u32| {
         let view = texture.texture.create_view(&TextureViewDescriptor {
             label: Some("lens_flare_layer"),
@@ -1379,7 +1421,7 @@ pub fn lens_flare<const LATE: bool>(
         ..default()
     });
     // The ghosts pass draws into the ghost texture, so it binds the glare in its place.
-    let composite_group = |label, ghosts| {
+    let composite_group = |label, glare: &TextureView, ghosts: &TextureView| {
         render_device.create_bind_group(
             Some(label),
             &pipeline_cache.get_bind_group_layout(&pipeline.composite_layout),
@@ -1387,17 +1429,16 @@ pub fn lens_flare<const LATE: bool>(
                 uniform.clone(),
                 post_process.source,
                 &pipeline.sampler,
-                &textures.glare.default_view,
+                glare,
                 &blurs_view,
                 ghosts,
             )),
         )
     };
-    let ghosts_group =
-        composite_group("lens_flare_ghosts_bind_group", &textures.glare.default_view);
-    let composite_group = composite_group(
-        "lens_flare_composite_bind_group",
-        &textures.ghosts.default_view,
+    let ghosts_group = composite_group(
+        "lens_flare_ghosts_bind_group",
+        &textures.glare.default_view,
+        &textures.glare.default_view,
     );
 
     let region = kernels.key.region;
@@ -1501,6 +1542,25 @@ pub fn lens_flare<const LATE: bool>(
         pass.set_bind_group(0, &*ghosts_group, &[]);
         pass.draw(0..3, 0..1);
     }
+    let settled = light::settle(
+        entity,
+        &light,
+        &light_pipeline,
+        &pipeline_cache,
+        &render_queue,
+        &textures.glare.default_view,
+        (bin_count > 0).then_some(&textures.ghosts.default_view),
+        &mut ctx,
+    );
+    let (glare, ghosts) = settled.unzip();
+    let composite_group = composite_group(
+        "lens_flare_composite_bind_group",
+        glare.as_ref().unwrap_or(&textures.glare.default_view),
+        ghosts
+            .flatten()
+            .as_ref()
+            .unwrap_or(&textures.ghosts.default_view),
+    );
     {
         // In the same encoder as the compute pass, so the two are submitted together.
         let mut pass = ctx
