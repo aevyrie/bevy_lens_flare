@@ -11,7 +11,7 @@ header{grid-column:1/3;display:flex;flex-wrap:wrap;gap:8px;align-items:center;pa
 a.scene{color:#ecebe6;text-decoration:none;border:1px solid #2a2b33;border-radius:999px;padding:6px 14px}
 a.scene[aria-current=page]{background:#ecebe6;color:#0d0e12}
 main{min-height:0;min-width:0;position:relative;overflow:hidden}
-/* On phones the script lays this out at a fraction of its size and scales it up. */
+/* On dense screens the script lays this out at a fraction of its size and scales it up. */
 #view{width:100%;height:100%;transform-origin:0 0}
 /* The engine asks for at least 180 x 120, more than a phone's view laid out small. */
 canvas{min-width:0!important;min-height:0!important;width:100%;height:100%;display:block;outline:none;touch-action:none;-webkit-user-select:none;user-select:none;-webkit-touch-callout:none}
@@ -101,6 +101,7 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{ou
  </div>
  <div id="panel">
   <label class="check"><input id="taa" type="checkbox" checked> Temporal antialiasing</label>
+  <label class="check" id="full-row"><input type="checkbox" id="full"> Full resolution</label>
   <label id="ssr-row" class="check"><input id="ssr" type="checkbox"> Screen-space reflections</label>
   <label id="metal-row" class="check"><input id="metal" type="checkbox"> Metallic red paint</label>
   <div id="flare-only">
@@ -194,16 +195,18 @@ else{
   };
   send();
   const canvas=$('bevy');
-  // The engine renders one pixel per device pixel, up to nine per CSS pixel on a phone. There,
-  // render one per CSS pixel: lay the view out that much smaller, and scale it up to fill its
-  // place. Check it on a real screen or with Chrome's --force-device-scale-factor: in device
-  // emulation the canvas doesn't get the emulated screen's pixels.
+  // The engine renders one pixel per device pixel, up to nine per CSS pixel on a phone. Unless
+  // asked for all of them, render one per CSS pixel: lay the view out that much smaller, and
+  // scale it up to fill its place. Check it on a real screen or with Chrome's
+  // --force-device-scale-factor: in device emulation the canvas doesn't get the emulated
+  // screen's pixels.
   const fit=()=>{
-    const k=Math.min(screen.width,screen.height)<=700?Math.max(devicePixelRatio,1):1;
+    const k=$('full').checked?1:Math.max(devicePixelRatio,1);
     const view=$('view').style;
     view.width=view.height=100/k+'%';view.transform=k>1?`scale(${k})`:'';
+    $('full-row').hidden=devicePixelRatio<=1;
   };
-  fit();addEventListener('resize',fit);
+  fit();addEventListener('resize',fit);$('full').onchange=fit;
   // Touch: one finger turns the camera, two move it in and out. Touch events list every finger
   // that is down, so a missed release can't leave one behind.
   const spread=([a,b])=>Math.hypot(a.x-b.x,a.y-b.y);
