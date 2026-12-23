@@ -282,9 +282,8 @@ fn main() {
                 primary_window: Some(Window {
                     canvas: Some("#bevy".into()),
                     fit_canvas_to_parent: true,
-                    // One pixel per CSS pixel: on a 2x display that's a quarter of the pixels,
-                    // and the screen-space passes (reflections, AO, contact shadows) cost per
-                    // pixel. The browser upscales the canvas.
+                    // Logical pixels are the canvas's own, one per device pixel. On phones the
+                    // page lays the canvas out smaller, for one per CSS pixel.
                     resolution: bevy::window::WindowResolution::default()
                         .with_scale_factor_override(1.0),
                     prevent_default_event_handling: true,
