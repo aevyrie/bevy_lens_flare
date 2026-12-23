@@ -13,8 +13,9 @@
 //! Building" by Eh.
 //!
 //! - `LF_PLAY=1`: interactive, in a window: drag with the left button to look, WASD to fly, Q E
-//!   down and up, Shift faster, scroll to change speed. In the showroom, drag to circle the car
-//!   and scroll to move in and out, inside the room. The web build is always interactive,
+//!   down and up, Shift faster, scroll to change speed. In `studio`, `neon` and `points`, drag
+//!   circles the subject and scroll moves in and out. Every camera stays inside its scene. The
+//!   web build is always interactive,
 //!   takes its scene from the page's `?scene=`, and takes its settings from the page's controls
 //!   through [`set_controls`].
 //! - Otherwise renders offscreen and saves `out/<tag>-fNNN.png` at the frames in `LF_SHOTS`
@@ -190,6 +191,50 @@ pub fn set_controls(
     });
 }
 
+/// What the page's touch gestures ask of the camera. The page reads the touches, in CSS pixels:
+/// [`Touches`] goes on reporting a still finger's last movement, and gives positions in device
+/// pixels.
+#[derive(Clone, Copy, Default)]
+struct Gesture {
+    /// How far a finger has dragged since the last frame, in CSS pixels.
+    drag: Vec2,
+    /// How far two fingers have spread since the last frame, as the log of the ratio.
+    pinch: f32,
+    /// The on-screen stick, from -1 to 1: right, and forward. It stays until changed.
+    stick: Vec2,
+}
+
+static GESTURE: std::sync::Mutex<Gesture> = std::sync::Mutex::new(Gesture {
+    drag: Vec2::ZERO,
+    pinch: 0.0,
+    stick: Vec2::ZERO,
+});
+
+impl Gesture {
+    /// The gesture since the last frame.
+    fn take() -> Self {
+        let mut gesture = GESTURE.lock().unwrap();
+        let taken = *gesture;
+        gesture.drag = Vec2::ZERO;
+        gesture.pinch = 0.0;
+        taken
+    }
+}
+
+/// Called by the page as fingers move on the view: see [`Gesture`].
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn touch_view(drag_x: f32, drag_y: f32, pinch: f32) {
+    let mut gesture = GESTURE.lock().unwrap();
+    gesture.drag += Vec2::new(drag_x, drag_y);
+    gesture.pinch += pinch;
+}
+
+/// Called by the page as its stick moves: see [`Gesture::stick`].
+#[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
+pub fn touch_stick(right: f32, forward: f32) {
+    GESTURE.lock().unwrap().stick = Vec2::new(right, forward).clamp_length_max(1.0);
+}
+
 /// Polled by the page.
 #[cfg_attr(target_arch = "wasm32", wasm_bindgen::prelude::wasm_bindgen)]
 pub fn frame_ms() -> f64 {
@@ -228,9 +273,8 @@ fn main() {
                 primary_window: Some(Window {
                     canvas: Some("#bevy".into()),
                     fit_canvas_to_parent: true,
-                    // One pixel per CSS pixel: on a 2x display that's a quarter of the pixels,
-                    // and the screen-space passes (reflections, AO, contact shadows) cost per
-                    // pixel. The browser upscales the canvas.
+                    // Logical pixels are the canvas's own. The canvas has one per device pixel;
+                    // on phones the page makes it smaller and scales it up.
                     resolution: bevy::window::WindowResolution::default()
                         .with_scale_factor_override(1.0),
                     prevent_default_event_handling: true,
@@ -302,7 +346,10 @@ fn main() {
     );
     if play {
         app.add_plugins(bevy::diagnostic::FrameTimeDiagnosticsPlugin::default())
-            .add_systems(Update, (apply_controls, report_frame_time, fly, orbit));
+            .add_systems(
+                Update,
+                (apply_controls, report_frame_time, fit_width, fly, orbit),
+            );
     } else {
         app.add_systems(Update, capture);
         #[cfg(not(target_arch = "wasm32"))]
@@ -744,13 +791,13 @@ fn setup_camera(
             ));
         }
     }
-    // Interactive (and always on the web): render to the window. The showroom orbits the car;
-    // the other scenes fly.
+    // Interactive (and always on the web): render to the window, with a camera that can't leave
+    // the scene.
     if cfg!(target_arch = "wasm32") || flag("LF_PLAY") {
-        if *scene == Scene::Studio {
-            camera.insert(Orbit::default());
+        if let Some(limits) = orbit_limits(*scene) {
+            camera.insert(Orbit { limits, view: None });
         } else {
-            camera.insert(Fly::default());
+            camera.insert(Fly::new(fly_bounds(*scene)));
         }
         return;
     }
@@ -777,7 +824,8 @@ fn setup_camera(
     commands.insert_resource(Offscreen(target, shot_list()));
 }
 
-/// A smooth fly camera: looking and moving ease toward the input rather than snapping.
+/// A smooth fly camera: looking and moving ease toward the input rather than snapping. It stays
+/// inside a box.
 #[derive(Component)]
 struct Fly {
     /// The view's yaw and pitch, and the yaw and pitch it eases toward, in radians; `None` until
@@ -786,14 +834,30 @@ struct Fly {
     velocity: Vec3,
     /// Metres per second at walking pace.
     speed: f32,
+    /// The least and greatest position.
+    bounds: (Vec3, Vec3),
 }
 
-impl Default for Fly {
-    fn default() -> Self {
+impl Fly {
+    fn new(bounds: (Vec3, Vec3)) -> Self {
         Self {
             look: None,
             velocity: Vec3::ZERO,
             speed: 3.0,
+            bounds,
+        }
+    }
+}
+
+/// The box a flying camera stays in.
+fn fly_bounds(scene: Scene) -> (Vec3, Vec3) {
+    match scene {
+        // Between the rows of posts, under the lamps, and short of the oncoming headlights.
+        Scene::Night => (Vec3::new(-3.2, 0.3, -19.0), Vec3::new(3.2, 3.8, 8.0)),
+        // In front of the pillars, as far to the sides as they reach; with the car, around it.
+        _ => {
+            let right = if flag("LF_SUNCAR") { 30.0 } else { 14.0 };
+            (Vec3::new(-9.0, 0.3, -10.8), Vec3::new(right, 5.5, 14.0))
         }
     }
 }
@@ -814,8 +878,10 @@ fn fly(
         });
         if buttons.pressed(MouseButton::Left) {
             target -= motion.delta * 0.003;
-            target.y = target.y.clamp(-1.5, 1.5);
         }
+        let gesture = Gesture::take();
+        target -= gesture.drag * 0.005;
+        target.y = target.y.clamp(-1.5, 1.5);
         // Ease toward the target: most of the way in about a tenth of a second.
         current = current.lerp(target, 1.0 - (-dt * 18.0).exp());
         fly.look = Some((current, target));
@@ -833,7 +899,8 @@ fn fly(
                 input += dir;
             }
         }
-        let mut wanted = transform.rotation * input.normalize_or_zero();
+        let input = input.normalize_or_zero() + Vec3::new(gesture.stick.x, 0.0, -gesture.stick.y);
+        let mut wanted = transform.rotation * input.clamp_length_max(1.0);
         for (key, dir) in [(KeyCode::KeyE, Vec3::Y), (KeyCode::KeyQ, Vec3::NEG_Y)] {
             if keys.pressed(key) {
                 wanted += dir;
@@ -847,51 +914,110 @@ fn fly(
         let wanted = wanted * fly.speed * fast;
         let accelerate = 1.0 - (-dt * 6.0).exp();
         fly.velocity = fly.velocity.lerp(wanted, accelerate);
-        transform.translation += fly.velocity * dt;
+        // At the edge of the box it stops, or slides along it.
+        let wanted = transform.translation + fly.velocity * dt;
+        let inside = wanted.clamp(fly.bounds.0, fly.bounds.1);
+        for axis in 0..3 {
+            if inside[axis] != wanted[axis] {
+                fly.velocity[axis] = 0.0;
+            }
+        }
+        transform.translation = inside;
     }
 }
 
-/// The showroom's interactive camera: drag to circle the car, scroll to move in and out. It
-/// stays inside the room, clear of the walls, the floor and the lamps overhead.
-#[derive(Component, Default)]
+/// A camera that circles a point: drag to turn, scroll to move in and out, within limits that
+/// keep it in the scene and out of its objects.
+#[derive(Component)]
 struct Orbit {
+    limits: OrbitLimits,
     /// Yaw, pitch and distance, and the values they ease toward; `None` until read from the
     /// transform.
     view: Option<(Vec3, Vec3)>,
 }
 
-/// The point the showroom's camera circles: the middle of the car.
-const ORBIT_TARGET: Vec3 = Vec3::new(0.0, 0.7, 0.0);
-
-/// The room the showroom's camera stays in, a little inside the walls and below the lamps.
-fn orbit_bounds() -> (Vec3, Vec3) {
-    const MARGIN: f32 = 0.3;
-    (
-        Vec3::new(-ROOM_HALF.x + MARGIN, 0.25, -ROOM_HALF.y + MARGIN),
-        Vec3::new(ROOM_HALF.x - MARGIN, 2.8, ROOM_HALF.y - MARGIN),
-    )
+#[derive(Clone, Copy)]
+struct OrbitLimits {
+    /// The point the camera circles and looks at.
+    target: Vec3,
+    /// The box the camera stays in.
+    bounds: (Vec3, Vec3),
+    /// The least and greatest distance from the target. The box may allow less.
+    distance: (f32, f32),
+    /// The furthest yaw to either side of straight ahead (+Z), in radians.
+    yaw: f32,
+    /// The least and greatest pitch, in radians. Positive is above the target.
+    pitch: (f32, f32),
 }
 
-/// The direction from the target to the camera at a yaw and pitch.
-fn orbit_direction(yaw: f32, pitch: f32) -> Vec3 {
-    Quat::from_euler(EulerRot::YXZ, yaw, -pitch, 0.0) * Vec3::Z
-}
-
-/// How far the camera can be from the target in `direction` before it meets a wall or the
-/// height of the lamps. The floor doesn't stop it: the camera slides along it instead, so it can
-/// sit low and far back, looking up past the car.
-fn orbit_reach(direction: Vec3) -> f32 {
-    let (min, max) = orbit_bounds();
-    let mut reach = f32::MAX;
-    for axis in 0..3 {
-        let d = direction[axis];
-        if d > 1e-4 {
-            reach = reach.min((max[axis] - ORBIT_TARGET[axis]) / d);
-        } else if d < -1e-4 && axis != 1 {
-            reach = reach.min((min[axis] - ORBIT_TARGET[axis]) / d);
-        }
+/// How the camera circles the scene, for the scenes that have one thing to look at.
+fn orbit_limits(scene: Scene) -> Option<OrbitLimits> {
+    match scene {
+        // The car, from inside the room: clear of the walls, the floor and the lamps overhead,
+        // from a little below the car's middle, looking up past it, to well above it.
+        Scene::Studio => Some(OrbitLimits {
+            target: Vec3::new(0.0, 0.7, 0.0),
+            bounds: (
+                Vec3::new(-ROOM_HALF.x + 0.3, 0.25, -ROOM_HALF.y + 0.3),
+                Vec3::new(ROOM_HALF.x - 0.3, 2.8, ROOM_HALF.y - 0.3),
+            ),
+            distance: (3.2, f32::MAX),
+            yaw: f32::INFINITY,
+            pitch: (-0.3, 1.2),
+        }),
+        // The middle of a row of five buildings, from the front: the row's neighbours are close
+        // on both sides, and there is no ground.
+        Scene::Neon => Some(OrbitLimits {
+            target: Vec3::new(0.0, 4.5, 0.3),
+            bounds: (Vec3::new(-16.0, 1.3, -1.0), Vec3::new(16.0, 9.5, 18.0)),
+            distance: (7.5, 18.0),
+            yaw: 0.8,
+            pitch: (-0.35, 0.6),
+        }),
+        // The sources, from in front: the grey card has no back.
+        Scene::Points => Some(OrbitLimits {
+            target: Vec3::ZERO,
+            bounds: (Vec3::splat(-20.0), Vec3::splat(20.0)),
+            distance: (4.5, 18.0),
+            yaw: 1.2,
+            pitch: (-0.9, 0.9),
+        }),
+        Scene::Sun | Scene::Night => None,
     }
-    reach
+}
+
+impl OrbitLimits {
+    /// The direction from the target to the camera.
+    fn direction(view: Vec3) -> Vec3 {
+        Quat::from_euler(EulerRot::YXZ, view.x, -view.y, 0.0) * Vec3::Z
+    }
+
+    /// The view (yaw, pitch, distance) nearest to `view` within the limits. The bottom of the
+    /// box doesn't shorten the distance: the camera slides along it instead (see
+    /// [`Self::position`]), so it can sit low and far back, looking up.
+    fn clamp(&self, view: Vec3) -> Vec3 {
+        let yaw = view.x.clamp(-self.yaw, self.yaw);
+        let pitch = view.y.clamp(self.pitch.0, self.pitch.1);
+        let direction = Self::direction(Vec3::new(yaw, pitch, 0.0));
+        let mut reach = self.distance.1;
+        for axis in 0..3 {
+            let d = direction[axis];
+            if d > 1e-4 {
+                reach = reach.min((self.bounds.1[axis] - self.target[axis]) / d);
+            } else if d < -1e-4 && axis != 1 {
+                reach = reach.min((self.bounds.0[axis] - self.target[axis]) / d);
+            }
+        }
+        let distance = view.z.clamp(self.distance.0.min(reach), reach);
+        Vec3::new(yaw, pitch, distance)
+    }
+
+    /// Where the camera is, for a view within the limits.
+    fn position(&self, view: Vec3) -> Vec3 {
+        let mut position = self.target + Self::direction(view) * view.z;
+        position.y = position.y.max(self.bounds.0.y);
+        position
+    }
 }
 
 fn orbit(
@@ -901,35 +1027,33 @@ fn orbit(
     scroll: Res<AccumulatedMouseScroll>,
     mut cameras: Query<(&mut Transform, &mut Orbit)>,
 ) {
-    // Close enough to fill the frame with the car, without entering it.
-    const NEAREST: f32 = 3.2;
     let dt = time.delta_secs();
     for (mut transform, mut orbit) in &mut cameras {
+        let limits = orbit.limits;
         let (mut current, mut target) = orbit.view.unwrap_or_else(|| {
-            let offset = transform.translation - ORBIT_TARGET;
-            let distance = offset.length().max(NEAREST);
-            let direction = offset / offset.length().max(1e-4);
-            let view = Vec3::new(direction.x.atan2(direction.z), direction.y.asin(), distance);
+            let offset = transform.translation - limits.target;
+            let direction = offset.normalize_or(Vec3::Z);
+            let view = limits.clamp(Vec3::new(
+                direction.x.atan2(direction.z),
+                direction.y.asin(),
+                offset.length(),
+            ));
             (view, view)
         });
         if buttons.pressed(MouseButton::Left) {
             target.x -= motion.delta.x * 0.005;
-            // From a little below the target, looking up past the car into the lamps, to well
-            // above it.
-            target.y = (target.y + motion.delta.y * 0.004).clamp(-0.3, 1.2);
+            target.y += motion.delta.y * 0.004;
         }
-        target.z *= (-scroll.delta.y * 0.1).exp();
-        // As far as the room allows in this direction, so the far wall stops it.
-        let reach = orbit_reach(orbit_direction(target.x, target.y));
-        target.z = target.z.clamp(NEAREST.min(reach), reach);
+        let gesture = Gesture::take();
+        target.x -= gesture.drag.x * 0.008;
+        target.y += gesture.drag.y * 0.006;
+        target.z *= (-scroll.delta.y * 0.1 - gesture.pinch).exp();
+        target = limits.clamp(target);
         // Ease toward the target: most of the way in about a tenth of a second.
-        current = current.lerp(target, 1.0 - (-dt * 18.0).exp());
+        current = limits.clamp(current.lerp(target, 1.0 - (-dt * 18.0).exp()));
         orbit.view = Some((current, target));
-        let direction = orbit_direction(current.x, current.y);
-        let distance = current.z.min(orbit_reach(direction));
-        let mut position = ORBIT_TARGET + direction * distance;
-        position.y = position.y.max(orbit_bounds().0.y);
-        *transform = Transform::from_translation(position).looking_at(ORBIT_TARGET, Vec3::Y);
+        *transform = Transform::from_translation(limits.position(current))
+            .looking_at(limits.target, Vec3::Y);
     }
 }
 
@@ -2524,11 +2648,106 @@ fn apply_controls(
     }
 }
 
+/// The vertical field of view that keeps at least 50 degrees across a view of this shape, as for
+/// a phone held upright, where `fov` alone would cut the subject off at the sides.
+fn fov_to_fit(fov: f32, aspect: f32) -> f32 {
+    let across = 25f32.to_radians().tan();
+    fov.max(2.0 * (across / aspect.max(0.1)).atan())
+}
+
+/// Applies [`fov_to_fit`] as the page changes shape.
+fn fit_width(mut cameras: Query<&mut Projection>, mut base: Local<Option<f32>>) {
+    for mut projection in &mut cameras {
+        let Projection::Perspective(lens) = &*projection else {
+            continue;
+        };
+        let fov = fov_to_fit(*base.get_or_insert(lens.fov), lens.aspect_ratio);
+        // Only on a change: the ghosts' kernels are rebuilt for each field of view.
+        if (fov - lens.fov).abs() > 1e-3
+            && let Projection::Perspective(lens) = &mut *projection
+        {
+            lens.fov = fov;
+        }
+    }
+}
+
 fn report_frame_time(diagnostics: Res<bevy::diagnostic::DiagnosticsStore>) {
     if let Some(ms) = diagnostics
         .get(&bevy::diagnostic::FrameTimeDiagnosticsPlugin::FRAME_TIME)
         .and_then(|d| d.smoothed())
     {
         *FRAME_MS.lock().unwrap() = ms;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Whatever is asked for, an orbiting camera stays in its box and out of the scene's objects.
+    #[test]
+    fn orbits_stay_in_the_scene() {
+        // The car; the row of buildings, across its whole width; the sources and the card.
+        let solid = |scene| match scene {
+            Scene::Studio => (Vec3::new(-1.0, 0.0, -2.3), Vec3::new(1.0, 1.4, 2.3)),
+            Scene::Neon => (Vec3::new(-26.0, 1.0, -3.3), Vec3::new(26.8, 8.2, 3.9)),
+            _ => (Vec3::new(-3.1, -1.7, -0.6), Vec3::new(3.3, 1.9, 0.1)),
+        };
+        for scene in [Scene::Studio, Scene::Neon, Scene::Points] {
+            let limits = orbit_limits(scene).unwrap();
+            let (low, high) = solid(scene);
+            for yaw in -40..=40 {
+                for pitch in -20..=20 {
+                    for distance in [0.0, 3.0, 5.0, 8.0, 12.0, 1000.0] {
+                        let asked = Vec3::new(yaw as f32 * 0.1, pitch as f32 * 0.1, distance);
+                        let p = limits.position(limits.clamp(asked));
+                        let (min, max) = limits.bounds;
+                        assert!(
+                            p.cmpge(min - 1e-3).all() && p.cmple(max + 1e-3).all(),
+                            "{scene:?}: {asked} leaves the box, at {p}"
+                        );
+                        assert!(
+                            !(p.cmpge(low).all() && p.cmple(high).all()),
+                            "{scene:?}: {asked} is inside the subject, at {p}"
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_views_widen() {
+        let fov = 40f32.to_radians();
+        assert_eq!(fov_to_fit(fov, 16.0 / 9.0), fov);
+        let phone = fov_to_fit(fov, 390.0 / 700.0);
+        let across = 2.0 * ((phone * 0.5).tan() * 390.0 / 700.0).atan();
+        assert!((across.to_degrees() - 50.0).abs() < 0.01);
+    }
+
+    /// Each scene opens on its own framing, not one moved by the limits.
+    #[test]
+    fn opening_views_are_within_the_limits() {
+        for (scene, start) in [
+            (Scene::Studio, studio_camera(0.0)),
+            (Scene::Neon, model_camera(&model_scene(Scene::Neon), 0.0)),
+            (Scene::Points, Transform::from_xyz(0.0, 0.0, 10.0)),
+        ] {
+            let limits = orbit_limits(scene).unwrap();
+            let offset = start.translation - limits.target;
+            let d = offset.normalize();
+            let view = Vec3::new(d.x.atan2(d.z), d.y.asin(), offset.length());
+            assert!(
+                limits.clamp(view).distance(view) < 1e-3,
+                "{scene:?}: {view}"
+            );
+        }
+        for (scene, p) in [
+            (Scene::Sun, sun_camera(0.0).translation),
+            (Scene::Night, Vec3::new(-1.5, 1.6, 6.0)),
+        ] {
+            let (min, max) = fly_bounds(scene);
+            assert!(p.cmpge(min).all() && p.cmple(max).all(), "{scene:?}: {p}");
+        }
     }
 }
