@@ -52,7 +52,7 @@ import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
 const THREADS: u32 = 256u;
 const PI: f32 = 3.141592653589793;
 const MAX_GHOSTS: u32 = 32u;
-const MAX_BLURS: u32 = 8u;
+const MAX_BLURS: u32 = 12u;
 
 // Each member has a value per channel. Set by `GhostDraw` in lib.rs.
 struct Ghost {
@@ -81,6 +81,9 @@ struct Params {
     // 1 when `shrink_columns` has already averaged each column down the cells' height: `source`
     // is then the screen's width and the region's height, and `downsample` only averages rows.
     rows_shrunk: u32,
+    // The view's part of the screen texture, in pixels: its corner, then its size. Cameras in split
+    // screen share the texture.
+    view: vec4<u32>,
     // Where each blur is in its layer: `.x` times a position in the full grid's texels from the
     // image's centre, plus `.yz`, is where to read it, at most `.w`. See `BlurPlace` in lib.rs.
     blurs: array<vec4<f32>, MAX_BLURS>,
@@ -189,6 +192,12 @@ fn luminance(color: vec3<f32>) -> f32 {
     return dot(color, vec3(0.2126, 0.7152, 0.0722));
 }
 
+// A pixel read from the image, kept to what a half float holds. The transform would spread one NaN or
+// infinite pixel over the whole screen.
+fn finite(color: vec3<f32>) -> vec3<f32> {
+    return clamp(color, vec3(0.0), vec3(65504.0));
+}
+
 // A 32 x 32 block of pixels and a border of one around it, each as half floats: red and green,
 // then blue and luminance.
 @if(COMPUTE)
@@ -201,11 +210,12 @@ var<workgroup> tile: array<vec2<u32>, 1156>;
 @if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn clamp_fireflies(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
-    let size = vec2<i32>(textureDimensions(source));
+    let corner_of_view = vec2<i32>(params.view.xy);
+    let size = vec2<i32>(params.view.zw);
     let origin = vec2<i32>(group.xy) * 32 - 1;
     for (var i = thread; i < 1156u; i += 256u) {
         let q = clamp(origin + vec2(i32(i % 34u), i32(i / 34u)), vec2(0), size - 1);
-        let c = textureLoad(source, q, 0).rgb;
+        let c = finite(textureLoad(source, corner_of_view + q, 0).rgb);
         tile[i] = vec2(pack2x16float(c.rg), pack2x16float(vec2(c.b, luminance(c))));
     }
     workgroupBarrier();
@@ -247,6 +257,22 @@ fn cell_size(pixels: vec2<f32>) -> vec2<f32> {
     return select(exact, round(exact), abs(exact - round(exact)) < vec2(0.05));
 }
 
+// The part of `source` that holds the image, its corner then its size: the view's part of the
+// screen, or all of a texture an earlier pass made for this view.
+@if(COMPUTE)
+fn source_rect(screen: bool) -> vec4<f32> {
+    return select(vec4(vec2(0.0), vec2<f32>(textureDimensions(source))), vec4<f32>(params.view), screen);
+}
+
+// Reads `source` at `p`, in pixels from the corner of `rect`. It never reads outside `rect`, where
+// another camera's image may be.
+@if(COMPUTE)
+fn read_source(p: vec2<f32>, rect: vec4<f32>) -> vec3<f32> {
+    let inside = rect.xy + clamp(p, vec2(0.5), rect.zw - 0.5);
+    let uv = inside / vec2<f32>(textureDimensions(source));
+    return finite(textureSampleLevel(source, linear_sampler, uv, 0.0).rgb);
+}
+
 // For large cells, the first half of the shrink: each thread averages one column of pixels down
 // one cell's height, with bilinear taps between pairs of pixels. Neighbouring threads read
 // neighbouring pixels. `fft_rows_forward` then averages the result across each cell's width.
@@ -255,21 +281,21 @@ fn cell_size(pixels: vec2<f32>) -> vec2<f32> {
 @if(COMPUTE)
 @compute @workgroup_size(64, 1, 1)
 fn shrink_columns(@builtin(global_invocation_id) id: vec3<u32>) {
-    let pixels = vec2<f32>(textureDimensions(source));
+    // With fireflies clamped, `source` is already the clamped image.
+    let rect = source_rect(params.compress != 1u);
+    let pixels = rect.zw;
     if f32(id.x) >= pixels.x || id.y >= params.region.y {
         return;
     }
     let cell = cell_size(pixels).y;
     let origin = f32(id.y) * cell;
     let taps = u32(ceil(cell * 0.5 - 0.01));
-    let u = (f32(id.x) + 0.5) / pixels.x;
     var color = vec3(0.0);
     var total = 0.0;
     for (var i = 0u; i < taps; i++) {
         let start = 2.0 * f32(i);
         let width = min(2.0, cell - start);
-        // With fireflies clamped, `source` is already the clamped image.
-        var tap = textureSampleLevel(source, linear_sampler, vec2(u, (origin + start + width * 0.5) / pixels.y), 0.0).rgb;
+        var tap = read_source(vec2(f32(id.x) + 0.5, origin + start + width * 0.5), rect);
         if params.compress == 2u {
             tap = bloom_compress(tap);
         }
@@ -283,7 +309,9 @@ fn shrink_columns(@builtin(global_invocation_id) id: vec3<u32>) {
 // `shrink_columns`, `source` is a cell tall already, so this averages only across each row.
 @if(COMPUTE)
 fn downsample(texel: vec2<u32>) -> vec4<f32> {
-    let pixels = vec2<f32>(textureDimensions(source));
+    // With fireflies clamped, `source` is already the clamped image.
+    let rect = source_rect(params.compress != 1u && params.rows_shrunk == 0u);
+    let pixels = rect.zw;
     // A bilinear tap where four pixels meet averages those four equally, so taps two pixels
     // apart weigh every pixel exactly once. With an odd number of pixels, the last tap along that
     // axis sits on a pixel's centre and reads that one pixel, weighted half as much.
@@ -296,9 +324,7 @@ fn downsample(texel: vec2<u32>) -> vec4<f32> {
         for (var i = 0u; i < taps.x; i++) {
             let start = 2.0 * vec2(f32(i), f32(j));
             let width = min(vec2(2.0), cell - start);
-            let uv = (origin + start + width * 0.5) / pixels;
-            // With fireflies clamped, `source` is already the clamped image.
-            var tap = textureSampleLevel(source, linear_sampler, uv, 0.0).rgb;
+            var tap = read_source(origin + start + width * 0.5, rect);
             if params.compress == 2u && params.rows_shrunk == 0u {
                 tap = bloom_compress(tap);
             }
@@ -605,8 +631,12 @@ fn sample_cubic(texture: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
 @if(COMPOSITE)
 @fragment
 fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
-    let uv = in.uv;
-    let original = textureSampleLevel(source, linear_sampler, uv, 0.0);
+    let original = textureLoad(source, vec2<i32>(in.position.xy), 0);
+    // Outside the view, the screen may hold another camera's image: it is passed on as it is.
+    let uv = (in.position.xy - vec2<f32>(params.view.xy)) / vec2<f32>(params.view.zw);
+    if any(uv < vec2(0.0)) || any(uv > vec2(1.0)) {
+        return original;
+    }
     let glare = sample_cubic(glare_texture, uv).rgb;
     var color = original.rgb * (1.0 - params.intensity) + glare * params.intensity;
     if params.bin_count > 0u {

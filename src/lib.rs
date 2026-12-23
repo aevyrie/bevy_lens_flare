@@ -17,7 +17,7 @@ use bevy::{
     asset::{
         AssetEvent, AssetId, AssetServer, Assets, Handle, embedded_asset, load_embedded_asset,
     },
-    camera::{Camera, Hdr, Projection},
+    camera::{Camera, Hdr, MainPassResolutionOverride, Projection},
     core_pipeline::{
         FullscreenShader,
         schedule::{Core3d, Core3dSystems},
@@ -30,7 +30,7 @@ use bevy::{
         reflect::ReflectComponent,
         resource::Resource,
         schedule::IntoScheduleConfigs,
-        system::{Commands, Query, Res, ResMut},
+        system::{Commands, Local, Query, Res, ResMut},
     },
     image::Image,
     log::info,
@@ -69,8 +69,10 @@ use std::num::NonZeroU64;
 
 /// The most ghosts the shader takes. Must match `MAX_GHOSTS` in `lens_flare.wesl`.
 const MAX_GHOSTS: usize = 32;
-/// The most ghost blurs the shader has room for.
-const MAX_BLURS: usize = 8;
+/// The most ghost blurs the shader has room for: `lens::BIN_COUNT` each way round. Must match
+/// `MAX_BLURS` in `lens_flare.wesl`.
+const MAX_BLURS: usize = 12;
+const _: () = assert!(MAX_BLURS == 2 * lens::BIN_COUNT);
 /// The format of the glare and ghost blur layers.
 const LAYER_FORMAT: TextureFormat = TextureFormat::Rgba16Float;
 
@@ -140,8 +142,8 @@ pub struct LensFlare {
     /// The lens whose internal reflections make the ghosts.
     pub lens: LensDesign,
     /// Scales the ghosts' brightness. At `1.0` they are as bright as the lens's coatings make
-    /// them. Off by default (`0.0`): with the 1024 grid they cost about two and a half times as much
-    /// as the glare.
+    /// them. Off by default (`0.0`): with the 1024 grid they cost about twice as much as the
+    /// glare, on top of it.
     pub ghost_intensity: f32,
     /// The side of the square FFT grid: `512`, `1024` (the default) or `2048`. The image fills up
     /// to half of its width, and the rest keeps the glare from wrapping around the screen. Each
@@ -154,7 +156,8 @@ pub struct LensFlare {
     /// blur as Bevy's `Bloom`, for comparing.
     pub glare: Glare,
     /// Run after temporal antialiasing, as Bevy's bloom does, rather than before it (the
-    /// default). See the type's docs for the difference.
+    /// default). See the type's docs for the difference. With an upscaler such as DLSS, it always
+    /// runs after, on the upscaled image.
     pub after_taa: bool,
     /// How to keep "fireflies", single pixels of specular aliasing that flicker from frame to
     /// frame, from making glare that flickers with them. Off by default: temporal antialiasing
@@ -288,6 +291,7 @@ fn update_aperture_masks(
     images: Option<Res<Assets<Image>>>,
     flares: Query<&LensFlare>,
     mut masks: ResMut<ApertureMasks>,
+    mut unreadable: Local<HashSet<AssetId<Image>>>,
 ) {
     let changed: HashSet<AssetId<Image>> = events
         .read()
@@ -305,9 +309,11 @@ fn update_aperture_masks(
     if masks.0.keys().any(|id| !wanted.contains(id)) {
         masks.0.retain(|id, _| wanted.contains(id));
     }
+    // An image that couldn't be read is tried again only when it changes.
+    unreadable.retain(|id| wanted.contains(id) && !changed.contains(id));
     let Some(images) = images else { return };
     for id in wanted {
-        if masks.0.contains_key(&id) && !changed.contains(&id) {
+        if unreadable.contains(&id) || (masks.0.contains_key(&id) && !changed.contains(&id)) {
             continue;
         }
         let Some(image) = images.get(id) else {
@@ -317,10 +323,14 @@ fn update_aperture_masks(
             Some(pixels) => {
                 masks.0.insert(id, Arc::new(pixels));
             }
-            None => warn!(
-                "lens flare: can't read the aperture mask's pixels; keep them on the CPU \
-                 (RenderAssetUsages::MAIN_WORLD) and use an uncompressed format"
-            ),
+            None => {
+                masks.0.remove(&id);
+                unreadable.insert(id);
+                warn!(
+                    "lens flare: can't read the aperture mask's pixels; keep them on the CPU \
+                     (RenderAssetUsages::MAIN_WORLD) and use an uncompressed format"
+                );
+            }
         }
     }
 }
@@ -372,8 +382,10 @@ impl Plugin for LensFlarePlugin {
                 Render,
                 (
                     prepare_pipelines.in_set(RenderSystems::Prepare),
-                    prepare_kernels.in_set(RenderSystems::PrepareResources),
-                    prepare_textures.in_set(RenderSystems::PrepareResources),
+                    // The textures' sizes come from the kernels.
+                    (prepare_kernels, prepare_textures)
+                        .chain()
+                        .in_set(RenderSystems::PrepareResources),
                 ),
             )
             // Each camera runs in one of the two, by its `after_taa`.
@@ -383,7 +395,10 @@ impl Plugin for LensFlarePlugin {
                     lens_flare::<false>
                         .before(bevy::anti_alias::taa::temporal_anti_alias)
                         .in_set(Core3dSystems::EarlyPostProcess),
+                    // Where Bevy's bloom runs, which puts it before depth of field too.
                     lens_flare::<true>
+                        .after(bevy::post_process::motion_blur::motion_blur)
+                        .before(bevy::post_process::bloom::bloom)
                         .before(bevy::core_pipeline::tonemapping::tonemapping)
                         .in_set(Core3dSystems::PostProcess),
                 ),
@@ -402,6 +417,9 @@ struct GpuGhost {
     bin: Vec4,
     /// Intensity.
     gain: Vec4,
+    /// The first of the blurs `bin` may read, and how many there are: the ghosts that show the
+    /// aperture each way round have their own.
+    blurs: (usize, usize),
 }
 
 /// A ghost as the shader reads it, with everything it can work out per ghost done here.
@@ -416,11 +434,12 @@ struct GhostDraw {
 }
 
 impl GhostDraw {
-    fn new(ghost: &GpuGhost, intensity: f32, blurs: usize) -> Self {
+    fn new(ghost: &GpuGhost, intensity: f32) -> Self {
+        let (first, count) = (ghost.blurs.0 as f32, ghost.blurs.1 as f32);
         let layer = ghost
             .bin
             .floor()
-            .clamp(Vec4::ZERO, Vec4::splat(blurs.max(2) as f32 - 2.0));
+            .clamp(Vec4::splat(first), Vec4::splat(first + count - 2.0));
         Self {
             // The fourth channel is unused, and its scale is 0.
             inverse_scale: ghost.scale.with_w(1.0).recip(),
@@ -442,6 +461,8 @@ struct Params {
     compress: u32,
     /// 1 when `shrink_columns` runs first (see [`shrunk_columns_size`]).
     rows_shrunk: u32,
+    /// The view's part of the screen texture, in pixels: its corner, then its size.
+    view: UVec4,
     /// Where each blur is in its layer (see [`blur_place`]).
     blurs: [Vec4; MAX_BLURS],
     ghosts: [GhostDraw; MAX_GHOSTS],
@@ -467,7 +488,7 @@ fn blur_place(n: u32, size: u32, region: UVec2) -> Vec4 {
     )
 }
 
-/// What the kernels depend on. When it changes, they are rebuilt.
+/// What the glare kernel depends on. When it changes, the kernel is rebuilt.
 #[derive(Clone, PartialEq)]
 struct KernelKey {
     n: u32,
@@ -476,7 +497,6 @@ struct KernelKey {
     starburst_size: f32,
     halo: f32,
     mask: MaskKey,
-    ghosts: lens::GhostKey,
     glare: Glare,
 }
 
@@ -485,14 +505,23 @@ struct ViewKernels {
     key: KernelKey,
     /// The glare kernel's spectrum.
     glare: Buffer,
-    /// Each aperture disk's spectrum, with the size of the grid it is transformed back at.
-    disks: Vec<(u32, Buffer)>,
-    /// Ghosts, with their blur radius as an index into the radii.
-    ghosts: Vec<GpuGhost>,
+    /// `None` while the ghosts are off.
+    ghosts: Option<ViewGhosts>,
     /// The grid the forward FFT runs on, which then holds the image's spectrum.
     spectrum: Buffer,
     /// The grid for each inverse FFT.
     scratch: Buffer,
+}
+
+/// A view's ghosts and the kernels of their blurs.
+struct ViewGhosts {
+    key: lens::GhostKey,
+    /// Ghosts, with their blur radius as an index into the radii.
+    ghosts: Vec<GpuGhost>,
+    /// What the disks depend on: the grid's size, the aperture's outline and the radii.
+    disks_key: (u32, Aperture, Vec<(f32, bool)>),
+    /// Each aperture disk's spectrum, with the size of the grid it is transformed back at.
+    disks: Vec<(u32, Buffer)>,
 }
 
 #[derive(Resource, Default)]
@@ -642,12 +671,6 @@ fn prepare_kernels(
         let n = fft_size(settings, max_grid(&render_device));
         let size = UVec2::new(view.viewport.z, view.viewport.w).max(UVec2::ONE);
         let region = image_region(n, size);
-        let ghost_setup = lens::GhostSetup {
-            lens: settings.lens.clone(),
-            f_number: settings.f_number,
-            vertical_fov: extracted.vertical_fov,
-            region,
-        };
         let key = KernelKey {
             n,
             region,
@@ -655,32 +678,8 @@ fn prepare_kernels(
             starburst_size: settings.starburst_size,
             halo: settings.halo,
             mask: MaskKey(mask.clone()),
-            ghosts: ghost_setup.key(),
             glare: settings.glare,
         };
-        if cache.0.get(&entity).is_some_and(|k| k.key == key) {
-            // The ghosts' brightness is applied per frame, so it can change freely.
-            continue;
-        }
-
-        let start = bevy::platform::time::Instant::now();
-        let kernels = match settings.glare {
-            Glare::Lens => {
-                psf::glare_kernel(&glare_settings(settings, n, region, mask), n as usize)
-            }
-            Glare::Bloom => {
-                psf::gaussian_kernel(&psf::BLOOM_GAUSSIANS, region.y as f32, n as usize)
-            }
-        };
-        let ghosts = ghost_setup.ghosts();
-        let disks = psf::disk_kernels(&settings.aperture, &ghosts.radii, n as usize);
-        info!(
-            "lens flare: built kernels for a {n}x{n} grid, {} ghosts, {} blur radii in {:.0?}",
-            ghosts.ghosts.len(),
-            ghosts.radii.len(),
-            start.elapsed()
-        );
-
         let storage = |label: &'static str, contents: &[u8]| {
             render_device.create_buffer_with_data(&BufferInitDescriptor {
                 label: Some(label),
@@ -688,6 +687,45 @@ fn prepare_kernels(
                 usage: BufferUsages::STORAGE,
             })
         };
+        let old = cache.0.remove(&entity);
+
+        // The ghosts' brightness is applied per frame, so it can change freely above 0.
+        let (old, old_ghosts) = match old {
+            Some(mut old) => {
+                let ghosts = old.ghosts.take();
+                (Some(old), ghosts)
+            }
+            None => (None, None),
+        };
+        let ghosts = (settings.ghost_intensity > 0.0).then(|| {
+            prepare_ghosts(
+                settings,
+                extracted.vertical_fov,
+                n,
+                region,
+                old_ghosts,
+                storage,
+            )
+        });
+
+        if let Some(old) = old {
+            if old.key == key {
+                cache.0.insert(entity, ViewKernels { ghosts, ..old });
+                continue;
+            }
+            // Reuse the grids when only the kernel changes.
+            if old.key.n == n {
+                let glare = build_glare(settings, n, region, mask, storage);
+                let kernels = ViewKernels {
+                    key,
+                    glare,
+                    ghosts,
+                    ..old
+                };
+                cache.0.insert(entity, kernels);
+                continue;
+            }
+        }
         let grid = |label: &'static str| {
             render_device.create_buffer(&bevy::render::render_resource::BufferDescriptor {
                 label: Some(label),
@@ -696,36 +734,92 @@ fn prepare_kernels(
                 mapped_at_creation: false,
             })
         };
-        // Reuse the grids when only the kernels change.
-        let (spectrum, scratch) = match cache.0.remove(&entity) {
-            Some(old) if old.key.n == n => (old.spectrum, old.scratch),
-            _ => (grid("lens_flare_spectrum"), grid("lens_flare_scratch")),
+        let kernels = ViewKernels {
+            key,
+            glare: build_glare(settings, n, region, mask, storage),
+            ghosts,
+            spectrum: grid("lens_flare_spectrum"),
+            scratch: grid("lens_flare_scratch"),
         };
-        cache.0.insert(
-            entity,
-            ViewKernels {
-                key,
-                glare: storage(
-                    "lens_flare_glare_kernel",
-                    bytemuck::cast_slice(&pack_glare(&kernels.glare, n as usize)),
-                ),
-                disks: disks
-                    .iter()
-                    .map(|(size, spectrum)| {
-                        let packed: Vec<[half::f16; 2]> = spectrum
-                            .iter()
-                            .map(|c| [c.re, c.im].map(half::f16::from_f32))
-                            .collect();
-                        let buffer =
-                            storage("lens_flare_disk_kernel", bytemuck::cast_slice(&packed));
-                        (*size as u32, buffer)
-                    })
-                    .collect(),
-                ghosts: ghosts.ghosts,
-                spectrum,
-                scratch,
-            },
-        );
+        cache.0.insert(entity, kernels);
+    }
+}
+
+fn build_glare(
+    settings: &LensFlare,
+    n: u32,
+    region: UVec2,
+    mask: Option<Arc<psf::MaskPixels>>,
+    storage: impl Fn(&'static str, &[u8]) -> Buffer,
+) -> Buffer {
+    let start = bevy::platform::time::Instant::now();
+    let kernels = match settings.glare {
+        Glare::Lens => psf::glare_kernel(&glare_settings(settings, n, region, mask), n as usize),
+        Glare::Bloom => psf::gaussian_kernel(&psf::BLOOM_GAUSSIANS, region.y as f32, n as usize),
+    };
+    let packed = pack_glare(&kernels.glare, n as usize);
+    info!(
+        "lens flare: built the glare kernel for a {n}x{n} grid in {:.0?}",
+        start.elapsed()
+    );
+    storage("lens_flare_glare_kernel", bytemuck::cast_slice(&packed))
+}
+
+/// The view's ghosts, keeping what it can of last frame's. Tracing them is quick; the disks are
+/// not, and are only rebuilt when their own inputs change.
+fn prepare_ghosts(
+    settings: &LensFlare,
+    vertical_fov: f32,
+    n: u32,
+    region: UVec2,
+    old: Option<ViewGhosts>,
+    storage: impl Fn(&'static str, &[u8]) -> Buffer,
+) -> ViewGhosts {
+    let setup = lens::GhostSetup {
+        lens: settings.lens.clone(),
+        f_number: settings.f_number,
+        vertical_fov,
+        region,
+        turn_shows: settings.aperture.turn_shows(),
+    };
+    let key = setup.key();
+    let outline = settings.aperture.outline();
+    let old = match old {
+        Some(old) if old.key == key && old.disks_key.0 == n && old.disks_key.1 == outline => {
+            return old;
+        }
+        old => old,
+    };
+    let lens::Ghosts { ghosts, radii } = setup.ghosts();
+    let disks_key = (n, outline, radii);
+    if let Some(old) = old
+        && old.disks_key == disks_key
+    {
+        return ViewGhosts { key, ghosts, ..old };
+    }
+    let start = bevy::platform::time::Instant::now();
+    let disks: Vec<_> = psf::disk_kernels(&disks_key.1, &disks_key.2, n as usize)
+        .iter()
+        .map(|(size, spectrum)| {
+            let packed: Vec<[half::f16; 2]> = spectrum
+                .iter()
+                .map(|c| [c.re, c.im].map(half::f16::from_f32))
+                .collect();
+            let buffer = storage("lens_flare_disk_kernel", bytemuck::cast_slice(&packed));
+            (*size as u32, buffer)
+        })
+        .collect();
+    info!(
+        "lens flare: built {} blurs for {} ghosts in {:.0?}",
+        disks.len(),
+        ghosts.len(),
+        start.elapsed()
+    );
+    ViewGhosts {
+        key,
+        ghosts,
+        disks_key,
+        disks,
     }
 }
 
@@ -776,9 +870,12 @@ fn prepare_textures(
             )
         };
         let region = kernels.key.region;
-        let half = kernels.key.n / 2;
-        // Two layers at least, so the view is always an array.
-        let blur_layers = (kernels.disks.len() as u32).max(2);
+        // With no ghosts, their textures are bound but never read. Two layers at least, so the
+        // blurs' view is always an array.
+        let blurs = kernels.ghosts.as_ref().map_or(0, |g| g.disks.len() as u32);
+        let half = if blurs > 0 { kernels.key.n / 2 } else { 1 };
+        let ghosts = if blurs > 0 { region } else { UVec2::ONE };
+        let blur_layers = blurs.max(2);
         let clamped = (extracted.settings.fireflies == Fireflies::Clamp).then(|| {
             texture(
                 "lens_flare_clamped",
@@ -801,7 +898,7 @@ fn prepare_textures(
             // At the image region's size: the ghosts come from blurs at half that, so drawing them
             // larger adds no detail. At twice the size, the ghost pass cost four times as much,
             // and with ghosts boosted 30 times, pixels differed by under 0.1 out of 255 on average.
-            ghosts: texture("lens_flare_ghosts", region.x, region.y, 1),
+            ghosts: texture("lens_flare_ghosts", ghosts.x, ghosts.y, 1),
         });
     }
 }
@@ -999,7 +1096,14 @@ fn prepare_pipelines(
 /// Runs the lens flare passes: see the top of `lens_flare.wesl`.
 /// Renders the effect for cameras whose `after_taa` is `AFTER_TAA`.
 pub fn lens_flare<const AFTER_TAA: bool>(
-    view: ViewQuery<(Entity, &ViewTarget, &ExtractedLensFlare, &LensFlareTextures)>,
+    view: ViewQuery<(
+        Entity,
+        &ExtractedView,
+        &ViewTarget,
+        &ExtractedLensFlare,
+        &LensFlareTextures,
+        Option<&MainPassResolutionOverride>,
+    )>,
     pipeline: Res<LensFlarePipeline>,
     pipeline_cache: Res<PipelineCache>,
     cache: Res<KernelCache>,
@@ -1007,8 +1111,10 @@ pub fn lens_flare<const AFTER_TAA: bool>(
     #[cfg(feature = "timing")] timing: Option<Res<timing::Timing>>,
     mut ctx: RenderContext,
 ) {
-    let (entity, view_target, extracted, textures) = view.into_inner();
-    if extracted.settings.after_taa != AFTER_TAA {
+    let (entity, extracted_view, view_target, extracted, textures, upscaled) = view.into_inner();
+    // Until an upscaler has run, the image fills only a corner of the texture.
+    let after_taa = extracted.settings.after_taa || upscaled.is_some();
+    if after_taa != AFTER_TAA {
         return;
     }
     #[cfg(feature = "timing")]
@@ -1066,15 +1172,15 @@ pub fn lens_flare<const AFTER_TAA: bool>(
 
     // Ghost brightness is applied here, so that changing it needs no new kernels. With no ghosts,
     // their blurs are skipped.
-    let bin_count = if settings.ghost_intensity > 0.0 {
-        kernels.disks.len() as u32
-    } else {
-        0
+    let (disks, ghost_list): (&[(u32, Buffer)], &[GpuGhost]) = match &kernels.ghosts {
+        Some(ghosts) if settings.ghost_intensity > 0.0 => (&ghosts.disks, &ghosts.ghosts),
+        _ => (&[], &[]),
     };
+    let bin_count = disks.len() as u32;
     let mut params = Params {
         region: kernels.key.region,
         bin_count,
-        ghost_count: kernels.ghosts.len().min(MAX_GHOSTS) as u32,
+        ghost_count: ghost_list.len().min(MAX_GHOSTS) as u32,
         intensity: glare_fraction(settings, n, kernels.key.region),
         grid: n,
         compress: match settings.fireflies {
@@ -1083,17 +1189,20 @@ pub fn lens_flare<const AFTER_TAA: bool>(
             Fireflies::Bloom => 2,
         },
         rows_shrunk: textures.rows.is_some() as u32,
+        view: extracted_view.viewport,
         ..default()
     };
-    for (bin, (size, _)) in kernels.disks.iter().enumerate() {
+    for (bin, (size, _)) in disks.iter().enumerate() {
         params.blurs[bin] = blur_place(n, *size, kernels.key.region);
     }
-    for (slot, ghost) in params.ghosts.iter_mut().zip(&kernels.ghosts) {
-        *slot = GhostDraw::new(
-            ghost,
-            settings.ghost_intensity.max(0.0),
-            kernels.disks.len(),
-        );
+    // Blurs that no ghost reads are left out.
+    let mut read = [false; MAX_BLURS];
+    for (slot, ghost) in params.ghosts.iter_mut().zip(ghost_list) {
+        *slot = GhostDraw::new(ghost, settings.ghost_intensity);
+        for layer in slot.layer.to_array().into_iter().take(3) {
+            read[layer as usize] = true;
+            read[layer as usize + 1] = true;
+        }
     }
     let render_device = ctx.render_device().clone();
     let mut uniform = UniformBuffer::from(params);
@@ -1186,13 +1295,12 @@ pub fn lens_flare<const AFTER_TAA: bool>(
         &kernels.glare,
     );
     let inverse_glare = compute_group(&kernels.scratch, &kernels.spectrum, &kernels.glare);
-    let inverse_disks: Vec<_> = kernels
-        .disks
+    let inverse_disks: Vec<_> = disks
         .iter()
         .map(|(_, disk)| compute_group(&kernels.scratch, &kernels.spectrum, disk))
         .collect();
     let glare_output = output(&textures.glare, 0);
-    let blur_outputs: Vec<_> = (0..kernels.disks.len() as u32)
+    let blur_outputs: Vec<_> = (0..bin_count)
         .map(|layer| output(&textures.blurs, layer))
         .collect();
     let blurs_view = textures.blurs.texture.create_view(&TextureViewDescriptor {
@@ -1248,11 +1356,11 @@ pub fn lens_flare<const AFTER_TAA: bool>(
         let repeat = 1;
         for _ in 0..repeat {
             if let Some((group, output)) = &clamp {
-                let size = post_process.source_texture.size();
+                let size = extracted_view.viewport;
                 pass.set_bind_group(0, group, &[]);
                 pass.set_bind_group(1, output, &[]);
                 pass.set_pipeline(clamp_fireflies);
-                pass.dispatch_workgroups(size.width.div_ceil(32), size.height.div_ceil(32), 1);
+                pass.dispatch_workgroups(size.z.div_ceil(32), size.w.div_ceil(32), 1);
             }
             if let Some((group, output, size)) = &rows {
                 pass.set_bind_group(0, group, &[]);
@@ -1287,7 +1395,7 @@ pub fn lens_flare<const AFTER_TAA: bool>(
             pass.set_pipeline(rows_inverse_glare);
             pass.dispatch_workgroups(region.y, 1, 1);
         }
-        for (bin, (size, _)) in kernels.disks.iter().enumerate().take(bin_count as usize) {
+        for (bin, (size, _)) in disks.iter().enumerate().filter(|(bin, _)| read[*bin]) {
             let grid = BLUR_GRIDS.iter().position(|(over, _)| n / over == *size);
             let Some((columns, rows)) = grid.and_then(|grid| blurs[grid]) else {
                 continue;
@@ -1434,6 +1542,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    /// A mask that can't be read is tried once, and again when its image changes.
+    #[test]
+    fn unreadable_masks_are_tried_again_when_they_change() {
+        use bevy::asset::{AssetApp, AssetPlugin, RenderAssetUsages};
+        let mut app = App::new();
+        app.add_plugins((bevy::MinimalPlugins, AssetPlugin::default()))
+            .init_asset::<Image>()
+            .init_resource::<ApertureMasks>()
+            .add_systems(PostUpdate, update_aperture_masks);
+        let image = |format, bytes: &[u8]| {
+            let size = Extent3d {
+                width: 4,
+                height: 4,
+                depth_or_array_layers: 1,
+            };
+            let usage = RenderAssetUsages::default();
+            Image::new_fill(size, TextureDimension::D2, bytes, format, usage)
+        };
+        // A format whose pixels `Image` can't read.
+        let unreadable = image(TextureFormat::Rgb9e5Ufloat, &[0; 4]);
+        let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+        let handle = images.add(unreadable);
+        let mut flare = LensFlare::default();
+        flare.aperture.mask = Some(handle.clone());
+        app.world_mut().spawn(flare);
+        let masks = |app: &App| app.world().resource::<ApertureMasks>().0.len();
+        for _ in 0..3 {
+            app.update();
+            assert_eq!(masks(&app), 0);
+        }
+        let mut images = app.world_mut().resource_mut::<Assets<Image>>();
+        let readable = image(TextureFormat::R8Unorm, &[255]);
+        images.insert(handle.id(), readable).unwrap();
+        for _ in 0..3 {
+            app.update();
+        }
+        assert_eq!(masks(&app), 1);
     }
 
     /// Writes the default glare PSF (or with `LF_ROUNDNESS`, `LF_HALO`, `LF_BLADES`, `LF_DUST` or

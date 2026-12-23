@@ -470,22 +470,27 @@ pub(crate) struct GhostSetup {
     pub f_number: f32,
     pub vertical_fov: f32,
     pub region: UVec2,
+    /// Whether the aperture looks different after half a turn ([`crate::Aperture::turn_shows`]).
+    pub turn_shows: bool,
 }
 
 /// [`GhostSetup`], comparable.
 #[derive(Clone, PartialEq)]
-pub(crate) struct GhostKey(LensDesign, [u32; 4]);
+pub(crate) struct GhostKey(LensDesign, [u32; 4], bool);
 
 pub(crate) struct Ghosts {
     pub ghosts: Vec<GpuGhost>,
-    /// The aperture-disk blur radii, in grid texels.
-    pub radii: Vec<f32>,
+    /// The aperture-disk blur radii, in grid texels, and whether each is for ghosts that show the
+    /// aperture half a turn round. Each kind has 2 to [`BIN_COUNT`] radii, one after another.
+    pub radii: Vec<(f32, bool)>,
 }
 
 /// Representative wavelengths of the red, green and blue channels, for positions and sizes.
 const CHANNEL_WAVELENGTHS: [f32; 3] = [610.0, 550.0, 465.0];
-/// The number of aperture-disk blur radii that ghosts interpolate between.
-const BIN_COUNT: usize = 6;
+/// The most aperture-disk blur radii that ghosts of one kind interpolate between.
+pub(crate) const BIN_COUNT: usize = 6;
+/// The largest step from one radius to the next, unless that takes more than [`BIN_COUNT`].
+const BIN_STEP: f32 = 2.2;
 
 impl GhostSetup {
     pub fn key(&self) -> GhostKey {
@@ -497,6 +502,7 @@ impl GhostSetup {
                 self.region.x,
                 self.region.y,
             ],
+            self.turn_shows,
         )
     }
 
@@ -534,6 +540,8 @@ impl GhostSetup {
             scale: [f32; 3],
             radius: [f32; 3],
             gain: [f32; 3],
+            /// Whether it shows the aperture half a turn round.
+            flipped: bool,
         }
         let mut candidates = Vec::new();
         let count = surfaces.len();
@@ -552,12 +560,18 @@ impl GhostSetup {
                     scale: [0.0; 3],
                     radius: [0.0; 3],
                     gain: [0.0; 3],
+                    flipped: false,
                 };
                 for c in 0..3 {
                     let layout = &layouts[c];
                     let (stop, sensor, entry) = layout.trace(Some((first, second)), z_sensor);
                     let (a, b) = stop_to_sensor(stop, sensor);
                     candidate.scale[c] = b / focal_length;
+                    // The picture on the sensor is upside down, so a disk that keeps the stop's
+                    // way up there is upside down in the image.
+                    if c == 1 {
+                        candidate.flipped = self.turn_shows && a * candidate.scale[c] > 0.0;
+                    }
                     // The stop limits the beam, unless the path squeezes it through the stop:
                     // then the lens elements on the path limit it. `reach` is the largest height
                     // at the stop that the beam reaches.
@@ -603,42 +617,51 @@ impl GhostSetup {
 
         // In the image's own scale, a ghost's blur radius is its radius on the sensor divided by
         // `|m|`. The blur can't spread further than the grid's zero border.
-        let max_radius = (self.region.x.max(self.region.y) / 2) as f32;
-        let blur = |c: &Candidate, channel: usize| {
-            (c.radius[channel] / c.scale[channel].abs().max(1e-3)).clamp(1.0, max_radius)
+        let max_radius = ((self.region.x.max(self.region.y) / 2) as f32).max(1.0);
+        let wanted =
+            |c: &Candidate, channel: usize| c.radius[channel] / c.scale[channel].abs().max(1e-3);
+        let blur = |c: &Candidate, channel: usize| wanted(c, channel).clamp(1.0, max_radius);
+        // A ghost whose blur is cut to that limit covers less of the image than it should. Its light
+        // is cut by the same share, so that it isn't brighter for it.
+        let kept = |c: &Candidate, channel: usize| {
+            (max_radius / wanted(c, channel).max(max_radius)).powi(2)
         };
-        let (mut lo, mut hi) = (f32::MAX, 1.0f32);
-        for candidate in &candidates {
-            for c in 0..3 {
-                lo = lo.min(blur(candidate, c));
-                hi = hi.max(blur(candidate, c));
+        let mut ghosts = Vec::new();
+        let mut radii = Vec::new();
+        for flipped in [false, true] {
+            let kind = || candidates.iter().filter(|c| c.flipped == flipped);
+            if kind().next().is_none() {
+                continue;
             }
+            let (mut lo, mut hi) = (f32::MAX, 1.0f32);
+            for candidate in kind() {
+                for c in 0..3 {
+                    lo = lo.min(blur(candidate, c));
+                    hi = hi.max(blur(candidate, c));
+                }
+            }
+            // In steps of half an octave, so that the disks, which are slow to build, stay the same
+            // through most frames of a zoom.
+            let lo = 2f32.powf((lo.log2() * 2.0).floor() * 0.5).max(1.0);
+            let hi = 2f32.powf((hi.log2() * 2.0).ceil() * 0.5).min(max_radius);
+            let hi = hi.max(lo * 1.01);
+            let first = radii.len() as f32;
+            let steps = ((hi / lo).ln() / BIN_STEP.ln()).ceil() as usize;
+            let count = (steps + 1).clamp(2, BIN_COUNT);
+            let last = (count - 1) as f32;
+            radii.extend((0..count).map(|i| (lo * (hi / lo).powf(i as f32 / last), flipped)));
+            let bin_of =
+                |radius: f32| first + ((radius / lo).ln() / (hi / lo).ln() * last).clamp(0.0, last);
+            ghosts.extend(kind().map(|c| {
+                let value = |f: &dyn Fn(usize) -> f32| Vec4::new(f(0), f(1), f(2), 0.0);
+                GpuGhost {
+                    scale: value(&|i| c.scale[i]),
+                    bin: value(&|i| bin_of(blur(c, i))),
+                    gain: value(&|i| c.gain[i] * kept(c, i)),
+                    blurs: (radii.len() - count, count),
+                }
+            }));
         }
-        if candidates.is_empty() {
-            return Ghosts {
-                ghosts: Vec::new(),
-                radii: Vec::new(),
-            };
-        }
-        let hi = hi.max(lo * 1.01);
-        let radii: Vec<f32> = (0..BIN_COUNT)
-            .map(|i| lo * (hi / lo).powf(i as f32 / (BIN_COUNT - 1) as f32))
-            .collect();
-        let bin_of = |radius: f32| (radius / lo).ln() / (hi / lo).ln() * (BIN_COUNT - 1) as f32;
-
-        let ghosts = candidates
-            .iter()
-            .map(|c| GpuGhost {
-                scale: Vec4::new(c.scale[0], c.scale[1], c.scale[2], 0.0),
-                bin: Vec4::new(
-                    bin_of(blur(c, 0)),
-                    bin_of(blur(c, 1)),
-                    bin_of(blur(c, 2)),
-                    0.0,
-                ),
-                gain: Vec4::new(c.gain[0], c.gain[1], c.gain[2], 0.0),
-            })
-            .collect();
         Ghosts { ghosts, radii }
     }
 }
@@ -703,10 +726,49 @@ mod tests {
                 f_number: 4.0,
                 vertical_fov: 40f32.to_radians(),
                 region: UVec2::new(512, 288),
+                turn_shows: true,
             }
             .ghosts();
             assert!(!ghosts.ghosts.is_empty());
         }
+    }
+
+    fn default_ghosts(fov: f32, region: UVec2) -> Ghosts {
+        GhostSetup {
+            lens: LensDesign::default(),
+            f_number: 8.0,
+            vertical_fov: fov.to_radians(),
+            region,
+            turn_shows: true,
+        }
+        .ghosts()
+    }
+
+    /// Half of the default lens's ghosts show the aperture half a turn round, and read their own
+    /// blurs.
+    #[test]
+    fn ghosts_show_the_aperture_both_ways_round() {
+        let ghosts = default_ghosts(40.0, UVec2::new(480, 270));
+        assert!(ghosts.radii.len() < 2 * BIN_COUNT);
+        let flipped = |g: &&GpuGhost| ghosts.radii[g.blurs.0].1;
+        assert_eq!(ghosts.ghosts.iter().filter(flipped).count(), 10);
+        assert_eq!(ghosts.ghosts.len(), 20);
+    }
+
+    /// A zoom from 40 to 20 degrees over 60 frames keeps the same blurs on nearly all of them.
+    #[test]
+    fn a_zoom_rarely_changes_the_blurs() {
+        let region = UVec2::new(480, 270);
+        let radii: Vec<_> = (0..=60)
+            .map(|i| default_ghosts(40.0 - i as f32 / 3.0, region).radii)
+            .collect();
+        let changes = radii.windows(2).filter(|w| w[0] != w[1]).count();
+        assert!((1..=8).contains(&changes), "{changes}");
+    }
+
+    #[test]
+    fn a_tiny_view_has_ghosts() {
+        assert!(!default_ghosts(40.0, UVec2::ONE).ghosts.is_empty());
     }
 
     #[test]
@@ -739,10 +801,11 @@ mod print {
                 f_number: 8.0,
                 vertical_fov: 40f32.to_radians(),
                 region: UVec2::new(1024, 576),
+                turn_shows: false,
             };
             let ghosts = setup.ghosts();
-            let lo = ghosts.radii.first().copied().unwrap_or(0.0);
-            let hi = ghosts.radii.last().copied().unwrap_or(0.0);
+            let lo = ghosts.radii.first().map_or(0.0, |r| r.0);
+            let hi = ghosts.radii.last().map_or(0.0, |r| r.0);
             let mut total = 0.0;
             println!("== {name}: blur radii {lo:.1}..{hi:.1}");
             for g in &ghosts.ghosts {

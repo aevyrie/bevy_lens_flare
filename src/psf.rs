@@ -225,6 +225,12 @@ impl Aperture {
         self
     }
 
+    /// Whether the outline looks different after half a turn, as one with an odd number of blades
+    /// does.
+    pub(crate) fn turn_shows(&self) -> bool {
+        self.blades >= 3 && self.blades % 2 == 1 && self.roundness < 1.0
+    }
+
     /// The aperture's outline alone: the shape that blurs out-of-focus ghosts.
     pub(crate) fn outline(&self) -> Self {
         Self {
@@ -706,13 +712,18 @@ const BLUR_EIGHTH_RADIUS: f32 = 108.0;
 ///
 /// A ghost is an out-of-focus image of the aperture, so blurring the image with these gives each
 /// ghost the aperture's shape. Each is returned with the size `h` of its [`blur_grid_size`] grid,
-/// and has that grid's `h * h` frequencies, column by column.
-pub fn disk_kernels(aperture: &Aperture, radii: &[f32], n: usize) -> Vec<(usize, Vec<Complex32>)> {
+/// and has that grid's `h * h` frequencies, column by column. Those marked `true` have the
+/// aperture turned half a turn.
+pub fn disk_kernels(
+    aperture: &Aperture,
+    radii: &[(f32, bool)],
+    n: usize,
+) -> Vec<(usize, Vec<Complex32>)> {
     let mut planner = FftPlanner::new();
     let clean = aperture.outline();
     radii
         .iter()
-        .map(|&radius| {
+        .map(|&(radius, flipped)| {
             let radius = radius.max(0.5);
             let mut grid = Grid::new(n);
             let mut sum = 0.0f64;
@@ -761,7 +772,9 @@ pub fn disk_kernels(aperture: &Aperture, radii: &[f32], n: usize) -> Vec<(usize,
                 let (fx, wx) = at(x);
                 for y in 0..h {
                     let (fy, wy) = at(y);
-                    spectrum.push(grid.data[fy * n + fx] * wx * wy);
+                    let value = grid.data[fy * n + fx] * wx * wy;
+                    // Half a turn in the image is the conjugate of its spectrum.
+                    spectrum.push(if flipped { value.conj() } else { value });
                 }
             }
             (h, spectrum)
@@ -779,7 +792,8 @@ mod tests {
         let n = 1024;
         let radii = [1.5, 3.0, 30.0, 60.0, 200.0];
         let sizes = [n / 2, n / 2, n / 2, n / 4, n / 8];
-        let kernels = disk_kernels(&Aperture::iris(6), &radii, n);
+        let turned = radii.map(|radius| (radius, false));
+        let kernels = disk_kernels(&Aperture::iris(6), &turned, n);
         for ((radius, size), (h, spectrum)) in radii.iter().zip(sizes).zip(kernels) {
             assert_eq!(h, size, "radius {radius}");
             let mut blur = Grid::new(h);

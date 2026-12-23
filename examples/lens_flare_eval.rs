@@ -30,6 +30,7 @@
 //!   `LF_STARBURST`, `LF_HALO`, `LF_ROUNDNESS`, `LF_DUST`: settings.
 //! - `LF_SIZE=WxH`: offscreen size, 1920x1080 by default. `LF_FOV`: vertical field of view in
 //!   degrees, 40 by default.
+//! - `LF_SPLIT=1|2`: split screen, with the lens flare on the left or the right camera only.
 //! - `LF_LENS=triplet|tessar|wide|tele|eye`, `LF_UNCOATED=1`, `LF_APERTURE=pupil|reflector`,
 //!   `LF_GLARE=bloom` (Bevy's bloom by FFT), `LF_AFTER_TAA=0|1` (run before or after TAA),
 //!   `LF_FIREFLY=off|clamp|bloom` (firefly treatment),
@@ -834,6 +835,34 @@ fn setup_camera(
         let _ = std::fs::remove_file(format!("out/{tag}-f{f:03}.{ext}"));
     }
     camera.insert(RenderTarget::Image(target.clone().into()));
+    // `LF_SPLIT=1`: split screen. This camera takes the left half, and a second one without the
+    // lens flare the right. `LF_SPLIT=2` swaps them.
+    if let Some(side) = env::<u32>("LF_SPLIT") {
+        let (this, other) = if side == 2 { (w / 2, 0) } else { (0, w / 2) };
+        let half = |x| bevy::camera::Viewport {
+            physical_position: UVec2::new(x, 0),
+            physical_size: UVec2::new(w / 2, h),
+            ..default()
+        };
+        camera.insert(Camera {
+            viewport: Some(half(this)),
+            ..default()
+        });
+        commands.spawn((
+            Camera3d::default(),
+            Camera {
+                order: 1,
+                viewport: Some(half(other)),
+                ..default()
+            },
+            bevy::camera::Hdr,
+            Tonemapping::AcesFitted,
+            Msaa::Off,
+            Exposure { ev100: 9.7 },
+            Transform::from_xyz(0.0, 0.0, 10.0),
+            RenderTarget::Image(target.clone().into()),
+        ));
+    }
     commands.insert_resource(Offscreen(target, shot_list()));
 }
 
