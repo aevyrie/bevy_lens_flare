@@ -1919,12 +1919,7 @@ fn spawn_showroom_rig(
             let at = Vec3::new(-0.25 * x, 0.6, 0.7 * z);
             // Looking along the beam: -Z is the beam's direction.
             let pose = Transform::from_xyz(x, HEIGHT, z).looking_at(at, Vec3::Y);
-            // The clamp and stem the lamp hangs from, on the truss's bottom chords.
-            commands.spawn((
-                Mesh3d(meshes.add(Cylinder::new(0.012, 0.12))),
-                MeshMaterial3d(dark_metal.clone()),
-                Transform::from_xyz(x, HEIGHT + 0.06, z),
-            ));
+            // The clamp that holds the lamp's housing, on the truss's bottom chords.
             commands.spawn((
                 Mesh3d(meshes.add(Cuboid::new(0.34, 0.05, 0.08))),
                 MeshMaterial3d(dark_metal.clone()),
