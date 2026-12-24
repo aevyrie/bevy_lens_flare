@@ -1,4 +1,4 @@
-// Averages the glare, or the ghosts, over frames: `settle.rs` says why.
+// Averages the flare over frames: `settle.rs` says why.
 @group(0) @binding(0) var current: texture_2d<f32>;
 @group(0) @binding(1) var history: texture_2d<f32>;
 @group(0) @binding(2) var settled: texture_storage_2d<rgba16float, write>;

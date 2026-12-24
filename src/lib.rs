@@ -38,7 +38,7 @@ use bevy::{
     image::Image,
     log::info,
     log::warn,
-    math::{UVec2, UVec4, Vec2, Vec4},
+    math::{UVec2, UVec3, UVec4, Vec2, Vec4},
     platform::collections::{HashMap, HashSet},
     post_process::dof::DepthOfFieldPlugin,
     reflect::{Reflect, std_traits::ReflectDefault},
@@ -48,17 +48,18 @@ use bevy::{
         extract_component::{ExtractComponent, ExtractComponentPlugin},
         extract_resource::{ExtractResource, ExtractResourcePlugin},
         render_resource::{
-            BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, Buffer,
-            BufferInitDescriptor, BufferUsages, CachedComputePipelineId, CachedRenderPipelineId,
-            ColorTargetState, ColorWrites, ComputePassDescriptor, ComputePipelineDescriptor,
-            Extent3d, FilterMode, FragmentState, LoadOp, Operations, PipelineCache,
-            RenderPassColorAttachment, RenderPassDescriptor, RenderPipelineDescriptor, Sampler,
-            SamplerBindingType, SamplerDescriptor, ShaderStages, ShaderType, StorageTextureAccess,
-            StoreOp, TextureDescriptor, TextureDimension, TextureFormat, TextureSampleType,
-            TextureUsages, TextureView, TextureViewDescriptor, TextureViewDimension, UniformBuffer,
+            BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries, BindingResource,
+            Buffer, BufferInitDescriptor, BufferUsages, CachedComputePipelineId,
+            CachedRenderPipelineId, ColorTargetState, ColorWrites, ComputePassDescriptor,
+            ComputePipelineDescriptor, Extent3d, FilterMode, FragmentState, LoadOp, Operations,
+            PipelineCache, RenderPassColorAttachment, RenderPassDescriptor,
+            RenderPipelineDescriptor, Sampler, SamplerBindingType, SamplerDescriptor, ShaderStages,
+            ShaderType, StorageTextureAccess, StoreOp, TextureDescriptor, TextureDimension,
+            TextureFormat, TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor,
+            TextureViewDimension, UniformBuffer,
             binding_types::{
                 sampler, storage_buffer_read_only_sized, storage_buffer_sized, texture_2d,
-                texture_2d_array, texture_storage_2d, uniform_buffer,
+                texture_2d_array, texture_storage_2d, texture_storage_2d_array, uniform_buffer,
             },
         },
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
@@ -69,7 +70,6 @@ use bevy::{
     shader::{Shader, ShaderDefVal},
     utils::default,
 };
-use std::num::NonZeroU64;
 
 /// The most ghosts the shader takes. Must match `MAX_GHOSTS` in `lens_flare.wesl`.
 const MAX_GHOSTS: usize = 32;
@@ -508,39 +508,61 @@ impl GhostDraw {
 #[derive(ShaderType, Clone, Default)]
 struct Params {
     region: UVec2,
-    bin_count: u32,
     ghost_count: u32,
     intensity: f32,
-    grid: u32,
     /// The [`Fireflies`] treatment: 0 off, 1 clamp, 2 Bevy bloom's.
     compress: u32,
     /// 1 when `shrink_columns` runs first (see [`shrunk_columns_size`]).
     rows_shrunk: u32,
     /// The view's part of the screen texture, in pixels: its corner, then its size.
     view: UVec4,
-    /// Where each blur is in its layer (see [`blur_place`]).
-    blurs: [Vec4; MAX_BLURS],
+    blurs: [BlurPlace; MAX_BLURS],
     ghosts: [GhostDraw; MAX_GHOSTS],
 }
 
-/// How the ghosts read a blur made on a `size` grid: the scale, offset and limit that take a
-/// position in the full grid's texels, from the image's centre, to texture coordinates.
-///
-/// The blur's texel `i` holds the full grid's texel `i * n / size`, so their centres line up. The
-/// shader's `fft_rows_inverse_blur` puts the image's corner `border` texels in. A blur smaller than
-/// `n / 2`, the layers' size, fills only a corner of its layer: the limit stops reads at its edge.
-fn blur_place(n: u32, size: u32, region: UVec2) -> Vec4 {
-    let layer = (n / 2) as f32;
-    let scale = size as f32 / n as f32;
-    let border = ((UVec2::splat(n) - region) / 2 * size / n).as_vec2();
-    let centre = region.as_vec2() * 0.5;
-    let offset = (border + 0.5 + (centre - 0.5) * scale) / layer;
-    Vec4::new(
-        scale / layer,
-        offset.x,
-        offset.y,
-        (size as f32 - 0.5) / layer,
-    )
+/// Where a blur is in its layer, for the ghosts to read it.
+#[derive(ShaderType, Clone, Copy, Default)]
+struct BlurPlace {
+    /// Takes a position in the ghosts' grid's texels, from the image's centre, to texture
+    /// coordinates.
+    #[shader(align(16))]
+    offset: Vec2,
+    scale: f32,
+    /// How far from the image's centre the blur has any light. Nothing past it is written.
+    extent: Vec2,
+}
+
+impl BlurPlace {
+    /// The blur's texel `i` holds the `n` grid's texel `i * n / size`, so their centres line up. The
+    /// shader's `fft_rows_inverse_blur` puts the image's corner `border` texels in. A layer is the
+    /// size of the largest blur grid, and a smaller blur fills only a corner of it.
+    fn new(n: u32, size: u32, region: UVec2, radius: f32) -> Self {
+        let layer = (n / BLUR_GRIDS[0].0) as f32;
+        let texel = n as f32 / size as f32;
+        let border = ((UVec2::splat(n) - region) / 2 * size / n).as_vec2();
+        let centre = region.as_vec2() * 0.5;
+        let reach = radius + BLUR_FADE as f32 * texel;
+        Self {
+            offset: (border + 0.5 + (centre - 0.5) / texel) / layer,
+            scale: 1.0 / (texel * layer),
+            extent: (centre + reach).min(Vec2::splat((n as f32 - texel) * 0.5)),
+        }
+    }
+}
+
+/// How far a blur's soft edge reaches past its radius, in texels of its own grid.
+const BLUR_FADE: u32 = 4;
+
+/// The rows of its own grid that a blur reaches past the image, above and below: its radius, its
+/// soft edge, and two more for bilinear reads.
+fn blur_margin(n: u32, size: u32, region: UVec2, radius: f32) -> u32 {
+    let margin = (radius * size as f32 / n as f32).ceil() as u32 + BLUR_FADE + 2;
+    margin.min((size - blur_rows(n, size, region)) / 2)
+}
+
+/// The image region's rows in a blur's grid.
+fn blur_rows(n: u32, size: u32, region: UVec2) -> u32 {
+    (region.y * size).div_ceil(n)
 }
 
 /// What the glare kernel depends on. When it changes, the kernel is rebuilt.
@@ -562,36 +584,55 @@ struct ViewKernels {
     glare: Buffer,
     /// `None` while the ghosts are off.
     ghosts: Option<ViewGhosts>,
-    /// The grid the forward FFT runs on, which then holds the image's spectrum.
-    spectrum: Buffer,
-    /// The grid for each inverse FFT.
-    scratch: Buffer,
+    /// The grid the glare's FFTs run on.
+    grid: Buffer,
 }
 
 /// A view's ghosts and the kernels of their blurs.
 struct ViewGhosts {
+    /// The size of their grid, half the glare's, and the image's in it.
+    n: u32,
+    region: UVec2,
+    /// The image's spectrum, and the grid the blurs are transformed back in.
+    spectrum: Buffer,
+    scratch: Buffer,
     key: lens::GhostKey,
     /// Ghosts, with their blur radius as an index into the radii.
     ghosts: Vec<GpuGhost>,
-    /// What the disks depend on: the grid's size, the aperture's outline and the radii.
-    disks_key: (u32, Aperture, Vec<(f32, bool)>),
-    /// Each aperture disk's spectrum, with the size of the grid it is transformed back at.
-    disks: Vec<(u32, Buffer)>,
+    /// What the disks depend on: the image region's and the grid's size, the aperture's outline and
+    /// the radii.
+    disks_key: (UVec3, Aperture, Vec<(f32, bool)>),
+    /// The size of the grid each blur is transformed back at.
+    sizes: Vec<u32>,
+    /// The blurs, by the size of their grid.
+    disks: Vec<Disks>,
+}
+
+/// The aperture disks whose blurs share a grid size.
+struct Disks {
+    size: u32,
+    count: u32,
+    /// The most rows that any of them reaches.
+    rows: u32,
+    /// Their spectra: see `disk_kernel` in the shader.
+    kernels: Buffer,
 }
 
 #[derive(Resource, Default)]
 pub struct KernelCache(EntityHashMap<ViewKernels>);
 
-/// The glare, at the size of the grid's image region, and the image blurred by each ghost blur
-/// radius. The blurs cover the whole grid at half resolution: light a blur spreads past the
-/// image's edges is kept, so a ghost of the edge of the image fades out instead of ending in a
-/// hard line.
 #[derive(Component)]
 pub struct LensFlareTextures {
-    glare: CachedTexture,
+    /// The glare and ghosts together, at the size of the grid's image region.
+    flare: CachedTexture,
+    /// The image blurred by each ghost blur radius. The blurs cover their whole grid: light a blur
+    /// spreads past the image's edges is kept, so a ghost of the edge of the image fades out instead
+    /// of ending in a hard line.
     blurs: CachedTexture,
-    /// Every ghost, drawn at the size of the image region.
+    /// Every ghost.
     ghosts: CachedTexture,
+    /// The shrunk image that the glare is made from, which the ghosts are made from too.
+    image: CachedTexture,
     /// The image with its fireflies clamped, at half size, for [`Fireflies::Clamp`].
     clamped: Option<CachedTexture>,
     /// The image averaged down each cell's height, for large cells (see [`shrunk_columns_size`]).
@@ -756,10 +797,10 @@ fn prepare_kernels(
             prepare_ghosts(
                 settings,
                 extracted.vertical_fov,
-                n,
-                region,
+                n / 2,
+                image_region(n / 2, size),
                 old_ghosts,
-                storage,
+                &render_device,
             )
         });
 
@@ -781,23 +822,24 @@ fn prepare_kernels(
                 continue;
             }
         }
-        let grid = |label: &'static str| {
-            render_device.create_buffer(&bevy::render::render_resource::BufferDescriptor {
-                label: Some(label),
-                size: (n as u64) * (n as u64) * 16,
-                usage: BufferUsages::STORAGE,
-                mapped_at_creation: false,
-            })
-        };
         let kernels = ViewKernels {
             key,
             glare: build_glare(settings, n, region, mask, storage),
             ghosts,
-            spectrum: grid("lens_flare_spectrum"),
-            scratch: grid("lens_flare_scratch"),
+            grid: grid_buffer(&render_device, n * n),
         };
         cache.0.insert(entity, kernels);
     }
+}
+
+/// A buffer for FFT grids of `texels` in all.
+fn grid_buffer(render_device: &RenderDevice, texels: u32) -> Buffer {
+    render_device.create_buffer(&bevy::render::render_resource::BufferDescriptor {
+        label: Some("lens_flare_grid"),
+        size: texels as u64 * 16,
+        usage: BufferUsages::STORAGE,
+        mapped_at_creation: false,
+    })
 }
 
 fn build_glare(
@@ -828,7 +870,7 @@ fn prepare_ghosts(
     n: u32,
     region: UVec2,
     old: Option<ViewGhosts>,
-    storage: impl Fn(&'static str, &[u8]) -> Buffer,
+    render_device: &RenderDevice,
 ) -> ViewGhosts {
     let setup = lens::GhostSetup {
         lens: settings.lens.clone(),
@@ -840,37 +882,73 @@ fn prepare_ghosts(
     let key = setup.key();
     let outline = settings.aperture.outline();
     let old = match old {
-        Some(old) if old.key == key && old.disks_key.0 == n && old.disks_key.1 == outline => {
+        Some(old)
+            if old.key == key
+                && old.disks_key.0 == region.extend(n)
+                && old.disks_key.1 == outline =>
+        {
             return old;
         }
         old => old,
     };
     let lens::Ghosts { ghosts, radii } = setup.ghosts();
-    let disks_key = (n, outline, radii);
+    let disks_key = (region.extend(n), outline, radii);
     if let Some(old) = old
         && old.disks_key == disks_key
     {
-        return ViewGhosts { key, ghosts, ..old };
+        return ViewGhosts {
+            key,
+            ghosts,
+            region,
+            ..old
+        };
     }
     let start = bevy::platform::time::Instant::now();
-    let disks: Vec<_> = psf::disk_kernels(&disks_key.1, &disks_key.2, n as usize)
-        .iter()
-        .map(|(size, spectrum)| {
-            let packed: Vec<[half::f16; 2]> = spectrum
-                .iter()
-                .map(|c| [c.re, c.im].map(half::f16::from_f32))
-                .collect();
-            let buffer = storage("lens_flare_disk_kernel", bytemuck::cast_slice(&packed));
-            (*size as u32, buffer)
-        })
-        .collect();
+    let spectra = psf::disk_kernels(&disks_key.1, &disks_key.2, n as usize);
+    let sizes: Vec<u32> = spectra.iter().map(|&(size, _)| size as u32).collect();
+    let mut disks = Vec::new();
+    for size in BLUR_GRIDS.map(|(over, _)| n / over) {
+        let (mut packed, mut count, mut rows) = (Vec::new(), 0, 0);
+        for (layer, ((h, spectrum), &(radius, _))) in spectra.iter().zip(&disks_key.2).enumerate() {
+            if *h as u32 != size {
+                continue;
+            }
+            packed.extend(spectrum.iter().map(|c| {
+                let [re, im] = [c.re, c.im].map(|v| half::f16::from_f32(v).to_bits() as u32);
+                re | (im << 16)
+            }));
+            let margin = blur_margin(n, size, region, radius);
+            packed.extend([margin, layer as u32]);
+            count += 1;
+            rows = rows.max(blur_rows(n, size, region) + 2 * margin);
+        }
+        if count > 0 {
+            let kernels = render_device.create_buffer_with_data(&BufferInitDescriptor {
+                label: Some("lens_flare_disk_kernels"),
+                contents: bytemuck::cast_slice(&packed),
+                usage: BufferUsages::STORAGE,
+            });
+            disks.push(Disks {
+                size,
+                count,
+                rows,
+                kernels,
+            });
+        }
+    }
+    let texels = disks.iter().map(|d| d.size * d.size * d.count).max();
     info!(
         "lens flare: built {} blurs for {} ghosts in {:.0?}",
-        disks.len(),
+        sizes.len(),
         ghosts.len(),
         start.elapsed()
     );
     ViewGhosts {
+        n,
+        region,
+        spectrum: grid_buffer(render_device, n * n),
+        scratch: grid_buffer(render_device, texels.unwrap_or(1)),
+        sizes,
         key,
         ghosts,
         disks_key,
@@ -927,9 +1005,10 @@ fn prepare_textures(
         let region = kernels.key.region;
         // With no ghosts, their textures are bound but never read. Two layers at least, so the
         // blurs' view is always an array.
-        let blurs = kernels.ghosts.as_ref().map_or(0, |g| g.disks.len() as u32);
-        let half = if blurs > 0 { kernels.key.n / 2 } else { 1 };
-        let ghosts = if blurs > 0 { region } else { UVec2::ONE };
+        let blurs = kernels.ghosts.as_ref().map_or(0, |g| g.sizes.len() as u32);
+        let layer = kernels.ghosts.as_ref().map_or(1, |g| g.n / BLUR_GRIDS[0].0);
+        let ghosts = kernels.ghosts.as_ref().map_or(UVec2::ONE, |g| g.region);
+        let image = if blurs > 0 { region } else { UVec2::ONE };
         let blur_layers = blurs.max(2);
         let clamped = (extracted.settings.fireflies == Fireflies::Clamp).then(|| {
             texture(
@@ -948,11 +1027,9 @@ fn prepare_textures(
         commands.entity(entity).insert(LensFlareTextures {
             clamped,
             rows,
-            glare: texture("lens_flare_glare", region.x, region.y, 1),
-            blurs: texture("lens_flare_blurs", half, half, blur_layers),
-            // At the image region's size: the ghosts come from blurs at half that, so drawing them
-            // larger adds no detail. At twice the size, the ghost pass cost four times as much,
-            // and with ghosts boosted 30 times, pixels differed by under 0.1 out of 255 on average.
+            image: texture("lens_flare_image", image.x, image.y, 1),
+            flare: texture("lens_flare_flare", region.x, region.y, 1),
+            blurs: texture("lens_flare_blurs", layer, layer, blur_layers),
             ghosts: texture("lens_flare_ghosts", ghosts.x, ghosts.y, 1),
         });
     }
@@ -962,6 +1039,8 @@ fn prepare_textures(
 pub struct LensFlarePipeline {
     compute_layout: BindGroupLayoutDescriptor,
     output_layout: BindGroupLayoutDescriptor,
+    /// For writing the blurs' layers.
+    blurs_layout: BindGroupLayoutDescriptor,
     composite_layout: BindGroupLayoutDescriptor,
     sampler: Sampler,
     shader: Handle<Shader>,
@@ -970,11 +1049,12 @@ pub struct LensFlarePipeline {
     compute: Vec<(u32, ComputePipelines)>,
     /// The composite pipeline for each main texture format.
     composite: Vec<(TextureFormat, CachedRenderPipelineId)>,
+    ghosts_layout: BindGroupLayoutDescriptor,
     /// Draws the ghosts.
-    ghosts: Option<CachedRenderPipelineId>,
+    ghosts: CachedComputePipelineId,
 }
 
-/// The grids a ghost blur can be transformed back at (see [`psf::blur_grid_size`]): the full
+/// The grids a ghost blur can be transformed back at (see [`psf::blur_grid_size`]): the ghosts'
 /// grid's size over the blur's, and the shader def for it.
 const BLUR_GRIDS: [(u32, Option<&'static str>); 3] = [
     (2, None),
@@ -985,10 +1065,13 @@ const BLUR_GRIDS: [(u32, Option<&'static str>); 3] = [
 #[derive(Clone, Copy)]
 struct ComputePipelines {
     rows_forward: CachedComputePipelineId,
+    /// The same, keeping the shrunk image for the ghosts.
+    rows_forward_keep: CachedComputePipelineId,
     columns_forward: CachedComputePipelineId,
-    columns_inverse_glare: CachedComputePipelineId,
     columns_glare: CachedComputePipelineId,
     rows_inverse_glare: CachedComputePipelineId,
+    /// The same, adding the ghosts.
+    rows_inverse_glare_ghosts: CachedComputePipelineId,
     /// The ghost blurs' columns and rows, for each of [`BLUR_GRIDS`].
     blurs: [(CachedComputePipelineId, CachedComputePipelineId); BLUR_GRIDS.len()],
     clamp_fireflies: CachedComputePipelineId,
@@ -998,6 +1081,7 @@ struct ComputePipelines {
 fn init_pipeline(
     mut commands: Commands,
     render_device: Res<RenderDevice>,
+    pipeline_cache: Res<PipelineCache>,
     asset_server: Res<AssetServer>,
     fullscreen_shader: Res<FullscreenShader>,
     shader_path: Res<ShaderPathOverride>,
@@ -1024,6 +1108,13 @@ fn init_pipeline(
             texture_storage_2d(LAYER_FORMAT, StorageTextureAccess::WriteOnly),
         ),
     );
+    let blurs_layout = BindGroupLayoutDescriptor::new(
+        "lens_flare_blurs_layout",
+        &BindGroupLayoutEntries::single(
+            ShaderStages::COMPUTE,
+            texture_storage_2d_array(LAYER_FORMAT, StorageTextureAccess::WriteOnly),
+        ),
+    );
     let composite_layout = BindGroupLayoutDescriptor::new(
         "lens_flare_composite_layout",
         &BindGroupLayoutEntries::sequential(
@@ -1033,8 +1124,20 @@ fn init_pipeline(
                 texture_2d(TextureSampleType::Float { filterable: true }),
                 sampler(SamplerBindingType::Filtering),
                 texture_2d(TextureSampleType::Float { filterable: true }),
-                texture_2d_array(TextureSampleType::Float { filterable: true }),
-                texture_2d(TextureSampleType::Float { filterable: true }),
+            ),
+        ),
+    );
+    let ghosts_layout = BindGroupLayoutDescriptor::new(
+        "lens_flare_ghosts_layout",
+        &BindGroupLayoutEntries::with_indices(
+            ShaderStages::COMPUTE,
+            (
+                (0, uniform_buffer::<Params>(false)),
+                (2, sampler(SamplerBindingType::Filtering)),
+                (
+                    7,
+                    texture_2d_array(TextureSampleType::Float { filterable: true }),
+                ),
             ),
         ),
     );
@@ -1048,16 +1151,26 @@ fn init_pipeline(
         Some(path) => asset_server.load(path.clone()),
         None => load_embedded_asset!(asset_server.as_ref(), "lens_flare.wesl"),
     };
+    let ghosts = pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+        label: Some("lens_flare_ghosts".into()),
+        layout: vec![ghosts_layout.clone(), output_layout.clone()],
+        shader: shader.clone(),
+        shader_defs: vec!["COMPUTE".into()],
+        entry_point: Some("ghosts".into()),
+        ..default()
+    });
     commands.insert_resource(LensFlarePipeline {
         compute_layout,
         output_layout,
+        blurs_layout,
         composite_layout,
         sampler,
         shader,
         fullscreen_shader: fullscreen_shader.clone(),
         compute: Vec::new(),
         composite: Vec::new(),
-        ghosts: None,
+        ghosts_layout,
+        ghosts,
     });
 }
 
@@ -1069,48 +1182,63 @@ fn prepare_pipelines(
 ) {
     for (_, extracted) in &views {
         let n = fft_size(&extracted.settings, max_grid(&render_device));
-        if pipeline.compute.iter().any(|(size, _)| *size == n) {
-            continue;
+        // The glare's grid, then the ghosts'.
+        for n in [n, n / 2] {
+            if pipeline.compute.iter().any(|(size, _)| *size == n) {
+                continue;
+            }
+            let queue_with = |entry: &'static str,
+                              output: Option<&BindGroupLayoutDescriptor>,
+                              def: Option<&'static str>| {
+                let mut shader_defs: Vec<ShaderDefVal> = vec!["COMPUTE".into()];
+                shader_defs.extend(def.map(ShaderDefVal::from));
+                match n {
+                    256 => shader_defs.push("FFT_256".into()),
+                    1024 => shader_defs.push("FFT_1024".into()),
+                    2048 => shader_defs.push("FFT_2048".into()),
+                    _ => {}
+                }
+                let mut layout = vec![pipeline.compute_layout.clone()];
+                layout.extend(output.cloned());
+                pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
+                    label: Some(format!("lens_flare_{entry}").into()),
+                    layout,
+                    shader: pipeline.shader.clone(),
+                    shader_defs,
+                    entry_point: Some(entry.into()),
+                    zero_initialize_workgroup_memory: false,
+                    ..default()
+                })
+            };
+            let queue = |entry, output: bool| {
+                queue_with(entry, output.then_some(&pipeline.output_layout), None)
+            };
+            let pipelines = ComputePipelines {
+                rows_forward: queue("fft_rows_forward", false),
+                columns_forward: queue("fft_columns_forward", false),
+                rows_forward_keep: queue_with(
+                    "fft_rows_forward",
+                    Some(&pipeline.output_layout),
+                    Some("KEEP_IMAGE"),
+                ),
+                columns_glare: queue("fft_columns_glare", false),
+                rows_inverse_glare: queue("fft_rows_inverse_glare", true),
+                rows_inverse_glare_ghosts: queue_with(
+                    "fft_rows_inverse_glare",
+                    Some(&pipeline.output_layout),
+                    Some("GHOSTS"),
+                ),
+                blurs: BLUR_GRIDS.map(|(_, def)| {
+                    (
+                        queue_with("fft_columns_inverse_disk", None, def),
+                        queue_with("fft_rows_inverse_blur", Some(&pipeline.blurs_layout), def),
+                    )
+                }),
+                clamp_fireflies: queue("clamp_fireflies", true),
+                shrink_columns: queue("shrink_columns", true),
+            };
+            pipeline.compute.push((n, pipelines));
         }
-        let queue_with = |entry: &'static str, with_output: bool, def: Option<&'static str>| {
-            let mut shader_defs: Vec<ShaderDefVal> = vec!["COMPUTE".into()];
-            shader_defs.extend(def.map(ShaderDefVal::from));
-            match n {
-                1024 => shader_defs.push("FFT_1024".into()),
-                2048 => shader_defs.push("FFT_2048".into()),
-                _ => {}
-            }
-            let mut layout = vec![pipeline.compute_layout.clone()];
-            if with_output {
-                layout.push(pipeline.output_layout.clone());
-            }
-            pipeline_cache.queue_compute_pipeline(ComputePipelineDescriptor {
-                label: Some(format!("lens_flare_{entry}").into()),
-                layout,
-                shader: pipeline.shader.clone(),
-                shader_defs,
-                entry_point: Some(entry.into()),
-                zero_initialize_workgroup_memory: false,
-                ..default()
-            })
-        };
-        let queue = |entry, with_output| queue_with(entry, with_output, None);
-        let pipelines = ComputePipelines {
-            rows_forward: queue("fft_rows_forward", false),
-            columns_forward: queue("fft_columns_forward", false),
-            columns_inverse_glare: queue("fft_columns_inverse_glare", false),
-            columns_glare: queue("fft_columns_glare", false),
-            rows_inverse_glare: queue("fft_rows_inverse_glare", true),
-            blurs: BLUR_GRIDS.map(|(_, def)| {
-                (
-                    queue_with("fft_columns_inverse_disk", false, def),
-                    queue_with("fft_rows_inverse_blur", true, def),
-                )
-            }),
-            clamp_fireflies: queue("clamp_fireflies", true),
-            shrink_columns: queue("shrink_columns", true),
-        };
-        pipeline.compute.push((n, pipelines));
     }
     let queue = |entry: &'static str, format| {
         pipeline_cache.queue_render_pipeline(RenderPipelineDescriptor {
@@ -1140,12 +1268,7 @@ fn prepare_pipelines(
             queued.push((format, queue("composite", format)));
         }
     }
-    let ghosts = match pipeline.ghosts {
-        None if !views.is_empty() => Some(queue("ghosts", LAYER_FORMAT)),
-        ghosts => ghosts,
-    };
     pipeline.composite.extend(queued);
-    pipeline.ghosts = ghosts;
 }
 
 /// Makes the flare from the image before TAA, which would dim small lights or lose them.
@@ -1196,14 +1319,17 @@ pub fn lens_flare<const STAGE: bool>(
         return;
     };
     let n = kernels.key.n;
-    let Some(&(_, ids)) = pipeline.compute.iter().find(|(size, _)| *size == n) else {
+    let ids = |n| pipeline.compute.iter().find(|(size, _)| *size == n);
+    let (Some((_, ids)), Some((_, ghost_ids))) = (ids(n), ids(n / 2)) else {
         return;
     };
+    let has_ghosts = settings.ghost_intensity > 0.0
+        && kernels.ghosts.as_ref().is_some_and(|g| !g.disks.is_empty());
     let get = |id| pipeline_cache.get_compute_pipeline(id);
     let (
         Some(rows_forward),
-        Some(columns_forward),
-        Some(columns_inverse_glare),
+        Some(ghost_rows_forward),
+        Some(ghost_columns_forward),
         Some(columns_glare),
         Some(rows_inverse_glare),
         Some(clamp_fireflies),
@@ -1211,11 +1337,19 @@ pub fn lens_flare<const STAGE: bool>(
         Some(composite),
         Some(ghosts),
     ) = (
-        get(ids.rows_forward),
-        get(ids.columns_forward),
-        get(ids.columns_inverse_glare),
+        get(if has_ghosts {
+            ids.rows_forward_keep
+        } else {
+            ids.rows_forward
+        }),
+        get(ghost_ids.rows_forward),
+        get(ghost_ids.columns_forward),
         get(ids.columns_glare),
-        get(ids.rows_inverse_glare),
+        get(if has_ghosts {
+            ids.rows_inverse_glare_ghosts
+        } else {
+            ids.rows_inverse_glare
+        }),
         get(ids.clamp_fireflies),
         get(ids.shrink_columns),
         pipeline
@@ -1223,34 +1357,23 @@ pub fn lens_flare<const STAGE: bool>(
             .iter()
             .find(|(format, _)| *format == view_target.main_texture_format())
             .and_then(|&(_, id)| pipeline_cache.get_render_pipeline(id)),
-        pipeline
-            .ghosts
-            .and_then(|id| pipeline_cache.get_render_pipeline(id)),
+        get(pipeline.ghosts),
     )
     else {
         return;
     };
 
-    let blurs = ids
+    let blurs = ghost_ids
         .blurs
         .map(|(columns, rows)| Some((get(columns)?, get(rows)?)));
     if blurs.iter().any(Option::is_none) {
         return;
     }
 
-    // Ghost brightness is applied here, so that changing it needs no new kernels. With no ghosts,
-    // their blurs are skipped.
-    let (disks, ghost_list): (&[(u32, Buffer)], &[GpuGhost]) = match &kernels.ghosts {
-        Some(ghosts) if settings.ghost_intensity > 0.0 => (&ghosts.disks, &ghosts.ghosts),
-        _ => (&[], &[]),
-    };
-    let bin_count = disks.len() as u32;
-    let mut params = Params {
+    let made = kernels.ghosts.as_ref().filter(|_| has_ghosts);
+    let params = Params {
         region: kernels.key.region,
-        bin_count,
-        ghost_count: ghost_list.len().min(MAX_GHOSTS) as u32,
         intensity: glare_fraction(settings, n, kernels.key.region),
-        grid: n,
         compress: match settings.fireflies {
             Fireflies::Off => 0,
             Fireflies::Clamp => 1,
@@ -1260,22 +1383,31 @@ pub fn lens_flare<const STAGE: bool>(
         view: viewport,
         ..default()
     };
-    for (bin, (size, _)) in disks.iter().enumerate() {
-        params.blurs[bin] = blur_place(n, *size, kernels.key.region);
-    }
-    // Blurs that no ghost reads are left out.
-    let mut read = [false; MAX_BLURS];
-    for (slot, ghost) in params.ghosts.iter_mut().zip(ghost_list) {
-        *slot = GhostDraw::new(ghost, settings.ghost_intensity);
-        for layer in slot.layer.to_array().into_iter().take(3) {
-            read[layer as usize] = true;
-            read[layer as usize + 1] = true;
-        }
-    }
     let render_device = ctx.render_device().clone();
     let mut uniform = UniformBuffer::from(params);
     uniform.write_buffer(&render_device, &render_queue);
-    let Some(uniform) = uniform.binding() else {
+    let mut ghost_params = Params::default();
+    if let Some(made) = made {
+        ghost_params.region = made.region;
+        ghost_params.ghost_count = made.ghosts.len().min(MAX_GHOSTS) as u32;
+        // They read the glare's shrunk image, all of it, with its fireflies already treated.
+        ghost_params.rows_shrunk = 1;
+        for ((place, size), (radius, _)) in ghost_params
+            .blurs
+            .iter_mut()
+            .zip(&made.sizes)
+            .zip(&made.disks_key.2)
+        {
+            *place = BlurPlace::new(made.n, *size, made.region, *radius);
+        }
+        for (slot, ghost) in ghost_params.ghosts.iter_mut().zip(&made.ghosts) {
+            // Their brightness is applied here, so that changing it needs no new kernels.
+            *slot = GhostDraw::new(ghost, settings.ghost_intensity);
+        }
+    }
+    let mut ghost_uniform = UniformBuffer::from(ghost_params);
+    ghost_uniform.write_buffer(&render_device, &render_queue);
+    let (Some(uniform), Some(ghost_uniform)) = (uniform.binding(), ghost_uniform.binding()) else {
         return;
     };
 
@@ -1290,11 +1422,12 @@ pub fn lens_flare<const STAGE: bool>(
     };
     let compute_layout = pipeline_cache.get_bind_group_layout(&pipeline.compute_layout);
     let output_layout = pipeline_cache.get_bind_group_layout(&pipeline.output_layout);
-    let grid_size = NonZeroU64::new((n as u64) * (n as u64) * 16);
-    let compute_group_from = |source: &bevy::render::render_resource::TextureView,
-                              data: &Buffer,
-                              spectrum: &Buffer,
-                              disks: &Buffer| {
+    // The read-only slots a pass doesn't use hold the glare kernel, since they can't be left empty.
+    let compute_group = |uniform: &BindingResource,
+                         source: &TextureView,
+                         data: &Buffer,
+                         spectrum: &Buffer,
+                         disk: &Buffer| {
         render_device.create_bind_group(
             Some("lens_flare_compute_bind_group"),
             &compute_layout,
@@ -1302,47 +1435,35 @@ pub fn lens_flare<const STAGE: bool>(
                 uniform.clone(),
                 source,
                 &pipeline.sampler,
-                bevy::render::render_resource::BufferBinding {
-                    buffer: data,
-                    offset: 0,
-                    size: grid_size,
-                },
+                data.as_entire_buffer_binding(),
                 spectrum.as_entire_buffer_binding(),
                 kernels.glare.as_entire_buffer_binding(),
-                disks.as_entire_buffer_binding(),
+                disk.as_entire_buffer_binding(),
             )),
         )
     };
-    let output = |texture: &CachedTexture, layer: u32| {
-        let view = texture.texture.create_view(&TextureViewDescriptor {
-            label: Some("lens_flare_layer"),
-            dimension: Some(TextureViewDimension::D2),
-            base_array_layer: layer,
-            array_layer_count: Some(1),
-            ..default()
-        });
+    let glare_group = |source| {
+        compute_group(
+            &uniform,
+            source,
+            &kernels.grid,
+            &kernels.glare,
+            &kernels.glare,
+        )
+    };
+    let output = |texture: &CachedTexture| {
         render_device.create_bind_group(
             Some("lens_flare_output_bind_group"),
             &output_layout,
-            &BindGroupEntries::single(&view),
+            &BindGroupEntries::single(&texture.default_view),
         )
     };
-    let compute_group = |data: &Buffer, spectrum: &Buffer, disks: &Buffer| {
-        compute_group_from(source, data, spectrum, disks)
-    };
-    // The forward passes transform `spectrum` in place. `scratch` is bound in the read-only
-    // slots only because they can't be left empty. With fireflies clamped, they read the clamped
-    // image, which the clamp pass writes from the source.
+    // With fireflies clamped, the shrink reads the clamped image.
     let clamped = textures
         .clamped
         .as_ref()
         .filter(|_| settings.fireflies == Fireflies::Clamp);
-    let clamp = clamped.map(|texture| {
-        (
-            compute_group(&kernels.spectrum, &kernels.scratch, &kernels.glare),
-            output(texture, 0),
-        )
-    });
+    let clamp = clamped.map(|texture| (glare_group(source), output(texture)));
     let shrink_source = match clamped {
         Some(texture) => &texture.default_view,
         None => source,
@@ -1351,59 +1472,59 @@ pub fn lens_flare<const STAGE: bool>(
     // pass reads that.
     let rows = textures.rows.as_ref().map(|texture| {
         (
-            compute_group_from(
-                shrink_source,
-                &kernels.spectrum,
-                &kernels.scratch,
-                &kernels.glare,
-            ),
-            output(texture, 0),
+            glare_group(shrink_source),
+            output(texture),
             texture.texture.size(),
         )
     });
-    let forward = compute_group_from(
-        match &textures.rows {
-            Some(texture) => &texture.default_view,
-            None => shrink_source,
-        },
-        &kernels.spectrum,
-        &kernels.scratch,
-        &kernels.glare,
-    );
-    let inverse_glare = compute_group(&kernels.scratch, &kernels.spectrum, &kernels.glare);
-    let inverse_disks: Vec<_> = disks
-        .iter()
-        .map(|(_, disk)| compute_group(&kernels.scratch, &kernels.spectrum, disk))
-        .collect();
-    let glare_output = output(&textures.glare, 0);
-    let blur_outputs: Vec<_> = (0..bin_count)
-        .map(|layer| output(&textures.blurs, layer))
-        .collect();
+    let forward = glare_group(match &textures.rows {
+        Some(texture) => &texture.default_view,
+        None => shrink_source,
+    });
+    let ghost_group = |data, spectrum, disk| {
+        compute_group(
+            &ghost_uniform,
+            &textures.image.default_view,
+            data,
+            spectrum,
+            disk,
+        )
+    };
+    let ghost_groups = made.map(|g| {
+        let disks: Vec<_> = g
+            .disks
+            .iter()
+            .map(|d| ghost_group(&g.scratch, &g.spectrum, &d.kernels))
+            .collect();
+        (
+            g,
+            ghost_group(&g.spectrum, &kernels.glare, &kernels.glare),
+            disks,
+        )
+    });
+    let image_output = output(&textures.image);
+    let flare_output = output(&textures.flare);
     let blurs_view = textures.blurs.texture.create_view(&TextureViewDescriptor {
         label: Some("lens_flare_blurs"),
         dimension: Some(TextureViewDimension::D2Array),
         ..default()
     });
-    // The ghosts pass draws into the ghost texture, so it binds the glare in its place.
-    let composite_group = |label, glare: &TextureView, ghosts: &TextureView| {
-        render_device.create_bind_group(
-            Some(label),
-            &pipeline_cache.get_bind_group_layout(&pipeline.composite_layout),
-            &BindGroupEntries::sequential((
-                uniform.clone(),
-                source,
-                &pipeline.sampler,
-                glare,
-                &blurs_view,
-                ghosts,
-            )),
-        )
-    };
-    let ghosts_group = composite_group(
-        "lens_flare_ghosts_bind_group",
-        &textures.glare.default_view,
-        &textures.glare.default_view,
+    let blurs_output = render_device.create_bind_group(
+        Some("lens_flare_blurs_bind_group"),
+        &pipeline_cache.get_bind_group_layout(&pipeline.blurs_layout),
+        &BindGroupEntries::single(&blurs_view),
     );
+    let ghosts_group = render_device.create_bind_group(
+        Some("lens_flare_ghosts_bind_group"),
+        &pipeline_cache.get_bind_group_layout(&pipeline.ghosts_layout),
+        &BindGroupEntries::with_indices((
+            (0, ghost_uniform.clone()),
+            (2, &pipeline.sampler),
+            (7, &blurs_view),
+        )),
+    );
+    let ghosts_output = output(&textures.ghosts);
+    let add_ghosts = glare_group(&textures.ghosts.default_view);
 
     let region = kernels.key.region;
     let diagnostics = ctx.diagnostic_recorder();
@@ -1435,11 +1556,10 @@ pub fn lens_flare<const STAGE: bool>(
         let repeat = 1;
         for _ in 0..repeat {
             if let Some((group, output)) = &clamp {
-                let size = viewport;
                 pass.set_bind_group(0, group, &[]);
                 pass.set_bind_group(1, output, &[]);
                 pass.set_pipeline(clamp_fireflies);
-                pass.dispatch_workgroups(size.z.div_ceil(32), size.w.div_ceil(32), 1);
+                pass.dispatch_workgroups(viewport.z.div_ceil(32), viewport.w.div_ceil(32), 1);
             }
             if let Some((group, output, size)) = &rows {
                 pass.set_bind_group(0, group, &[]);
@@ -1449,76 +1569,53 @@ pub fn lens_flare<const STAGE: bool>(
             }
             // Forward: rows below the image region are zero, so they are skipped.
             pass.set_bind_group(0, &forward, &[]);
+            if has_ghosts {
+                pass.set_bind_group(1, &image_output, &[]);
+            }
             pass.set_pipeline(rows_forward);
             pass.dispatch_workgroups(region.y, 1, 1);
-            if bin_count == 0 {
-                // Without ghosts the spectrum isn't stored: one pass transforms each pair of
-                // opposite columns forward and back, in place in `spectrum`.
-                pass.set_pipeline(columns_glare);
-                pass.dispatch_workgroups(n / 2 + 1, 1, 1);
-                pass.set_bind_group(1, &glare_output, &[]);
-                pass.set_pipeline(rows_inverse_glare);
-                pass.dispatch_workgroups(region.y, 1, 1);
-                continue;
+            // The ghosts come first, for the glare's last pass to add them.
+            if let Some((made, spectrum, disks)) = &ghost_groups {
+                pass.set_bind_group(0, spectrum, &[]);
+                pass.set_pipeline(ghost_rows_forward);
+                pass.dispatch_workgroups(made.region.y, 1, 1);
+                pass.set_pipeline(ghost_columns_forward);
+                pass.dispatch_workgroups(made.n, 1, 1);
+                pass.set_bind_group(1, &blurs_output, &[]);
+                for (blur, group) in made.disks.iter().zip(disks) {
+                    let grid = BLUR_GRIDS
+                        .iter()
+                        .position(|(over, _)| made.n / over == blur.size);
+                    let Some((columns, rows)) = grid.and_then(|grid| blurs[grid]) else {
+                        continue;
+                    };
+                    pass.set_bind_group(0, group, &[]);
+                    pass.set_pipeline(columns);
+                    pass.dispatch_workgroups(blur.size, blur.count, 1);
+                    pass.set_pipeline(rows);
+                    pass.dispatch_workgroups(blur.rows, blur.count, 1);
+                }
+                pass.set_bind_group(0, &ghosts_group, &[]);
+                pass.set_bind_group(1, &ghosts_output, &[]);
+                pass.set_pipeline(ghosts);
+                pass.dispatch_workgroups(made.region.x.div_ceil(8), made.region.y.div_ceil(8), 1);
+                pass.set_bind_group(0, &forward, &[]);
             }
-            pass.set_pipeline(columns_forward);
-            pass.dispatch_workgroups(n, 1, 1);
-
-            // Inverse: the glare is only needed in the image region, so only its rows are
-            // transformed back. The blurs are kept for the whole grid, at half resolution.
-            pass.set_bind_group(0, &inverse_glare, &[]);
-            pass.set_bind_group(1, &glare_output, &[]);
-            // One workgroup per pair of opposite columns.
-            pass.set_pipeline(columns_inverse_glare);
+            // The glare: one workgroup per pair of opposite columns.
+            pass.set_pipeline(columns_glare);
             pass.dispatch_workgroups(n / 2 + 1, 1, 1);
+            pass.set_bind_group(1, &flare_output, &[]);
+            if has_ghosts {
+                pass.set_bind_group(0, &add_ghosts, &[]);
+            }
             pass.set_pipeline(rows_inverse_glare);
             pass.dispatch_workgroups(region.y, 1, 1);
         }
-        for (bin, (size, _)) in disks.iter().enumerate().filter(|(bin, _)| read[*bin]) {
-            let grid = BLUR_GRIDS.iter().position(|(over, _)| n / over == *size);
-            let Some((columns, rows)) = grid.and_then(|grid| blurs[grid]) else {
-                continue;
-            };
-            pass.set_bind_group(0, &inverse_disks[bin], &[]);
-            pass.set_bind_group(1, &blur_outputs[bin], &[]);
-            pass.set_pipeline(columns);
-            pass.dispatch_workgroups(*size, 1, 1);
-            pass.set_pipeline(rows);
-            pass.dispatch_workgroups(*size, 1, 1);
-        }
-    }
-    if STAGE == MAKE && bin_count > 0 {
-        let mut pass = ctx
-            .command_encoder()
-            .begin_render_pass(&RenderPassDescriptor {
-                label: Some("lens_flare_ghosts"),
-                color_attachments: &[Some(RenderPassColorAttachment {
-                    view: &textures.ghosts.default_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: Operations {
-                        load: LoadOp::Clear(Default::default()),
-                        store: StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-        pass.set_pipeline(ghosts);
-        pass.set_bind_group(0, &*ghosts_group, &[]);
-        pass.draw(0..3, 0..1);
     }
     if STAGE == MAKE {
         #[cfg(feature = "timing")]
         if let Some((t, slot)) = timing {
-            let made = if bin_count > 0 {
-                &textures.ghosts
-            } else {
-                &textures.glare
-            };
-            t.pause(ctx.command_encoder(), &made.default_view, slot);
+            t.pause(ctx.command_encoder(), &textures.flare.default_view, slot);
         }
         time_span.end(ctx.command_encoder());
         return;
@@ -1529,18 +1626,18 @@ pub fn lens_flare<const STAGE: bool>(
         &settle_pipeline,
         &pipeline_cache,
         &render_queue,
-        &textures.glare.default_view,
-        (bin_count > 0).then_some(&textures.ghosts.default_view),
+        &textures.flare.default_view,
         &mut ctx,
     );
-    let (glare, ghosts) = settled.unzip();
-    let composite_group = composite_group(
-        "lens_flare_composite_bind_group",
-        glare.as_ref().unwrap_or(&textures.glare.default_view),
-        ghosts
-            .flatten()
-            .as_ref()
-            .unwrap_or(&textures.ghosts.default_view),
+    let composite_group = render_device.create_bind_group(
+        Some("lens_flare_composite_bind_group"),
+        &pipeline_cache.get_bind_group_layout(&pipeline.composite_layout),
+        &BindGroupEntries::sequential((
+            uniform.clone(),
+            source,
+            &pipeline.sampler,
+            settled.as_ref().unwrap_or(&textures.flare.default_view),
+        )),
     );
     {
         // In the same encoder as the compute pass, so the two are submitted together.

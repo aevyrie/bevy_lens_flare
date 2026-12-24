@@ -5,7 +5,8 @@
 //!
 //! It is cheap because it runs on the flare before it is stretched over the screen: 480 x 270
 //! texels on the default grid, for both 1080p and 4K. Each texel takes two reads and a write, and
-//! the history takes 4 MB, or 2 MB without ghosts. Cameras without TAA skip it.
+//! the history takes 2 MB. The ghosts are already
+//! part of the flare, so they add nothing. Cameras without TAA skip it.
 
 use bevy::{
     asset::{AssetServer, load_embedded_asset},
@@ -35,9 +36,8 @@ use crate::{ExtractedLensFlare, KernelCache, LAYER_FORMAT};
 const WEIGHT: f32 = 0.1;
 
 struct ViewHistory {
-    /// The averaged glare and ghosts, this frame's and last frame's, which swap each frame.
-    glare: [Texture; 2],
-    ghosts: [Texture; 2],
+    /// The averaged flare, this frame's and last frame's, which swap each frame.
+    flare: [Texture; 2],
     /// Frames averaged so far.
     frames: u32,
 }
@@ -95,44 +95,30 @@ pub(crate) fn prepare_history(
         let Some(kernels) = kernels.0.get(&entity) else {
             continue;
         };
-        let glare = kernels.key.region;
-        let ghosts = match &kernels.ghosts {
-            Some(ghosts) if !ghosts.disks.is_empty() => glare,
-            _ => UVec2::ONE,
-        };
+        let region = kernels.key.region;
         if let Some(old) = history.0.get_mut(&entity)
-            && size(&old.glare[0]) == glare
-            && size(&old.ghosts[0]) == ghosts
+            && size(&old.flare[0]) == region
         {
             old.frames = old.frames.saturating_add(1);
             continue;
         }
-        let textures = |size: UVec2| {
-            [(); 2].map(|_| {
-                render_device.create_texture(&TextureDescriptor {
-                    label: Some("lens_flare_history"),
-                    size: Extent3d {
-                        width: size.x,
-                        height: size.y,
-                        depth_or_array_layers: 1,
-                    },
-                    mip_level_count: 1,
-                    sample_count: 1,
-                    dimension: TextureDimension::D2,
-                    format: LAYER_FORMAT,
-                    usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
-                    view_formats: &[],
-                })
+        let flare = [(); 2].map(|_| {
+            render_device.create_texture(&TextureDescriptor {
+                label: Some("lens_flare_history"),
+                size: Extent3d {
+                    width: region.x,
+                    height: region.y,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format: LAYER_FORMAT,
+                usage: TextureUsages::STORAGE_BINDING | TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
             })
-        };
-        history.0.insert(
-            entity,
-            ViewHistory {
-                glare: textures(glare),
-                ghosts: textures(ghosts),
-                frames: 0,
-            },
-        );
+        });
+        history.0.insert(entity, ViewHistory { flare, frames: 0 });
     }
 }
 
@@ -140,7 +126,7 @@ fn size(texture: &Texture) -> UVec2 {
     UVec2::new(texture.width(), texture.height())
 }
 
-/// Averages this frame's glare and ghosts into the view's history, and returns the results to draw.
+/// Averages this frame's flare into the view's history, and returns the result to draw.
 /// `None` when the view's flare isn't averaged.
 pub(crate) fn settle(
     entity: Entity,
@@ -148,10 +134,9 @@ pub(crate) fn settle(
     pipeline: &SettlePipeline,
     pipeline_cache: &PipelineCache,
     render_queue: &RenderQueue,
-    glare: &TextureView,
-    ghosts: Option<&TextureView>,
+    flare: &TextureView,
     ctx: &mut RenderContext,
-) -> Option<(TextureView, Option<TextureView>)> {
+) -> Option<TextureView> {
     let view = history.0.get(&entity)?;
     let settle = pipeline_cache.get_compute_pipeline(pipeline.settle)?;
     let render_device = ctx.render_device().clone();
@@ -167,23 +152,16 @@ pub(crate) fn settle(
             timestamp_writes: None,
         });
     pass.set_pipeline(settle);
-    let mut run = |current: &TextureView, history: &[Texture; 2]| {
-        let [output, old] =
-            [now, 1 - now].map(|i| history[i].create_view(&TextureViewDescriptor::default()));
-        let group = render_device.create_bind_group(
-            Some("lens_flare_settle_bind_group"),
-            &layout,
-            &BindGroupEntries::sequential((current, &old, &output, uniform.binding()?)),
-        );
-        let size = size(&history[now]);
-        pass.set_bind_group(0, &group, &[]);
-        pass.dispatch_workgroups(size.x.div_ceil(8), size.y.div_ceil(8), 1);
-        Some(output)
-    };
-    let glare = run(glare, &view.glare)?;
-    let ghosts = match ghosts {
-        Some(ghosts) => Some(run(ghosts, &view.ghosts)?),
-        None => None,
-    };
-    Some((glare, ghosts))
+    let [output, old] =
+        [now, 1 - now].map(|i| view.flare[i].create_view(&TextureViewDescriptor::default()));
+    let group = render_device.create_bind_group(
+        Some("lens_flare_settle_bind_group"),
+        &layout,
+        &BindGroupEntries::sequential((flare, &old, &output, uniform.binding()?)),
+    );
+    let size = size(&view.flare[now]);
+    pass.set_bind_group(0, &group, &[]);
+    pass.dispatch_workgroups(size.x.div_ceil(8), size.y.div_ceil(8), 1);
+    drop(pass);
+    Some(output)
 }

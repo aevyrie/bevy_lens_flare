@@ -695,17 +695,18 @@ pub fn glare_kernel(settings: &GlareSettings, n: usize) -> Kernels {
 /// The size of the grid a ghost blur of `radius` texels of the `n` grid is transformed back at.
 ///
 /// A blur of twice the radius has the same detail for its size at half the resolution. The taper
-/// in [`disk_kernels`] softens an edge by about 0.8 texels of the blur's own grid, and this keeps
-/// that under 6% of the radius.
+/// in [`disk_kernels`] softens an edge by about 0.8 texels of the blur's own grid. Quarter and
+/// eighth grids are used where that is under 6% of the radius. Narrower blurs use the half grid:
+/// a full grid costs four times as much, and only sharpens ghosts a few texels wide.
 pub fn blur_grid_size(radius: f32, n: usize) -> usize {
-    match radius {
-        r if r >= BLUR_EIGHTH_RADIUS => n / 8,
-        r if r >= BLUR_QUARTER_RADIUS => n / 4,
-        _ => n / 2,
+    if radius >= 108.0 {
+        n / 8
+    } else if radius >= 54.0 {
+        n / 4
+    } else {
+        n / 2
     }
 }
-const BLUR_QUARTER_RADIUS: f32 = 54.0;
-const BLUR_EIGHTH_RADIUS: f32 = 108.0;
 
 /// Spectra of aperture-shaped disks of the given radii (in texels of the `n` grid), each with unit
 /// energy.
