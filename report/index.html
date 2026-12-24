@@ -130,7 +130,7 @@ footer a{color:#fff}
   </div>
   <video src="studio-shots.mp4" poster="studio-flare.jpg" autoplay loop muted playsinline aria-label="A red Porsche 911 under a showroom's spotlights, each shot through a different lens: the spotlights throw six-, ten- and nine-point stars, and the telephoto adds purple ghosts. A bright panel behind the car glares around its nose. A low slide and pan past a row of pillars, the sun blinking out behind each one and its ghost crossing the other way. Then the car in sunlight, the sun's reflection running over the rear quarter and flaring red"></video>
   <div class="figs">
-    <div><b class="r">0.46 ms</b><span>at 1080p with the default grid, about the same as Bevy's Bloom at 0.50 ms, and 1.27 ms at 4K against Bloom's 1.49, on a base MacBook Air (M5, 10-core GPU). The 512 grid takes 0.26 and 0.97 ms.</span></div>
+    <div><b class="r">0.46 ms</b><span>at 1080p with the default grid, close to Bevy's Bloom at 0.53 ms, and 1.14 ms at 4K against Bloom's 1.22, on a base MacBook Air (M5, 10-core GPU). The 512 grid takes 0.27 and 0.83 ms.</span></div>
     <div><b>6%</b><span>from an exact convolution at full resolution, and the image's total brightness stays within 0.1%</span></div>
   </div>
 </div></header>
@@ -291,7 +291,7 @@ footer a{color:#fff}
   <div class="split rev">
     <div>
       <h2>Performance</h2>
-      <p>With the default grid, the lens flare costs about the same as Bloom at 1080p and less at 4K. Bloom's own look, computed by FFT, costs about half as much as Bloom at 1080p and two thirds at 4K. On the M5, Bloom's time at 1080p ranged from 0.42 to 0.68 ms between runs.</p>
+      <p>With the default grid, the lens flare costs about the same as Bloom at 1080p and slightly less at 4K. Ghosts add 0.2 to 0.3 ms at either size. Bloom's own look, computed by FFT, costs about half as much as Bloom at 1080p and two thirds at 4K. On the M5, Bloom's time at 1080p varies between runs: the fastest reading of each run ranged from 0.42 to 0.57 ms.</p>
       <div class="seg" id="machines" role="group" aria-label="Machine"></div>
       <table class="perf" id="bars"></table>
       <p class="cap" id="benchCap"></p>
@@ -300,7 +300,7 @@ footer a{color:#fff}
       <img src="grids.jpg" alt="The same point source at the 2048, 1024 and 512 grids">
       <p class="cap">The same point source at grid sizes 2048, 1024 and 512, left to right, at 1080p and three times zoom.</p>
       <h3 style="margin-top:22px">Choosing a grid size</h3>
-      <p>The glare is computed on a square grid that is smaller than the screen. The image fills half of the grid's width. At 1080p one grid cell covers 2×2 screen pixels with the 2048 grid, 4×4 with 1024 and 8×8 with 512. At 4K the cells are twice as wide. Spikes are sharp at 1024 and soft at 512. At 2048 they are thinner still, and the coloured fringes along each spike separate. The 512 grid costs about half as much as 1024 at 1080p and three quarters at 4K. The 2048 grid is for high-end machines. It costs about three times as much as 1024 at 1080p and twice as much at 4K, and it needs 32 KiB of workgroup memory, twice what WebGPU guarantees. Devices with less run it at 1024. Chrome on an M-series Mac offers 32 KiB.</p>
+      <p>The glare is computed on a square grid that is smaller than the screen. The image fills half of the grid's width. At 1080p one grid cell covers 2×2 screen pixels with the 2048 grid, 4×4 with 1024 and 8×8 with 512. At 4K the cells are twice as wide. Spikes are sharp at 1024 and soft at 512. At 2048 they are thinner still, and the coloured fringes along each spike separate. The 512 grid costs a little over half as much as 1024 at 1080p and three quarters at 4K. The 2048 grid is for high-end machines. It costs about three times as much as 1024 at 1080p and twice as much at 4K, and it needs 32 KiB of workgroup memory, twice what WebGPU guarantees. Devices with less run it at 1024. Chrome on an M-series Mac offers 32 KiB.</p>
       <h3>Optimizations</h3>
       <ul id="wins"></ul>
     </div>
