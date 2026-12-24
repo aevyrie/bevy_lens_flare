@@ -636,5 +636,10 @@ fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
         return original;
     }
     let flare = sample_cubic(flare_texture, uv).rgb;
-    return vec4(original.rgb * (1.0 - params.intensity) + flare, original.a);
+    // Bevy's TAA divides by 1 - the pixel's compressed brightness, which can round to 0 at the edge
+    // of a very bright light. The infinity it leaves turns black in tonemapping, so the image and
+    // the result stop at the brightest value a half float holds.
+    const BRIGHTEST = vec3(65504.0);
+    let scene = clamp(original.rgb, vec3(0.0), BRIGHTEST);
+    return vec4(min(scene * (1.0 - params.intensity) + flare, BRIGHTEST), original.a);
 }
