@@ -20,11 +20,10 @@ cost, with comparisons to Bloom. It is built from `report/` on every push to `ma
 - Energy is conserved: glare moves light and adds none. Use physical light units and exposure.
 - **Bloom's look**: `LensFlare::bevy_bloom()` reproduces Bevy's `Bloom::NATURAL` by FFT: its
   blur, taken from Bloom's mip chain, and `Fireflies::Bloom`, Bloom's dimming of bright pixels.
-- It runs before temporal antialiasing by default, so TAA smooths the glare itself: small, very
-  bright lights flare steadily and keep their glare. `after_taa: true` runs it after, like Bloom.
-  With depth of field or motion blur it always runs after them, so the flare isn't blurred by the depth or
-  motion of what is behind it. Its rays still soften when the light itself is blurred. It is
-  then corrected for the light TAA takes from bright lights, and stays as steady.
+- It is made from the image before temporal antialiasing, which dims small lights and loses the
+  smallest, and averaged over frames so it doesn't flicker. It is added after TAA, depth of field and
+  motion blur, which would smear it by the depth or motion of what is behind it. The flare of a
+  light that is out of focus or moving stays sharp.
   `Fireflies::Clamp` keeps single glinting pixels from flaring.
 
 ```rust

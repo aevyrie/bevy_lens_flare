@@ -32,9 +32,10 @@
 //!   degrees, 40 by default.
 //! - `LF_SPLIT=1|2`: split screen, with the lens flare on the left or the right camera only.
 //! - `LF_DOF=metres,f-number`: depth of field, focused at that distance. `LF_MOTION_BLUR=shutter`:
-//!   motion blur, with the shutter open for that share of a frame.
+//!   motion blur, with the shutter open for that share of a frame; `LF_MOTION_BLUR_BEVY=1` for
+//!   Bevy's built-in filter. `LF_DRIVE=speed,yaw,pitch,height`: drives down the night street.
 //! - `LF_LENS=triplet|tessar|wide|tele|eye`, `LF_UNCOATED=1`, `LF_APERTURE=pupil|reflector`,
-//!   `LF_GLARE=bloom` (Bevy's bloom by FFT), `LF_AFTER_TAA=0|1` (run before or after TAA),
+//!   `LF_GLARE=bloom` (Bevy's bloom by FFT),
 //!   `LF_FIREFLY=off|clamp|bloom` (firefly treatment),
 //!   `LF_TAA=0` (no temporal antialiasing), `LF_METALLIC=1` (metallic red paint on the car),
 //!   `LF_SUNCAR=1` (the showroom's
@@ -330,32 +331,34 @@ fn main() {
         LensFlarePlugin {
             shader_path: (!web).then(|| "lens_flare.wesl".into()),
         },
-    ))
-    .insert_resource(scene)
-    // The showroom shades deferred, for its screen-space reflections.
-    .insert_resource(if scene == Scene::Studio {
-        bevy::pbr::DefaultOpaqueRendererMethod::deferred()
-    } else {
-        bevy::pbr::DefaultOpaqueRendererMethod::forward()
-    })
-    .insert_resource(ClearColor(Color::BLACK))
-    .insert_resource(GlobalAmbientLight::NONE)
-    .insert_resource(CarPaint {
-        metallic: flag("LF_METALLIC"),
-        handle: None,
-    })
-    .insert_resource(Frame::default())
-    .add_systems(Startup, (setup_camera, setup_scene).chain())
-    .add_systems(
-        Update,
-        (
-            count_frames,
-            // The glint camera, when set, overrides the scene's own camera move.
-            (animate, glint_camera).chain(),
-            scale_emissive,
-            polish_car,
-        ),
-    );
+    ));
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_plugins(bevy_mb_reconstruction::ReconstructionMotionBlurPlugin::default());
+    app.insert_resource(scene)
+        // The showroom shades deferred, for its screen-space reflections.
+        .insert_resource(if scene == Scene::Studio {
+            bevy::pbr::DefaultOpaqueRendererMethod::deferred()
+        } else {
+            bevy::pbr::DefaultOpaqueRendererMethod::forward()
+        })
+        .insert_resource(ClearColor(Color::BLACK))
+        .insert_resource(GlobalAmbientLight::NONE)
+        .insert_resource(CarPaint {
+            metallic: flag("LF_METALLIC"),
+            handle: None,
+        })
+        .insert_resource(Frame::default())
+        .add_systems(Startup, (setup_camera, setup_scene).chain())
+        .add_systems(
+            Update,
+            (
+                count_frames,
+                // The glint camera, when set, overrides the scene's own camera move.
+                (animate, glint_camera).chain(),
+                scale_emissive,
+                polish_car,
+            ),
+        );
     if play {
         app.add_plugins(bevy::diagnostic::FrameTimeDiagnosticsPlugin::default())
             .add_systems(
@@ -616,10 +619,6 @@ fn lens_flare_from_env(scene: Scene) -> LensFlare {
             _ => Fireflies::Off,
         };
     }
-    // `LF_AFTER_TAA=0|1`: run before or after temporal antialiasing.
-    if let Ok(v) = std::env::var("LF_AFTER_TAA") {
-        flare.after_taa = v == "1";
-    }
     // `LF_EYE=1`: the human eye's preset, before the settings below.
     if flag("LF_EYE") {
         flare = LensFlare {
@@ -722,8 +721,7 @@ fn setup_camera(
         }),
         Msaa::Off,
     ));
-    // Temporal antialiasing, which smooths the sparkle of thin chrome and highlights, and the
-    // lens flare, which runs before it (see `LensFlare::after_taa`). The point sources
+    // Temporal antialiasing, which smooths the sparkle of thin chrome and highlights. The point sources
     // are measured, so they are left exact.
     // `LF_TAA=0` leaves it off.
     if *scene != Scene::Points && std::env::var("LF_TAA").as_deref() != Ok("0") {
@@ -743,11 +741,26 @@ fn setup_camera(
         });
     }
     // `LF_MOTION_BLUR=shutter`: motion blur, with the shutter open for that share of a frame.
+    // `LF_MOTION_BLUR_SAMPLES`: 8 by default; fast motion needs more, or it shows separate copies.
     if let Some(shutter_angle) = env::<f32>("LF_MOTION_BLUR") {
-        camera.insert(bevy::post_process::motion_blur::MotionBlur {
-            shutter_angle,
-            samples: 8,
-        });
+        let samples = env("LF_MOTION_BLUR_SAMPLES").unwrap_or(8);
+        #[cfg(not(target_arch = "wasm32"))]
+        if !flag("LF_MOTION_BLUR_BEVY") {
+            camera.insert(bevy_mb_reconstruction::ReconstructionMotionBlur {
+                shutter_angle,
+                samples,
+                // Long enough for lamps passing close by.
+                max_blur: 0.15,
+                half_resolution: false,
+                ..default()
+            });
+        }
+        if cfg!(target_arch = "wasm32") || flag("LF_MOTION_BLUR_BEVY") {
+            camera.insert(bevy::post_process::motion_blur::MotionBlur {
+                shutter_angle,
+                samples,
+            });
+        }
     }
     if flag("LF_BLOOM") {
         camera.insert(Bloom::NATURAL);
@@ -1325,6 +1338,8 @@ fn setup_scene(
             // `LF_SPARKLE=1`: glossy metal with a random normal in every texel and no mipmaps, so
             // the lamps glint in single pixels that change from frame to frame: specular
             // aliasing, to test firefly suppression.
+            let drive = drive_env().is_some();
+            let (lamps, street) = if drive { (60, 1000.0) } else { (8, 200.0) };
             let (ground, mesh) = if flag("LF_SPARKLE") {
                 let material = StandardMaterial {
                     base_color: Color::srgb(0.9, 0.9, 0.9),
@@ -1349,7 +1364,7 @@ fn setup_scene(
                 };
                 (
                     materials.add(material),
-                    meshes.add(Plane3d::default().mesh().size(200.0, 200.0)),
+                    meshes.add(Plane3d::default().mesh().size(200.0, street)),
                 )
             };
             commands.spawn((Mesh3d(mesh), MeshMaterial3d(ground)));
@@ -1360,7 +1375,7 @@ fn setup_scene(
                 ..default()
             });
             for side in [-1.0f32, 1.0] {
-                for i in 0..8 {
+                for i in 0..lamps {
                     let z = -i as f32 * 7.0;
                     let x = side * 3.5;
                     commands.spawn((
@@ -1386,12 +1401,15 @@ fn setup_scene(
             }
             // An oncoming car's headlights.
             let headlight = emissive(&mut materials, LinearRgba::rgb(0.9, 0.95, 1.0) * 3.0e6);
-            for x in [0.5f32, 1.9] {
-                commands.spawn((
-                    Mesh3d(meshes.add(Sphere::new(0.09).mesh().uv(16, 8))),
-                    MeshMaterial3d(headlight.clone()),
-                    Transform::from_xyz(x, 0.7, -20.0),
-                ));
+            // On a drive, one car every 35 m.
+            for car in 0..if drive { 12 } else { 1 } {
+                for x in [0.5f32, 1.9] {
+                    commands.spawn((
+                        Mesh3d(meshes.add(Sphere::new(0.09).mesh().uv(16, 8))),
+                        MeshMaterial3d(headlight.clone()),
+                        Transform::from_xyz(x, 0.7, -20.0 - car as f32 * 35.0),
+                    ));
+                }
             }
         }
     }
@@ -1416,6 +1434,16 @@ fn animate(
             let yaw = pan.yaw_at(t).to_radians();
             let direction = Vec3::new(yaw.sin(), pan.pitch.to_radians().tan(), -yaw.cos());
             transform.look_to(direction, Vec3::Y);
+        }
+        return;
+    }
+    if let Some([speed, yaw, pitch, height]) = drive_env() {
+        for mut transform in &mut cameras {
+            let yaw = yaw.to_radians();
+            *transform = Transform::from_xyz(-1.5, height, 6.0 - speed * t).looking_to(
+                Vec3::new(yaw.sin(), pitch.to_radians().tan(), -yaw.cos()),
+                Vec3::Y,
+            );
         }
         return;
     }
@@ -1446,6 +1474,14 @@ fn animate(
         }
         Scene::Night => {}
     }
+}
+
+/// `LF_DRIVE=speed,yaw,pitch,height`: drives down a longer night street at that many metres per
+/// second, looking `yaw` degrees to the right of the road, so lamps and headlights fly past.
+fn drive_env() -> Option<[f32; 4]> {
+    let v = std::env::var("LF_DRIVE").ok()?;
+    let v: Option<Vec<f32>> = v.split(',').map(|x| x.trim().parse().ok()).collect();
+    v?.try_into().ok()
 }
 
 /// `LF_GLINT=light,from,to,seconds[,cos[,slide]]`: a shot of a light's reflection in the car's

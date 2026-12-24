@@ -8,6 +8,9 @@
 //!   how Bevy's bloom was timed for comparison (end-of-pass stamps on render passes only), since
 //!   on Metal a compute pass's stamps and a render pass's do not share a timeline.
 //!
+//! The flare is made before TAA and added after motion blur and depth of field. Two more markers
+//! measure the gap between, and it is left out.
+//!
 //! Pass-level timestamps are used because Metal has none inside encoders.
 //!
 //! Needs the device feature `TIMESTAMP_QUERY`; without it, nothing is measured.
@@ -62,9 +65,9 @@ const MARKER: &str = r#"
 const RING: usize = 8;
 /// Query resolves must start at multiples of 256 bytes.
 const STRIDE: u64 = 256;
-/// Timestamps per frame: the marker's end, the compute pass's start and end, and the composite's
-/// end.
-const STAMPS: u32 = 4;
+/// Timestamps per frame: the marker's end, the compute pass's start and end, the composite's end,
+/// and the start and end of the gap that other effects run in.
+const STAMPS: u32 = 6;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Slot {
@@ -91,6 +94,10 @@ struct State {
     /// no compute pass, so only the whole time is kept.
     bloom_slot: Option<u32>,
     bloom: bool,
+    /// The slot of a flare made and not yet added to the image.
+    split_slot: Option<u32>,
+    /// Which slots have a gap to leave out.
+    split: [bool; RING],
 }
 
 #[derive(Resource)]
@@ -253,6 +260,8 @@ fn init(
             samples: Vec::new(),
             bloom_slot: None,
             bloom: false,
+            split_slot: None,
+            split: [false; RING],
         }),
     });
 }
@@ -267,7 +276,31 @@ impl Timing {
             return None;
         }
         state.slots[slot] = Slot::Stamped(state.frame - 1);
+        state.split[slot] = false;
         Some(slot as u32)
+    }
+
+    /// Stamps the start of the gap. `input` is the flare's last output, so the stamp follows it.
+    pub(crate) fn pause(&self, encoder: &mut CommandEncoder, input: &wgpu::TextureView, slot: u32) {
+        self.stamp(encoder, input, slot * STAMPS + 4);
+        let mut state = self.state.lock().unwrap();
+        state.split_slot = Some(slot);
+        state.split[slot as usize] = true;
+    }
+
+    /// The slot of the flare made earlier this frame.
+    pub(crate) fn paused(&self) -> Option<u32> {
+        self.state.lock().unwrap().split_slot.take()
+    }
+
+    /// Stamps the end of the gap.
+    pub(crate) fn resume(
+        &self,
+        encoder: &mut CommandEncoder,
+        input: &wgpu::TextureView,
+        slot: u32,
+    ) {
+        self.stamp(encoder, input, slot * STAMPS + 5);
     }
 
     pub(crate) fn writes(&self, slot: u32) -> ComputePassTimestampWrites<'_> {
@@ -395,7 +428,8 @@ fn read_back(timing: Option<Res<Timing>>) {
                             * timing.period_ns as f64
                             * 1e-6
                     };
-                    let total = ms(0, 3);
+                    let gap = if state.split[slot] { ms(4, 5) } else { 0.0 };
+                    let total = ms(0, 3) - gap;
                     let compute = if state.bloom {
                         total
                     } else {

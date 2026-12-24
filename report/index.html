@@ -267,27 +267,22 @@ footer a{color:#fff}
     <div>
       <p>Glare is proportional to the light that feeds it. When a bright light flickers by a few percent from frame to frame, its whole starburst pulses with it, and the pulse is far easier to see than the flicker of a few pixels.</p>
       <h3>Before TAA</h3>
-      <p>TAA doesn't fully settle small, very bright lights. Its sub-pixel jitter catches a different share of each lamp every frame, and it trusts its history less next to such high-contrast pixels. Glare computed after TAA pulses with them. Run before TAA, the glare is computed from the raw frame and then passes through TAA, which averages a smooth, spread-out image like glare over many frames.</p>
-      <p>Running after TAA also costs light. TAA compresses very bright values before blending frames, which dims small bright lights: glare made from its result had about 60% of its true brightness in the showroom and the night street.</p>
+      <p>TAA compresses very bright values before blending frames, which dims the edges of bright lights and nearly erases lights smaller than a pixel. A flare made from its result would lose the distant lamps of a street. So the glare is made from the image before TAA.</p>
+      <p>That image is jittered by a fraction of a pixel each frame, which catches a different share of each small light, so the glare would flicker. With TAA on, the glare is averaged over frames. Where it changes quickly, as when a light moves, the average favors the new frame, so the glare keeps up with its light. The averaging is cheap because it runs on the glare's own small grid, 480 × 270 by default at both 1080p and 4K, before it is stretched over the screen.</p>
       <h3>After depth of field</h3>
-      <p>A flare forms in the lens, so it must not be blurred by the depth or motion of whatever is behind it. It does soften with its own light: rays from an out-of-focus or moving light are wider than from a sharp one. On a camera with either, or with <code>after_taa</code> set, the glare is made after them, and so after TAA. It is then corrected. The light in each 64-pixel tile is measured before and after TAA, and the glare is brightened by what TAA took. The finished glare is averaged over frames, within the range of its neighbours so that it doesn't trail. That brings it to 97 to 101% of its true brightness and its flicker from 1.5% a frame to under 0.1%, the same as glare made before TAA. It adds about 0.13 ms at 1080p and 0.35 ms at 4K.</p>
+      <p>A flare forms in the lens, so it must not be blurred by the depth or motion of whatever is behind it. The glare is added after TAA, depth of field and motion blur. It is made from sharp lights, so the rays of a light that is out of focus or moving stay sharp, where a real lens would soften them.</p>
       <h3>Fireflies</h3>
       <p>Specular highlights alias: single pixels glint and vanish from frame to frame. The <code>fireflies</code> setting's <code>Clamp</code> option limits each pixel to the brightness of the brightest of its eight neighbours before the glare is computed. A lone glint drops to the level around it, and a light more than a pixel across keeps all of its glare. Without TAA, on a test floor that glints in single pixels, the clamp brings the flicker down to that of the image with no flare at all; without it, the image flickered 28% more. It works on a half-size copy of the image, which the glare is computed at anyway, and costs 0.16 ms at 1080p. It is off by default.</p>
     </div>
     <div>
       <div class="tw"><table>
-        <thead><tr><th>Scene and setup</th><th>Glare change per frame</th></tr></thead>
+        <thead><tr><th>Scene</th><th>Not averaged</th><th>Averaged</th></tr></thead>
         <tbody>
-          <tr><td>Showroom lamps, after TAA, not corrected</td><td class="n">5.7%</td></tr>
-          <tr><td>Showroom lamps, before TAA</td><td class="n">1.0%</td></tr>
-          <tr><td>Showroom lamps twice as wide, before TAA</td><td class="n">0.6%</td></tr>
-          <tr><td>Sun glint in the paint, after TAA, not corrected</td><td class="n">3.4%, up to 32%</td></tr>
-          <tr><td>Sun glint, before TAA</td><td class="n">1.8%, up to 8%</td></tr>
-          <tr><td>Sun glint, before TAA, with the clamp</td><td class="n">1.0%, up to 5%</td></tr>
-          <tr><td>Sun glint, no TAA, with the clamp</td><td class="n">1.4%, up to 5%</td></tr>
+          <tr><td>Night street</td><td class="n">6.7%</td><td class="n">0.1%</td></tr>
+          <tr><td>Showroom</td><td class="n">2.7%</td><td class="n">0.5%</td></tr>
         </tbody>
       </table></div>
-      <p class="cap">How much the glare changes from one frame to the next, beyond the camera's own smooth motion, on average and at most. The showroom figure is measured over the black ceiling, where only glare lands. The sun glint is the hardest case: a few pixels across, and thousands of times brighter than the paint around it. Without TAA its glare is steady, but the paint's highlights alias, and the car body flickered 64% more than with TAA.</p>
+      <p class="cap">How much of the image visibly pulses with TAA on and nothing moving: the share of 16 × 16 pixel areas whose brightness swings by more than 3 levels of 255 within 32 frames, leaving out areas that are nearly black or white.</p>
     </div>
   </div>
 </div></section>
@@ -408,7 +403,6 @@ const settings=[
   ['ghost_intensity','0.0','Ghost brightness. 1.0 matches the coated lens.'],
   ['resolution','1024','FFT grid size: 512, 1024, or 2048 for high-end machines. Devices with under 32 KiB of workgroup memory run 2048 at 1024.'],
   ['glare','Lens','The lens\'s diffraction and halo, or Bloom: the blur of Bevy\'s Bloom.'],
-  ['after_taa','false','Run before TAA, so TAA smooths the glare, or after it, as Bloom does.'],
   ['fireflies','Off','Off; Clamp, which keeps single bright pixels from flaring when rendering without TAA; or Bloom, which dims all bright pixels as Bevy\'s Bloom does.']
 ];
 const lim=[

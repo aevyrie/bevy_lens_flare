@@ -20,6 +20,11 @@ wgpu = { version = "30", default-features = false, optional = true }
 [dev-dependencies]
 bevy = { git = "https://github.com/bevyengine/bevy", rev = "277894e176939340d808f8e277536874b20c7229", features = ["jpeg", "bluenoise_texture"] }
 
+# Motion blur that smears small bright lights over what is behind them, which Bevy's can't:
+# `LF_MOTION_BLUR` in the example.
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+bevy_mb_reconstruction = { git = "https://github.com/aevyrie/bevy_motion_blur", rev = "0f28c4f" }
+
 # The web demo reads its scene from the page's URL. Same version as Bevy's.
 [target.'cfg(target_arch = "wasm32")'.dev-dependencies]
 wasm-bindgen = "0.2.130"
@@ -45,3 +50,7 @@ lto = "fat"
 codegen-units = 1
 debug = false
 panic = "abort"
+
+# Build the motion blur above against the same Bevy as this crate.
+[patch."https://github.com/aevyrie/bevy"]
+bevy = { git = "https://github.com/bevyengine/bevy", rev = "277894e176939340d808f8e277536874b20c7229" }

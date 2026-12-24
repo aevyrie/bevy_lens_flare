@@ -109,10 +109,6 @@ struct Params {
 @group(0) @binding(6) var<storage, read> disk_kernel: array<u32>;
 @if(COMPUTE)
 @group(1) @binding(0) var output: texture_storage_2d<rgba16float, write>;
-// What to multiply the image by, for 64 x 64 pixel tiles from the view's corner, to make up for the
-// light TAA took (see `light.wesl`). One texel means none.
-@if(COMPUTE)
-@group(0) @binding(7) var gain: texture_2d<f32>;
 
 @if(COMPUTE)
 var<workgroup> line: array<vec4<f32>, N>;
@@ -337,17 +333,7 @@ fn downsample(texel: vec2<u32>) -> vec4<f32> {
             total += weight;
         }
     }
-    return vec4(color / total * gain_at(texel), 0.0);
-}
-
-@if(COMPUTE)
-fn gain_at(texel: vec2<u32>) -> f32 {
-    let tiles = textureDimensions(gain);
-    if tiles.x == 1u {
-        return 1.0;
-    }
-    let pixel = (vec2<f32>(texel) + 0.5) / vec2<f32>(params.region) * vec2<f32>(params.view.zw);
-    return textureSampleLevel(gain, linear_sampler, pixel / (64.0 * vec2<f32>(tiles)), 0.0).r;
+    return vec4(color / total, 0.0);
 }
 
 @if(COMPUTE)
