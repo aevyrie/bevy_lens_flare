@@ -431,7 +431,7 @@ const showBench=i=>{
   const cell=t=>`<td><div class="b"><i style="--v:${t/max}"></i>${t.toFixed(2)}</div></td>`;
   $('bars').innerHTML=`<colgroup><col class="name">${sizes.map(()=>'<col>').join('')}</colgroup><thead><tr><th scope="col">GPU time, ms</th>${sizes.map(z=>`<th scope="col">${names[z]||z}</th>`).join('')}</tr></thead>`
     +groups.map(([title,rows])=>`<tbody><tr><th scope="rowgroup" colspan="${sizes.length+1}">${title}</th></tr>`+rows.filter(([id])=>times[id]).map(([id,label,kind])=>`<tr class="${kind||''}"><th scope="row">${label}</th>${sizes.map(z=>cell(times[id][z])).join('')}</tr>`).join('')+'</tbody>').join('');
-  $('benchCap').textContent=`${m.machine} (${m.gpu}, ${m.backend}), ${m.date}, commit ${m.commit}. Median of ${m.runs} runs of 1200 frames of the sun scene, with no frame cap: at 60 fps the GPU lowers its clock and times swing.${m.note?' '+m.note:''}`;
+  $('benchCap').textContent=`${m.machine} (${m.gpu}, ${m.backend}), ${[...new Set(m.results.map(r=>`${r.date||m.date}, commit ${r.commit||m.commit}`))].join('; ')}. Median of ${m.runs} runs of 1200 frames of the sun scene, with no frame cap: at 60 fps the GPU lowers its clock and times swing.${m.note?' '+m.note:''}`;
   for(const b of $('machines').children)b.setAttribute('aria-pressed',b.dataset.i==i);
 };
 if(bench.length){
