@@ -6,7 +6,7 @@
 # workgroup memory)
 #
 # Needs the downloaded showroom models under assets/scenes (see the example's docs), and
-# tools/.venv (pillow, imageio-ffmpeg). `LF_RUNNER` is put in front of each render, for a wrapper
+# tools/.venv (pillow, imageio-ffmpeg). Runs on macOS, whose Helvetica it uses for the captions. `LF_RUNNER` is put in front of each render, for a wrapper
 # that queues GPU work, such as `LF_RUNNER="gpu.sh env"`. `SKIP_BUILD=1` uses the example as built.
 set -e
 cd "$(dirname "$0")/.."
@@ -22,7 +22,8 @@ STUDIO=(LF_SCENE=studio LF_LAMP=0.14)
 shot() {
   local name=$1 caption=$2; shift 2
   rm -f out/$name-f*.png(N)
-  env $COMMON LF_TAG=$name "$@" ${=LF_RUNNER} ./target/release/examples/lens_flare_eval >/dev/null 2>&1
+  env $COMMON LF_TAG=$name "$@" ${=LF_RUNNER} ./target/release/examples/lens_flare_eval >$WORK/$name.log 2>&1 \
+    || { tail -50 $WORK/$name.log >&2; exit 1; }
   echo "$name|$caption" >> $WORK/shots.txt
   echo "$name: $(ls out/$name-f*.png | wc -l) frames"
 }
@@ -32,8 +33,8 @@ shot reel3 "180 mm telephoto, 9 blades" $STUDIO LF_LENS=tele LF_BLADES=9 LF_SHOT
 shot reel4 "Tessar, 5 blades" $STUDIO LF_SOFTBOX=1000 LF_LENS=tessar LF_BLADES=5 LF_SHOTS=60-360
 shot reel5 "24 mm wide angle, 7 blades" LF_SCENE=sun LF_PILLARS=1 LF_FIREFLY=clamp LF_LENS=wide \
   LF_BLADES=7 LF_SHOTS=60-420
-shot reel6 "50 mm double-Gauss, 6 blades, f/16" LF_SCENE=sun LF_SUNCAR=1 LF_METALLIC=1 LF_STOPS=3 \
-  LF_FNUMBER=16 LF_INTENSITY=3 LF_GLINT=0,3.2,3.2,45,0.9,12 LF_SINK=0.8,8 LF_FOV=30 \
+shot reel6 "50 mm double-Gauss, 6 blades, f/16" LF_SCENE=sun LF_BLADES=6 LF_SUNCAR=1 LF_METALLIC=1 \
+  LF_STOPS=3 LF_FNUMBER=16 LF_INTENSITY=3 LF_GLINT=0,3.2,3.2,45,0.9,12 LF_SINK=0.8,8 LF_FOV=30 \
   LF_FIREFLY=clamp LF_SHOTS=1530-1950
 
 # Captions and scaling. The showroom shots' last frame is the first of the next camera move, so

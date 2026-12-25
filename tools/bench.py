@@ -32,7 +32,7 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-BIN = ROOT / "target" / "release" / "examples" / "lens_flare_eval"
+BIN = ROOT / "target" / "release" / "examples" / ("lens_flare_eval.exe" if os.name == "nt" else "lens_flare_eval")
 OUT = ROOT / "report" / "bench"
 
 SIZES = ["1920x1080", "3840x2160"]
@@ -77,6 +77,8 @@ def run(env, size):
     command = shlex.split(os.environ.get("LF_RUNNER", "")) + [str(BIN)]
     log = subprocess.run(command, env=full, capture_output=True, text=True, cwd=ROOT)
     text = log.stdout + log.stderr
+    if log.returncode:
+        sys.exit(f"{env} at {size} exited with {log.returncode}; the end of its log:\n{text[-2000:]}")
     medians = [float(m) for m in MEDIAN.findall(text)]
     adapter = ADAPTER.search(text)
     if not medians:

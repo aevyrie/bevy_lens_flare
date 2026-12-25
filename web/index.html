@@ -89,13 +89,13 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{ou
 </style>
 </head>
 <body>
-<header><nav id="scenes"></nav><a class="scene report" href="https://aevyrie.github.io/bevy_lens_flare/">Report</a></header>
-<main><div id="view"><canvas id="bevy" tabindex="0"></canvas></div><div id="status"><div id="load"><div id="stage" role="status">Loading…</div><div id="progress" class="unknown" role="progressbar" aria-label="Loading" aria-valuemin="0" aria-valuemax="100"><i></i></div></div></div><div id="tip" hidden></div><div id="stick" role="img" aria-label="Move" hidden><i></i></div></main>
+<header><nav id="scenes" aria-label="Scenes"></nav><a class="scene report" href="https://aevyrie.github.io/bevy_lens_flare/">Report</a></header>
+<main><div id="view"><canvas id="bevy" tabindex="0" role="application" aria-label="3D view"></canvas></div><div id="status"><div id="load"><div id="stage" role="status">Loading…</div><div id="progress" class="unknown" role="progressbar" aria-label="Loading" aria-valuemin="0" aria-valuemax="100"><i></i></div></div></div><div id="tip" hidden></div><div id="stick" role="img" aria-label="Move" hidden><i></i></div></main>
 <aside>
  <div id="bar">
   <div id="time"><h2>Frame time</h2><div class="stat"><span id="ms">–</span> ms</div></div>
-  <div id="effect"><h2>Effect</h2><div class="seg" id="mode">
-    <button data-mode="0" aria-pressed="true">Lens flare</button><button data-mode="1">Bevy bloom</button><button data-mode="3">Bloom by FFT</button><button data-mode="2">None</button>
+  <div id="effect"><h2>Effect</h2><div class="seg" id="mode" role="group" aria-label="Effect">
+    <button data-mode="0" aria-pressed="true">Lens flare</button><button data-mode="1" aria-pressed="false">Bevy bloom</button><button data-mode="3" aria-pressed="false">Bloom by FFT</button><button data-mode="2" aria-pressed="false">None</button>
   </div></div>
   <button id="toggle" type="button" aria-expanded="false" aria-controls="panel">Settings</button>
  </div>
@@ -121,7 +121,7 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{ou
 const scenes=[['studio','Showroom'],['neon','Neon'],['sun','Sunlit colonnade'],['night','Night street'],['points','Point sources']];
 const params=new URLSearchParams(location.search);
 const current=params.get('scene')||'studio';
-if(!params.get('scene'))history.replaceState(null,'','?scene=studio');
+if(!params.get('scene')){params.set('scene',current);history.replaceState(null,'','?'+params);}
 const orbits={studio:'the car',neon:'the building',points:'the lights'};
 const how=touch=>orbits[current]?`Drag to circle ${orbits[current]}, ${touch?'pinch':'scroll'} to move in and out.`
   :touch?'Drag to look, use the stick to move.':'';
@@ -169,7 +169,7 @@ else{
   // Browsers cache each file by itself. The published page names its build in the addresses, so
   // it can't get an older build's engine.
   const version='?v=__BUILD__';
-  const wasm=await import('./lens_flare_eval.js'+version);
+  const wasm=await import('./lens_flare_eval.js'+version).catch(e=>{failed('The engine failed to download: '+e);throw e;});
   let running=false;
   const send=()=>{
     const intensity=Math.pow(10,+$('intensity').value);
@@ -303,6 +303,9 @@ else{
       setInterval(()=>{const ms=wasm.frame_ms();if(ms>0)$('ms').textContent=ms.toFixed(1);},500);
     },200);
   })();
+  // The engine cancels every key press it sees. Tab must still leave the canvas, and the browser's
+  // own shortcuts must still work.
+  $('view').addEventListener('keydown',e=>{if(e.key==='Tab'||e.ctrlKey||e.metaKey)e.stopPropagation();},true);
   canvas.focus();
 }
 </script>
