@@ -1,6 +1,6 @@
 #!/bin/zsh
 # Renders the report's comparison of the lens designs, report/lenses.mp4, and its still,
-# report/lenses.jpg: the same camera turn through the showroom with each lens, side by side.
+# report/lenses.jpg: the same camera turn on the night street with each lens, side by side.
 #
 # Needs what tools/reel.sh needs, and takes `LF_RUNNER` and `SKIP_BUILD=1` as it does.
 set -e
@@ -10,14 +10,20 @@ WORK=out/lenses
 rm -rf $WORK && mkdir -p $WORK
 [[ -n $SKIP_BUILD ]] || cargo build --release --example lens_flare_eval
 
-for lens in gauss triplet tessar wide tele eye; do
+render() {
   # The eye comes with its pupil.
-  if [[ $lens == eye ]]; then design=LF_EYE=1; else design=LF_LENS=$lens; fi
-  rm -f out/lens-$lens-f*.png(N)
-  env LF_HEADLESS=1 LF_SCENE=studio LF_SIZE=960x540 LF_FOV=15 LF_LAMP=0.14 LF_PAN=15,-85,6,24 LF_GHOSTS=1 \
-    LF_SHOTS=$(seq -s, 160 2 460 | sed 's/,$//') LF_TAG=lens-$lens $design \
-    ${=LF_RUNNER} ./target/release/examples/lens_flare_eval >$WORK/$lens.log 2>&1 \
-    || { tail -50 $WORK/$lens.log >&2; exit 1; }
+  if [[ $1 == eye ]]; then design=LF_EYE=1; else design=LF_LENS=$1; fi
+  rm -f out/lens-$1-f*.png(N)
+  env LF_HEADLESS=1 LF_SCENE=night LF_SIZE=960x540 LF_BLADES=6 LF_PAN=30,-30,8,5 LF_GHOSTS=1 \
+    LF_SHOTS=$(seq -s, 40 2 470 | sed 's/,$//') LF_TAG=lens-$1 $design \
+    ${=LF_RUNNER} ./target/release/examples/lens_flare_eval >$WORK/$1.log 2>&1 \
+    || { tail -50 $WORK/$1.log >&2; return 1; }
+}
+# Three at a time.
+for lenses in "gauss triplet tessar" "wide tele eye"; do
+  jobs=()
+  for lens in ${=lenses}; do render $lens & jobs+=$!; done
+  for job in $jobs; do wait $job; done
 done
 
 tools/.venv/bin/python -I - "$WORK" <<'PY'
