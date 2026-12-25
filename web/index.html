@@ -106,7 +106,7 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{ou
   <label id="metal-row" class="check"><input id="metal" type="checkbox"> Metallic red paint</label>
   <div id="flare-only">
     <label><span>Intensity <output id="intensity-out"></output></span><input id="intensity" type="range" min="-2" max="2" step="0.05" value="0"></label>
-    <label><span>Halo <output id="halo-out"></output></span><input id="halo" type="range" min="0" max="0.6" step="0.01" value="0.15"></label>
+    <label><span>Halo <output id="halo-out"></output></span><input id="halo" type="range" min="0" max="3" step="0.01" value="0.44"></label>
     <label><span>Ghosts <output id="ghosts-out"></output></span><input id="ghosts" type="range" min="0" max="10" step="0.1" value="1"></label>
     <label><span>Camera</span><select id="camera"></select></label>
     <label><span>Dust <output id="dust-out"></output></span><input id="dust" type="range" min="0" max="1" step="0.05" value="0"></label>
@@ -131,14 +131,14 @@ document.getElementById('scenes').innerHTML=scenes.map(([id,name])=>`<a class="s
 // blades: fewer than 3 is round, 100 the human pupil, 101 a reflecting telescope's mirrors.
 // lens: 0 double-Gauss, 1 Cooke triplet, 2 Tessar, 3 24 mm wide angle, 4 180 mm telephoto, 5 eye.
 const presets=[
-  {name:'50 mm double-Gauss, 6 blades',lens:0,blades:6,f:8,halo:0.15},
-  {name:'Cooke triplet, 10 blades',lens:1,blades:10,f:8,halo:0.15},
-  {name:'Tessar, 5 blades',lens:2,blades:5,f:8,halo:0.15},
-  {name:'24 mm wide angle, 7 blades',lens:3,blades:7,f:8,halo:0.15},
-  {name:'180 mm telephoto, 9 blades',lens:4,blades:9,f:8,halo:0.15},
-  {name:'Human eye',lens:5,blades:100,f:4,halo:0.4,dust:0.5},
+  {name:'50 mm double-Gauss, 6 blades',lens:0,blades:6,f:8,halo:0.44},
+  {name:'Cooke triplet, 10 blades',lens:1,blades:10,f:8,halo:0.44},
+  {name:'Tessar, 5 blades',lens:2,blades:5,f:8,halo:0.44},
+  {name:'24 mm wide angle, 7 blades',lens:3,blades:7,f:8,halo:0.44},
+  {name:'180 mm telephoto, 9 blades',lens:4,blades:9,f:8,halo:0.44},
+  {name:'Human eye',lens:5,blades:100,f:4,halo:0.83,dust:0.5},
   // Mirrors make no ghosts, so this one starts with none.
-  {name:'Reflecting telescope',lens:4,blades:101,f:8,halo:0.15,ghosts:0},
+  {name:'Reflecting telescope',lens:4,blades:101,f:8,halo:0.44,ghosts:0},
 ];
 const camera=document.getElementById('camera');
 camera.innerHTML=presets.map((p,i)=>`<option value="${i}">${p.name}</option>`).join('');
@@ -174,12 +174,12 @@ else{
   const send=()=>{
     const intensity=Math.pow(10,+$('intensity').value);
     $('intensity-out').value=intensity.toFixed(2)+'×';
-    $('halo-out').value=(+$('halo').value).toFixed(2);
+    $('halo-out').value=(+$('halo').value).toFixed(2)+'%';
     $('ghosts-out').value=(+$('ghosts').value).toFixed(1)+'×';
     $('dust-out').value=(+$('dust').value).toFixed(2);
     $('fnum-out').value='f/'+(+$('fnum').value).toFixed(1);
     $('flare-only').hidden=mode!==0;
-    if(running)wasm.set_controls(mode,intensity,+$('halo').value,+$('ghosts').value,+presets[camera.value].blades,+$('fnum').value,+$('res').value,+presets[camera.value].lens,+$('dust').value,$('ssr').checked?1:0,+$('fireflies').value,$('taa').checked?1:0,$('metal').checked?1:0);
+    if(running)wasm.set_controls(mode,intensity,+$('halo').value/100,+$('ghosts').value,+presets[camera.value].blades,+$('fnum').value,+$('res').value,+presets[camera.value].lens,+$('dust').value,$('ssr').checked?1:0,+$('fireflies').value,$('taa').checked?1:0,$('metal').checked?1:0);
   };
   for(const b of document.querySelectorAll('#mode button'))b.onclick=()=>{mode=+b.dataset.mode;for(const o of document.querySelectorAll('#mode button'))o.setAttribute('aria-pressed',o===b);send();};
   for(const id of ['intensity','halo','ghosts','dust','fnum'])$(id).oninput=send;

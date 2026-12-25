@@ -133,8 +133,9 @@ pub struct LensFlare {
     /// the pattern read at screen resolution. It can't be smaller than about two texels of the
     /// glare grid.
     pub starburst_size: f32,
-    /// The fraction of the glare that is a smooth halo, from scattering in the glass, rather
-    /// than the diffraction starburst.
+    /// The share of the light that the glass scatters into a smooth halo, at an
+    /// [`intensity`](Self::intensity) of `1.0`. Unlike the starburst, it doesn't change with the
+    /// [`f_number`](Self::f_number).
     pub halo: f32,
     /// The lens's f-number. A smaller f-number makes larger, dimmer ghosts and weaker
     /// diffraction spikes.
@@ -197,7 +198,7 @@ impl Default for LensFlare {
             intensity: 1.0,
             aperture: Aperture::default(),
             starburst_size: 0.004,
-            halo: 0.15,
+            halo: 0.0044,
             f_number: 8.0,
             lens: LensDesign::default(),
             ghost_intensity: 0.0,
@@ -232,7 +233,7 @@ impl LensFlare {
             aperture: Aperture::human_pupil(),
             lens: LensDesign::human_eye(),
             f_number: 4.0,
-            halo: 0.4,
+            halo: 0.0083,
             ..Self::default()
         }
     }
@@ -573,6 +574,7 @@ struct KernelKey {
     aperture: Aperture,
     starburst_size: f32,
     halo: f32,
+    f_number: f32,
     mask: MaskKey,
     glare: Glare,
 }
@@ -699,10 +701,8 @@ fn glare_fraction(settings: &LensFlare, n: u32, region: UVec2) -> f32 {
 /// spikes. The pattern can't be drawn narrower than a few grid texels, so on a finer grid it is
 /// drawn smaller and weighted more.
 ///
-/// The halo is scattered light, which doesn't depend on the pattern's size, so its strength is
-/// fixed: `halo` is its share of the glare with the default starburst on the 1024 grid at 1080p.
-/// Tied to the pattern's weight instead, it grew with a finer grid and faded with a larger
-/// starburst.
+/// The halo is light scattered in the glass, so its share of the light depends on neither the
+/// aperture nor the size the pattern is drawn at.
 fn glare_split(settings: &LensFlare, n: u32, region: UVec2) -> (f32, f32) {
     if settings.glare == Glare::Bloom {
         return (
@@ -711,18 +711,10 @@ fn glare_split(settings: &LensFlare, n: u32, region: UVec2) -> (f32, f32) {
         );
     }
     let real = real_airy_fraction(settings.f_number.max(0.5));
-    let drawn = |starburst: f32, n: u32, height: u32| {
-        psf::effective_airy_radius(starburst * height as f32, n as usize) / height as f32
-    };
-    let diffraction = real / drawn(settings.starburst_size, n, region.y);
-    let default = LensFlare::default();
-    let reference = drawn(
-        default.starburst_size,
-        1024,
-        image_region(1024, UVec2::new(1920, 1080)).y,
-    );
-    let share = settings.halo.clamp(0.0, 0.9);
-    let halo = real / reference * share / (1.0 - share);
+    let height = region.y as f32;
+    let drawn = psf::effective_airy_radius(settings.starburst_size * height, n as usize) / height;
+    let diffraction = real / drawn;
+    let halo = settings.halo.max(0.0);
     let total = diffraction + halo;
     (
         (settings.intensity.max(0.0) * total).min(1.0),
@@ -773,6 +765,7 @@ fn prepare_kernels(
             aperture: settings.aperture.clone(),
             starburst_size: settings.starburst_size,
             halo: settings.halo,
+            f_number: settings.f_number,
             mask: MaskKey(mask.clone()),
             glare: settings.glare,
         };
@@ -1687,7 +1680,7 @@ mod tests {
     }
 
     /// At f/8 the default glare matches real diffraction with about 3% of the light, whatever the
-    /// grid size, and halves with the f-number.
+    /// grid size. The starburst's light halves with the f-number, and the halo's stays the same.
     #[test]
     fn glare_fraction_follows_the_lens() {
         let size = UVec2::new(1920, 1080);
@@ -1705,7 +1698,10 @@ mod tests {
             let matched = at_f8 * (1.0 - halo) * airy / region.y as f32;
             assert!((matched / real_airy_fraction(8.0) - 1.0).abs() < 1e-4);
             settings.f_number = 4.0;
-            assert!((glare_fraction(&settings, n, region) / at_f8 - 0.5).abs() < 1e-4);
+            let (at_f4, halo_f4) = glare_split(&settings, n, region);
+            let starburst = at_f4 * (1.0 - halo_f4) / (at_f8 * (1.0 - halo));
+            assert!((starburst - 0.5).abs() < 1e-4);
+            assert!((at_f4 * halo_f4 / settings.halo - 1.0).abs() < 1e-4);
         }
         let region = image_region(1024, size);
         let at_f8 = glare_fraction(&LensFlare::default(), 1024, region);
@@ -1731,8 +1727,8 @@ mod tests {
         }
     }
 
-    /// The halo puts the same light into the image on every grid and at every starburst size,
-    /// and with the defaults it is `halo`'s share of the glare.
+    /// The halo puts `halo`'s share of the light into the image on every grid and at every
+    /// starburst size.
     #[test]
     fn halo_does_not_follow_the_grid() {
         let size = UVec2::new(1920, 1080);
@@ -1741,9 +1737,6 @@ mod tests {
             fraction * share
         };
         let default = LensFlare::default();
-        let reference = halo_light(&default, 1024);
-        let share = glare_split(&default, 1024, image_region(1024, size)).1;
-        assert!((share - default.halo).abs() < 1e-6, "{share}");
         for n in [512, 1024, 2048] {
             for starburst_size in [0.002, 0.004, 0.01] {
                 let settings = LensFlare {
@@ -1752,7 +1745,7 @@ mod tests {
                 };
                 let light = halo_light(&settings, n);
                 assert!(
-                    (light / reference - 1.0).abs() < 1e-4,
+                    (light / default.halo - 1.0).abs() < 1e-4,
                     "{n} {starburst_size}: {light}"
                 );
             }

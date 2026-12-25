@@ -198,7 +198,7 @@ footer a{color:#fff}
       <h3>Glare</h3>
       <p>The glare follows the method of Ritschel et al. (2009). The plugin first draws the aperture as an image. It is a circle, or a polygon with slightly curved blades, with optional dust and scratches. The glare pattern of this aperture can be computed from that image with a Fourier transform. Each colour of light spreads by a different amount, so the plugin computes the pattern for sixteen colours across the visible spectrum and adds them up as the eye would see them. This produces the coloured fringes on the spikes. A smooth halo is then added to represent light scattered in the glass. The pattern is computed on the CPU, and only when the settings change.</p>
       <h3>Physical strength</h3>
-      <p>The glare pattern of a real lens is tiny, a few micrometres across on the sensor, so its spikes would be invisible at screen resolution. The plugin draws a much larger pattern so that the spikes can be seen. It then scales the pattern down until it moves the same total amount of light into glare as a real lens. At f/8 a real lens moves about 3% of each pixel's light into glare. An <code>intensity</code> of 1.0 gives this real amount, and higher values exaggerate it. The halo is scattered light, so its strength doesn't depend on the pattern's size: it stays the same on every grid.</p>
+      <p>The glare pattern of a real lens is tiny, a few micrometres across on the sensor, so its spikes would be invisible at screen resolution. The plugin draws a much larger pattern so that the spikes can be seen. It then scales the pattern down until it moves the same total amount of light into glare as a real lens. At f/8 a real lens moves about 3% of each pixel's light into glare. An <code>intensity</code> of 1.0 gives this real amount, and higher values exaggerate it. The halo is scattered light, so its strength is set separately: it stays the same on every grid and at every f-number.</p>
     </div>
   </div>
   <div class="split" style="margin-top:clamp(32px,5vw,64px)">
@@ -337,7 +337,7 @@ App::new()
         <thead><tr><th>Field</th><th>Default</th><th>What it sets</th></tr></thead>
         <tbody id="settings"></tbody>
       </table></div>
-      <p class="cap">Intensity and ghost brightness can change every frame at no extra cost. Changing the aperture, halo, starburst size or grid rebuilds the glare kernel on the CPU. This takes from under 0.1 s on the 512 grid to 0.7 s on the 2048 grid. With ghosts on, a change of lens, f-number or field of view can also rebuild their blurs, which takes about as long.</p>
+      <p class="cap">Intensity and ghost brightness can change every frame at no extra cost. Changing the aperture, f-number, halo, starburst size or grid rebuilds the glare kernel on the CPU. This takes from under 0.1 s on the 512 grid to 0.7 s on the 2048 grid. With ghosts on, a change of lens, f-number or field of view can also rebuild their blurs, which takes about as long.</p>
     </div>
   </div>
 </div></section>
@@ -397,7 +397,7 @@ const settings=[
   ['intensity','1.0','Glare strength. 1.0 matches a real lens at this f-number.'],
   ['aperture','3 blades','A round iris or 3 to 16 blades, plus optional obstructions and a mask image. It sets the spikes and the ghost shape.'],
   ['starburst_size','0.004','Size of each star, as a fraction of the image height.'],
-  ['halo','0.15','Fraction of the glare that goes into the smooth halo.'],
+  ['halo','0.0044','Share of the light that the glass scatters into a smooth halo. It stays the same at every f-number.'],
   ['f_number','8','Lower values give larger, dimmer ghosts and weaker spikes.'],
   ['lens','double-Gauss 50 mm','The lens design whose reflections produce the ghosts. Six presets, or your own list of surfaces.'],
   ['ghost_intensity','0.0','Ghost brightness. 1.0 matches the coated lens.'],
