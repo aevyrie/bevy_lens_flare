@@ -15,7 +15,7 @@ for lens in gauss triplet tessar wide tele eye; do
   if [[ $lens == eye ]]; then design=LF_EYE=1; else design=LF_LENS=$lens; fi
   rm -f out/lens-$lens-f*.png(N)
   env LF_HEADLESS=1 LF_SCENE=studio LF_SIZE=960x540 LF_FOV=15 LF_LAMP=0.14 LF_PAN=15,-85,6,24 LF_GHOSTS=1 \
-    LF_SHOTS=$(seq -s, 30 2 420 | sed 's/,$//') LF_TAG=lens-$lens $design \
+    LF_SHOTS=$(seq -s, 160 2 460 | sed 's/,$//') LF_TAG=lens-$lens $design \
     ${=LF_RUNNER} ./target/release/examples/lens_flare_eval >$WORK/$lens.log 2>&1 \
     || { tail -50 $WORK/$lens.log >&2; exit 1; }
 done
@@ -48,7 +48,7 @@ for i, paths in enumerate(zip(*frames, strict=True)):
     draw.rectangle((1920 - width - 24, 686, 1920, 720), fill=(0, 0, 0))
     draw.text((1920 - width - 12, 692), NOTE, font=small, fill=(230, 230, 230))
     grid.save(f"{work}/{i:03d}.png")
-    if i == 100:
+    if i == 75:
         grid.save("report/lenses.jpg", quality=84)
 PY
 FF=$(tools/.venv/bin/python -I -c "import imageio_ffmpeg; print(imageio_ffmpeg.get_ffmpeg_exe())")
