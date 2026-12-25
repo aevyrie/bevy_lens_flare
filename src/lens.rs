@@ -9,21 +9,23 @@
 //! - how large it is: the ghost is an out-of-focus image of the aperture stop, scaled by how
 //!   much the path magnifies the stop onto the sensor.
 //!
-//! Its brightness is the product of the two surfaces' reflectances. Air-glass surfaces have a
-//! single-layer quarter-wave MgF₂ coating, whose reflectance depends on wavelength, which tints
-//! the ghosts. Following the matrix formulation of Lee and Eisemann, *Practical Real-Time
-//! Lens-Flare Rendering* (EGSR 2013), and the coating model of Hullin et al., *Physically-Based
-//! Real-Time Lens Flare Rendering* (SIGGRAPH 2011).
+//! Its brightness is the product of the two surfaces' reflectances. Air-glass surfaces carry the
+//! design's [`Coating`], whose reflectance depends on wavelength, which tints the ghosts.
+//!
+//! The matrix formulation follows Lee and Eisemann, *Practical Real-Time Lens-Flare Rendering*
+//! (EGSR 2013), and the coating model Hullin et al., *Physically-Based Real-Time Lens Flare
+//! Rendering* (SIGGRAPH 2011).
+
+use std::f32::consts::PI;
 
 use bevy::{
-    math::{UVec2, Vec4},
+    math::{FloatPow, UVec2, Vec4, ops},
     reflect::{Reflect, std_traits::ReflectDefault},
 };
 
-use crate::GpuGhost;
-
 /// One refracting surface of a lens, listed front to back in a [`LensDesign`].
 #[derive(Clone, Copy, Debug, PartialEq, Reflect)]
+#[reflect(Debug, Clone, PartialEq)]
 pub struct LensSurface {
     /// Radius of curvature in mm, positive when the centre of curvature is behind the surface.
     /// `0.0` is flat.
@@ -65,6 +67,7 @@ impl LensSurface {
 /// The anti-reflection coating on a lens's air-glass surfaces, which sets how bright its ghosts
 /// are and tints them.
 #[derive(Clone, Copy, Debug, PartialEq, Reflect)]
+#[reflect(Debug, Clone, PartialEq)]
 pub enum Coating {
     /// Bare glass, as on lenses before the 1940s: about 4 to 6% reflected at each air-glass
     /// surface, so the ghosts are bright and untinted.
@@ -107,7 +110,7 @@ impl Coating {
 /// };
 /// ```
 #[derive(Clone, Debug, PartialEq, Reflect)]
-#[reflect(Default, Clone)]
+#[reflect(Debug, Default, Clone, PartialEq)]
 pub struct LensDesign {
     /// The refracting surfaces in order from the front, including the stop.
     pub surfaces: Vec<LensSurface>,
@@ -127,7 +130,7 @@ impl Default for LensDesign {
 impl LensDesign {
     /// A 50 mm f/2 double-Gauss, the classic normal lens: six elements in four groups, from
     /// US patent 2,673,491 (Tronnier) as tabulated in Smith, *Modern Lens Design*, scaled to
-    /// 50 mm. MgF₂ coated.
+    /// 50 mm. Single coated.
     pub fn double_gauss() -> Self {
         Self::coated(
             vec![
@@ -149,7 +152,8 @@ impl LensDesign {
 
     /// A 50 mm f/5 Cooke triplet (Taylor, 1893): three elements, the simplest lens that
     /// corrects most aberrations, and so few ghosts. The SK16 / F2 example from the Optiland
-    /// lens gallery; its diameters are estimated from its 10 mm entrance pupil. MgF₂ coated.
+    /// lens gallery. Its stop is the size that gives its 10 mm entrance pupil, and its other
+    /// diameters are estimated from that. Single coated.
     pub fn cooke_triplet() -> Self {
         Self::coated(
             vec![
@@ -157,8 +161,8 @@ impl LensDesign {
                 LensSurface::air(-435.76044, 6.00755, 14.0),
                 LensSurface::new(-22.21328, 0.99997, 1.62004, 36.37, 11.0),
                 LensSurface::air(20.29192, 0.0, 11.0),
-                LensSurface::stop(4.75041, 10.0),
-                LensSurface::new(79.68360, 2.95208, 1.62041, 60.32, 12.0),
+                LensSurface::stop(4.75041, 7.61),
+                LensSurface::new(79.6836, 2.95208, 1.62041, 60.32, 12.0),
                 LensSurface::air(-18.39533, 0.0, 12.0),
             ],
             4,
@@ -166,7 +170,7 @@ impl LensDesign {
     }
 
     /// A 50 mm f/3.5 Zeiss Tessar: four elements in three groups. Swiss patent 314,381,
-    /// example 1, as transcribed by photonstophotos.net with its diameters. MgF₂ coated.
+    /// example 1, as transcribed by photonstophotos.net with its diameters. Single coated.
     pub fn tessar() -> Self {
         Self::coated(
             vec![
@@ -185,7 +189,7 @@ impl LensDesign {
 
     /// A 24 mm f/2.8 retrofocus wide-angle, the Nikkor-N Auto 24mm: nine elements, so many
     /// ghosts. US patent 3,622,227, example 1, scaled to 24 mm, with the diameters and stop
-    /// position of the photonstophotos.net transcription. MgF₂ coated.
+    /// position of the photonstophotos.net transcription. Single coated.
     pub fn wide_angle_24mm() -> Self {
         Self::coated(
             vec![
@@ -213,7 +217,7 @@ impl LensDesign {
 
     /// A 180 mm f/2.8 telephoto, the AI Nikkor 180mm ED: five elements, a large front group
     /// far ahead of the stop. US patent 4,338,001, example 2, scaled to 180 mm, with the
-    /// diameters and stop position of the photonstophotos.net transcription. MgF₂ coated.
+    /// diameters and stop position of the photonstophotos.net transcription. Single coated.
     pub fn telephoto_180mm() -> Self {
         Self::coated(
             vec![
@@ -261,8 +265,8 @@ impl LensDesign {
         }
     }
 
-    /// Whether the design can be traced: a stop within the list and at least one surface on
-    /// each side of it.
+    /// Whether the design can be traced: its stop is in the list, along with at least one other
+    /// surface.
     fn is_valid(&self) -> bool {
         self.stop < self.surfaces.len() && self.surfaces.len() >= 2
     }
@@ -274,6 +278,7 @@ fn index(n_d: f32, v_d: f32, wavelength: f32) -> f32 {
     if n_d <= 1.0 || v_d <= 0.0 {
         return n_d;
     }
+    // The Fraunhofer lines that define the Abbe number, in nm.
     let (f, d, c) = (486.13f32, 587.56f32, 656.27f32);
     let b = (n_d - 1.0) / v_d / (1.0 / (f * f) - 1.0 / (c * c));
     n_d + b * (1.0 / (wavelength * wavelength) - 1.0 / (d * d))
@@ -283,25 +288,18 @@ fn index(n_d: f32, v_d: f32, wavelength: f32) -> f32 {
 /// between air and another medium carry `coating`.
 fn reflectance(n1: f32, n2: f32, wavelength: f32, coating: Coating) -> f32 {
     let air = (n1 - 1.0).abs() < 1e-4 || (n2 - 1.0).abs() < 1e-4;
-    let Coating::QuarterWave {
-        index: coating,
-        wavelength: design,
-    } = coating
-    else {
-        return ((n1 - n2) / (n1 + n2)).powi(2);
+    let (film, design) = match coating {
+        Coating::QuarterWave { index, wavelength } if air => (index, wavelength),
+        _ => return ((n1 - n2) / (n1 + n2)).squared(),
     };
-    if !air {
-        return ((n1 - n2) / (n1 + n2)).powi(2);
-    }
-    let r01 = (n1 - coating) / (n1 + coating);
-    let r12 = (coating - n2) / (coating + n2);
+    let r01 = (n1 - film) / (n1 + film);
+    let r12 = (film - n2) / (film + n2);
     // The film is a quarter wave thick at its design wavelength, so its round trip phase is π
     // there.
-    let delta = std::f32::consts::PI * design / wavelength;
-    let (cos, sin) = (delta.cos(), delta.sin());
+    let (sin, cos) = ops::sin_cos(PI * design / wavelength);
     // |r01 + r12 e^{-iδ}|² / |1 + r01 r12 e^{-iδ}|²
-    let num = (r01 + r12 * cos).powi(2) + (r12 * sin).powi(2);
-    let den = (1.0 + r01 * r12 * cos).powi(2) + (r01 * r12 * sin).powi(2);
+    let num = (r01 + r12 * cos).squared() + (r12 * sin).squared();
+    let den = (1.0 + r01 * r12 * cos).squared() + (r01 * r12 * sin).squared();
     num / den
 }
 
@@ -319,14 +317,14 @@ struct Ray {
 struct Basis([Ray; 2]);
 
 impl Basis {
-    fn identity() -> Self {
-        Self([Ray { y: 1.0, u: 0.0 }, Ray { y: 0.0, u: 1.0 }])
-    }
+    const IDENTITY: Self = Self([Ray { y: 1.0, u: 0.0 }, Ray { y: 0.0, u: 1.0 }]);
+
     fn translate(&mut self, dz: f32) {
         for ray in &mut self.0 {
             ray.y += ray.u * dz;
         }
     }
+
     /// Refraction from index `n1` into `n2` at a surface of curvature `c`. In terms of slopes
     /// along z, this is the same in either direction of travel.
     fn refract(&mut self, c: f32, n1: f32, n2: f32) {
@@ -334,14 +332,59 @@ impl Basis {
             ray.u = (n1 * ray.u - ray.y * c * (n2 - n1)) / n2;
         }
     }
+
     /// Reflection at a surface of curvature `c`.
     fn reflect(&mut self, c: f32) {
         for ray in &mut self.0 {
             ray.u = -ray.u - 2.0 * c * ray.y;
         }
     }
+
     fn heights(&self) -> [f32; 2] {
-        [self.0[0].y, self.0[1].y]
+        self.0.map(|ray| ray.y)
+    }
+}
+
+/// What a light path does at a surface.
+#[derive(Clone, Copy)]
+enum Step {
+    /// Passes through, towards the sensor.
+    Forward,
+    /// Passes through, towards the front.
+    Backward,
+    Reflect,
+}
+
+/// The two surfaces a ghost's light reflects off: `first`, then `second`, which is nearer the
+/// front.
+#[derive(Clone, Copy)]
+struct Reflections {
+    first: usize,
+    second: usize,
+}
+
+/// A light path traced through the whole lens.
+struct TracedPath {
+    /// The heights of the basis rays at the stop, on the first pass through it.
+    at_stop: [f32; 2],
+    /// The basis rays as they leave the last surface.
+    exit: Basis,
+    /// The largest height at the front surface of light from straight ahead that clears every
+    /// surface on the path but the stop.
+    entry: f32,
+}
+
+impl TracedPath {
+    /// How a ray's height at the stop (`t`) and its angle (`θ`) map to its height on a sensor
+    /// `distance` behind the last surface, `y = a t + b θ`. Returns `(a, b)`.
+    fn stop_to_sensor(&self, distance: f32) -> (f32, f32) {
+        let mut sensor = self.exit;
+        sensor.translate(distance);
+        // The basis rays are (height 1, slope 0) and (height 0, slope 1) at the front surface:
+        // y_stop = p y0 + q θ, y_sensor = r y0 + s θ. Eliminate y0.
+        let [p, q] = self.at_stop;
+        let [r, s] = sensor.heights();
+        (r / p, s - r * q / p)
     }
 }
 
@@ -359,7 +402,7 @@ struct Layout {
 
 impl Layout {
     fn new(design: &LensDesign, wavelength: f32) -> Self {
-        let (surfaces, stop) = (&design.surfaces, design.stop);
+        let surfaces = &design.surfaces;
         let mut z = Vec::new();
         let mut position = 0.0;
         let mut n_before = Vec::new();
@@ -383,249 +426,282 @@ impl Layout {
             n_before,
             n_after,
             semi_diameter: surfaces.iter().map(|s| s.diameter * 0.5).collect(),
-            stop,
+            stop: design.stop,
         }
     }
 
-    /// Traces the path that reflects off surface `first`, then off the earlier surface `second`
-    /// (or no reflections, for `None`), to the plane `z_sensor`. Returns the heights at the stop
-    /// on the first pass through it, and at the sensor, and the largest height at the front
-    /// surface of light from straight ahead that clears every surface on the path.
-    fn trace(
-        &self,
-        reflections: Option<(usize, usize)>,
-        z_sensor: f32,
-    ) -> ([f32; 2], [f32; 2], f32) {
+    /// Traces the path that reflects off the two surfaces of `reflections`, or that goes straight
+    /// through for `None`.
+    fn trace(&self, reflections: Option<Reflections>) -> TracedPath {
         let count = self.z.len();
-        let mut basis = Basis::identity();
-        let mut at_stop = None;
-        let mut z = self.z[0];
-        let entry = std::cell::Cell::new(f32::MAX);
-        let visit = |basis: &mut Basis, at_stop: &mut Option<[f32; 2]>, z: &mut f32, i: usize| {
-            basis.translate(self.z[i] - *z);
-            *z = self.z[i];
-            if i == self.stop && at_stop.is_none() {
-                *at_stop = Some(basis.heights());
-            }
-            // The stop is limited by the f-number, by the caller.
-            if i != self.stop {
-                let height = basis.0[0].y.abs().max(1e-6);
-                entry.set(entry.get().min(self.semi_diameter[i] / height));
-            }
+        let forward = |i| (i, Step::Forward);
+        let backward = |i| (i, Step::Backward);
+        let steps: Vec<(usize, Step)> = match reflections {
+            None => (0..count).map(forward).collect(),
+            Some(Reflections { first, second }) => (0..first)
+                .map(forward)
+                .chain([(first, Step::Reflect)])
+                .chain((second + 1..first).rev().map(backward))
+                .chain([(second, Step::Reflect)])
+                .chain((second + 1..count).map(forward))
+                .collect(),
         };
-        match reflections {
-            None => {
-                for i in 0..count {
-                    visit(&mut basis, &mut at_stop, &mut z, i);
-                    basis.refract(self.curvature[i], self.n_before[i], self.n_after[i]);
-                }
+
+        let mut basis = Basis::IDENTITY;
+        let mut z = 0.0;
+        let mut at_stop = None;
+        let mut entry = f32::MAX;
+        for (i, step) in steps {
+            basis.translate(self.z[i] - z);
+            z = self.z[i];
+            if i == self.stop {
+                // The f-number sets how far the stop opens, so it doesn't limit `entry`.
+                at_stop.get_or_insert(basis.heights());
+            } else {
+                let height = basis.0[0].y.abs().max(1e-6);
+                entry = entry.min(self.semi_diameter[i] / height);
             }
-            Some((first, second)) => {
-                for i in 0..first {
-                    visit(&mut basis, &mut at_stop, &mut z, i);
-                    basis.refract(self.curvature[i], self.n_before[i], self.n_after[i]);
-                }
-                visit(&mut basis, &mut at_stop, &mut z, first);
-                basis.reflect(self.curvature[first]);
-                for i in (second + 1..first).rev() {
-                    visit(&mut basis, &mut at_stop, &mut z, i);
-                    basis.refract(self.curvature[i], self.n_after[i], self.n_before[i]);
-                }
-                visit(&mut basis, &mut at_stop, &mut z, second);
-                basis.reflect(self.curvature[second]);
-                for i in second + 1..count {
-                    visit(&mut basis, &mut at_stop, &mut z, i);
-                    basis.refract(self.curvature[i], self.n_before[i], self.n_after[i]);
-                }
+            let (curvature, before, after) = (self.curvature[i], self.n_before[i], self.n_after[i]);
+            match step {
+                Step::Forward => basis.refract(curvature, before, after),
+                Step::Backward => basis.refract(curvature, after, before),
+                Step::Reflect => basis.reflect(curvature),
             }
         }
-        basis.translate(z_sensor - z);
-        (at_stop.unwrap_or([1.0, 0.0]), basis.heights(), entry.get())
+        TracedPath {
+            // Every path crosses every surface.
+            at_stop: at_stop.unwrap_or_default(),
+            exit: basis,
+            entry,
+        }
     }
 
-    /// The paraxial focus of light from infinity: where a ray entering parallel to the axis
-    /// crosses it.
-    fn focus(&self) -> f32 {
-        let last = *self.z.last().unwrap();
-        // The parallel ray's height at the last surface, and one millimetre further.
-        let (_, [height, _], _) = self.trace(None, last);
-        let (_, [further, _], _) = self.trace(None, last + 1.0);
-        last - height / (further - height)
+    /// The paraxial focus of light from infinity, as a distance behind the last surface: where a
+    /// ray that enters parallel to the axis crosses it. `None` if it leaves parallel too.
+    fn focus(&self) -> Option<f32> {
+        let [parallel, _] = self.trace(None).exit.0;
+        let distance = -parallel.y / parallel.u;
+        distance.is_finite().then_some(distance)
     }
 }
 
-/// For a path, how a ray's height at the stop (`t`) and its angle (`θ`) map to its height on
-/// the sensor: `y = a t + b θ`.
-fn stop_to_sensor(at_stop: [f32; 2], at_sensor: [f32; 2]) -> (f32, f32) {
-    // The basis rays are (height 1, slope 0) and (height 0, slope 1) at the front surface:
-    // y_stop = p y0 + q θ, y_sensor = r y0 + s θ. Eliminate y0.
-    let [p, q] = at_stop;
-    let [r, s] = at_sensor;
-    (r / p, s - r * q / p)
+/// How the lens makes the main image, which its ghosts are measured against.
+struct MainImage {
+    /// The sensor's distance behind the last surface, in mm.
+    sensor: f32,
+    /// Where light at angle `θ` lands on the sensor, per unit `θ`, in mm.
+    focal_length: f32,
+    /// The height at the stop of a ray that enters parallel to the axis at height 1.
+    stop_height: f32,
+    /// The stop's radius at the camera's f-number, in mm.
+    stop_radius: f32,
+}
+
+impl MainImage {
+    /// `None` if the lens forms no image, or its stop lets no light through.
+    fn new(lens: &LensDesign, f_number: f32) -> Option<Self> {
+        if !lens.is_valid() {
+            return None;
+        }
+        let layout = Layout::new(lens, CHANNEL_WAVELENGTHS[GREEN]);
+        let sensor = layout.focus()?;
+        let path = layout.trace(None);
+        let (_, focal_length) = path.stop_to_sensor(sensor);
+        let stop_height = path.at_stop[0];
+        // The entrance pupil is focal length / f-number across, and the stop is that, magnified
+        // by the front group. It is never larger than the stop itself.
+        let stop_radius = (stop_height.abs() * focal_length.abs() / (2.0 * f_number.max(0.5)))
+            .min(lens.surfaces[lens.stop].diameter * 0.5);
+        (focal_length.is_finite() && focal_length.abs() > 1e-6 && stop_radius > 0.0).then_some(
+            Self {
+                sensor,
+                focal_length,
+                stop_height,
+                stop_radius,
+            },
+        )
+    }
+}
+
+/// The most ghosts the shader takes.
+pub(crate) const MAX_GHOSTS: usize = 32;
+/// Representative wavelengths of the red, green and blue channels, for positions and sizes.
+const CHANNEL_WAVELENGTHS: [f32; 3] = [610.0, 550.0, 465.0];
+/// The channel that stands for all three where a ghost needs a single value.
+const GREEN: usize = 1;
+/// How far each channel's band reaches to either side of its wavelength, in nm. A coating's
+/// reflectance changes across the band, so it is averaged over it.
+const BAND_HALF_WIDTH: f32 = 30.0;
+/// The most aperture-disk blur radii that ghosts of one kind interpolate between.
+pub(crate) const BIN_COUNT: usize = 6;
+/// The largest ratio of one radius to the one before, unless that takes more than [`BIN_COUNT`].
+/// A ghost blends the two blurs nearest its radius, so they need to be close in size.
+const BIN_STEP: f32 = 2.2;
+
+/// One ghost: a value per channel in each member. The fourth is unused.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Ghost {
+    /// The ghost's position relative to the image centre, as a multiple of the source's.
+    pub scale: Vec4,
+    /// Which blur radius to read, as a fractional index into [`Ghosts::radii`].
+    pub bin: Vec4,
+    /// Intensity.
+    pub gain: Vec4,
+    /// The first of the blurs `bin` may read, and how many there are: the ghosts that show the
+    /// aperture each way round have their own.
+    pub blurs: (usize, usize),
 }
 
 /// Everything ghosts depend on.
+#[derive(Clone, PartialEq)]
 pub(crate) struct GhostSetup {
     pub lens: LensDesign,
     pub f_number: f32,
     pub vertical_fov: f32,
+    /// The image's size, in grid texels.
     pub region: UVec2,
     /// Whether the aperture looks different after half a turn ([`crate::Aperture::turn_shows`]).
     pub turn_shows: bool,
 }
 
-/// [`GhostSetup`], comparable.
-#[derive(Clone, PartialEq)]
-pub(crate) struct GhostKey(LensDesign, [u32; 4], bool);
-
+/// A lens's visible ghosts, and the blurs they are made from.
 pub(crate) struct Ghosts {
-    pub ghosts: Vec<GpuGhost>,
+    pub ghosts: Vec<Ghost>,
     /// The aperture-disk blur radii, in grid texels, and whether each is for ghosts that show the
     /// aperture half a turn round. Each kind has 2 to [`BIN_COUNT`] radii, one after another.
     pub radii: Vec<(f32, bool)>,
 }
 
-/// Representative wavelengths of the red, green and blue channels, for positions and sizes.
-const CHANNEL_WAVELENGTHS: [f32; 3] = [610.0, 550.0, 465.0];
-/// The most aperture-disk blur radii that ghosts of one kind interpolate between.
-pub(crate) const BIN_COUNT: usize = 6;
-/// The largest step from one radius to the next, unless that takes more than [`BIN_COUNT`].
-const BIN_STEP: f32 = 2.2;
+/// A ghost on the sensor, with a value per channel.
+#[derive(Default)]
+struct Candidate {
+    /// Its position, as a multiple of the source's.
+    scale: [f32; 3],
+    /// Its radius, in grid texels.
+    radius: [f32; 3],
+    gain: [f32; 3],
+    /// Whether it shows the aperture half a turn round.
+    flipped: bool,
+}
 
-impl GhostSetup {
-    pub fn key(&self) -> GhostKey {
-        GhostKey(
-            self.lens.clone(),
-            [
-                self.f_number.to_bits(),
-                self.vertical_fov.to_bits(),
-                self.region.x,
-                self.region.y,
-            ],
-            self.turn_shows,
-        )
+impl Candidate {
+    fn is_finite(&self) -> bool {
+        [self.scale, self.radius, self.gain]
+            .as_flattened()
+            .iter()
+            .all(|v| v.is_finite())
     }
 
+    /// Its brightness per unit area.
+    fn peak(&self) -> f32 {
+        let radius = self.radius[GREEN].max(1.0);
+        self.gain[GREEN] * self.scale[GREEN].squared() / radius.squared()
+    }
+
+    /// The radius of the blur that makes it from the image. The blurred image is then scaled by
+    /// `|scale|`, blur included.
+    fn blur(&self, channel: usize) -> f32 {
+        self.radius[channel] / self.scale[channel].abs().max(1e-3)
+    }
+}
+
+impl GhostSetup {
+    /// The lens's brightest ghosts. None for a lens that forms no image, or whose stop is shut.
     pub fn ghosts(&self) -> Ghosts {
-        if !self.lens.is_valid() {
-            return Ghosts {
-                ghosts: Vec::new(),
-                radii: Vec::new(),
-            };
-        }
-        let surfaces = &self.lens.surfaces;
-        let green = Layout::new(&self.lens, CHANNEL_WAVELENGTHS[1]);
-        let z_sensor = green.focus();
-        // The main image: where a ray at angle θ lands, per unit θ (the focal length).
-        let (stop, sensor, _) = green.trace(None, z_sensor);
-        let (_, focal_length) = stop_to_sensor(stop, sensor);
-        // The stop radius for this f-number: the entrance pupil is focal length / f-number
-        // across, and the stop is that, magnified by the front group. Never larger than the
-        // stop itself.
-        let p = stop[0];
-        let stop_radius = (p.abs() * focal_length.abs() / (2.0 * self.f_number.max(0.5)))
-            .min(surfaces[green.stop].diameter * 0.5);
-        // Sensor millimetres to grid texels: half the image height is f tan(fov / 2).
-        let texels_per_mm =
-            self.region.y as f32 * 0.5 / (focal_length.abs() * (self.vertical_fov * 0.5).tan());
-
-        let layouts = CHANNEL_WAVELENGTHS.map(|w| Layout::new(&self.lens, w));
-        // Coating reflectance is averaged over each channel's band.
-        let band = |channel: usize| -> [f32; 3] {
-            let center = CHANNEL_WAVELENGTHS[channel];
-            [center - 30.0, center, center + 30.0]
+        let mut candidates = match MainImage::new(&self.lens, self.f_number) {
+            Some(image) => self.trace_ghosts(&image),
+            None => Vec::new(),
         };
+        // The brightest per unit area are the visible ones.
+        candidates.sort_by(|a, b| b.peak().total_cmp(&a.peak()));
+        candidates.truncate(MAX_GHOSTS);
+        self.assign_blurs(&candidates)
+    }
 
-        struct Candidate {
-            scale: [f32; 3],
-            radius: [f32; 3],
-            gain: [f32; 3],
-            /// Whether it shows the aperture half a turn round.
-            flipped: bool,
-        }
+    /// Traces the ghost of every pair of surfaces.
+    fn trace_ghosts(&self, image: &MainImage) -> Vec<Candidate> {
+        let layouts = CHANNEL_WAVELENGTHS.map(|w| Layout::new(&self.lens, w));
+        let stop = self.lens.stop;
         let mut candidates = Vec::new();
-        let count = surfaces.len();
-        for first in 1..count {
+        for first in 1..self.lens.surfaces.len() {
             for second in 0..first {
                 // The stop is not a surface: nothing reflects off it. Paths that reflect on both
                 // sides of the stop cross it three times and are left out, as in Lee and
                 // Eisemann.
-                if first == green.stop
-                    || second == green.stop
-                    || (second < green.stop) != (first < green.stop)
-                {
+                if first == stop || second == stop || (second < stop) != (first < stop) {
                     continue;
                 }
-                let mut candidate = Candidate {
-                    scale: [0.0; 3],
-                    radius: [0.0; 3],
-                    gain: [0.0; 3],
-                    flipped: false,
-                };
-                for c in 0..3 {
-                    let layout = &layouts[c];
-                    let (stop, sensor, entry) = layout.trace(Some((first, second)), z_sensor);
-                    let (a, b) = stop_to_sensor(stop, sensor);
-                    candidate.scale[c] = b / focal_length;
-                    // The picture on the sensor is upside down, so a disk that keeps the stop's
-                    // way up there is upside down in the image.
-                    if c == 1 {
-                        candidate.flipped = self.turn_shows && a * candidate.scale[c] > 0.0;
-                    }
-                    // The stop limits the beam, unless the path squeezes it through the stop:
-                    // then the lens elements on the path limit it. `reach` is the largest height
-                    // at the stop that the beam reaches.
-                    let reach = stop_radius.min(entry * stop[0].abs());
-                    candidate.radius[c] = (a * reach * texels_per_mm).abs();
-                    let mut reflected = 0.0;
-                    for wavelength in band(c) {
-                        let coating = self.lens.coating;
-                        let rf = reflectance(
-                            layout.n_before[first],
-                            layout.n_after[first],
-                            wavelength,
-                            coating,
-                        );
-                        let rs = reflectance(
-                            layout.n_before[second],
-                            layout.n_after[second],
-                            wavelength,
-                            coating,
-                        );
-                        reflected += rf * rs;
-                    }
-                    reflected /= 3.0;
-                    // The ghost's share of the light entering the lens: the two reflectances,
-                    // times the area of the entrance bundle that passes the stop on this path,
-                    // relative to the main image's. And the ghost of the image is the image
-                    // scaled by `m`, which spreads its energy over m² times the area.
-                    let bundle = (reach * p / (stop[0] * stop_radius)).powi(2);
-                    candidate.gain[c] =
-                        reflected * bundle / (candidate.scale[c] * candidate.scale[c]).max(1e-6);
+                let candidate = self.trace_ghost(image, &layouts, Reflections { first, second });
+                if candidate.is_finite() {
+                    candidates.push(candidate);
                 }
-                candidates.push(candidate);
             }
         }
+        candidates
+    }
 
-        // Keep the brightest ghosts per unit area: those are the visible ones.
-        let peak = |c: &Candidate| {
-            let radius = c.radius[1].max(1.0);
-            c.gain[1] * c.scale[1] * c.scale[1] / (radius * radius)
-        };
-        candidates.sort_by(|a, b| peak(b).total_cmp(&peak(a)));
-        candidates.truncate(crate::MAX_GHOSTS);
+    /// Traces the ghost of one pair of surfaces.
+    fn trace_ghost(
+        &self,
+        image: &MainImage,
+        layouts: &[Layout; 3],
+        reflections: Reflections,
+    ) -> Candidate {
+        // Half the image's height is f tan(fov / 2) on the sensor.
+        let texels_per_mm = self.region.y as f32 * 0.5
+            / (image.focal_length.abs() * ops::tan(self.vertical_fov * 0.5));
+        let mut ghost = Candidate::default();
+        for (channel, layout) in layouts.iter().enumerate() {
+            let path = layout.trace(Some(reflections));
+            let (a, b) = path.stop_to_sensor(image.sensor);
+            let scale = b / image.focal_length;
+            // The picture on the sensor is upside down, so a disk that keeps the stop's way up
+            // there is upside down in the image.
+            if channel == GREEN {
+                ghost.flipped = self.turn_shows && a * scale > 0.0;
+            }
+            // The stop limits the beam, unless the path squeezes it through the stop: then the
+            // lens elements on the path limit it. `reach` is the largest height at the stop that
+            // the beam reaches.
+            let stop_height = path.at_stop[0];
+            let reach = image.stop_radius.min(path.entry * stop_height.abs());
+            // The ghost's share of the light entering the lens: the two reflectances, times the
+            // area of the entrance bundle that passes the stop on this path, relative to the main
+            // image's. The ghost of the image is the image times `scale`, which spreads its energy
+            // over `scale²` times the area.
+            let bundle = (reach * image.stop_height / (stop_height * image.stop_radius)).squared();
+            let reflected = self.reflected(layout, reflections, CHANNEL_WAVELENGTHS[channel]);
+            ghost.scale[channel] = scale;
+            ghost.radius[channel] = (a * reach * texels_per_mm).abs();
+            ghost.gain[channel] = reflected * bundle / scale.squared().max(1e-6);
+        }
+        ghost
+    }
 
-        // In the image's own scale, a ghost's blur radius is its radius on the sensor divided by
-        // `|m|`. The blur can't spread further than the grid's zero border.
-        let max_radius = ((self.region.x.max(self.region.y) / 2) as f32).max(1.0);
-        let wanted =
-            |c: &Candidate, channel: usize| c.radius[channel] / c.scale[channel].abs().max(1e-3);
-        let blur = |c: &Candidate, channel: usize| wanted(c, channel).clamp(1.0, max_radius);
-        // A ghost whose blur is cut to that limit covers less of the image than it should. Its light
-        // is cut by the same share, so that it isn't brighter for it.
-        let kept = |c: &Candidate, channel: usize| {
-            (max_radius / wanted(c, channel).max(max_radius)).powi(2)
+    /// The share of light that both `reflections` send on, averaged over the band around
+    /// `wavelength`.
+    fn reflected(&self, layout: &Layout, reflections: Reflections, wavelength: f32) -> f32 {
+        let band = [
+            wavelength - BAND_HALF_WIDTH,
+            wavelength,
+            wavelength + BAND_HALF_WIDTH,
+        ];
+        let at = |surface: usize, wavelength: f32| {
+            let (before, after) = (layout.n_before[surface], layout.n_after[surface]);
+            reflectance(before, after, wavelength, self.lens.coating)
         };
+        let sum: f32 = band
+            .iter()
+            .map(|&w| at(reflections.first, w) * at(reflections.second, w))
+            .sum();
+        sum / band.len() as f32
+    }
+
+    /// Picks the blur radii that cover `candidates`, and each ghost's place among them. The ghosts
+    /// that show the aperture each way round have radii of their own.
+    fn assign_blurs(&self, candidates: &[Candidate]) -> Ghosts {
+        // A blur can't spread further than the grid's zero border.
+        let max_radius = ((self.region.max_element() / 2) as f32).max(1.0);
         let mut ghosts = Vec::new();
         let mut radii = Vec::new();
         for flipped in [false, true] {
@@ -634,32 +710,37 @@ impl GhostSetup {
                 continue;
             }
             let (mut lo, mut hi) = (f32::MAX, 1.0f32);
-            for candidate in kind() {
-                for c in 0..3 {
-                    lo = lo.min(blur(candidate, c));
-                    hi = hi.max(blur(candidate, c));
-                }
+            for blur in kind().flat_map(|c| [0, 1, 2].map(|channel| c.blur(channel))) {
+                let blur = blur.clamp(1.0, max_radius);
+                lo = lo.min(blur);
+                hi = hi.max(blur);
             }
             // In steps of half an octave, so that the disks, which are slow to build, stay the same
             // through most frames of a zoom.
-            let lo = 2f32.powf((lo.log2() * 2.0).floor() * 0.5).max(1.0);
-            let hi = 2f32.powf((hi.log2() * 2.0).ceil() * 0.5).min(max_radius);
+            let lo = ops::exp2((ops::log2(lo) * 2.0).floor() * 0.5).max(1.0);
+            let hi = ops::exp2((ops::log2(hi) * 2.0).ceil() * 0.5).min(max_radius);
+            // Kept apart, since bins divide by the logarithm of their ratio.
             let hi = hi.max(lo * 1.01);
-            let first = radii.len() as f32;
-            let steps = ((hi / lo).ln() / BIN_STEP.ln()).ceil() as usize;
+            let range = ops::ln(hi / lo);
+            let steps = (range / ops::ln(BIN_STEP)).ceil() as usize;
             let count = (steps + 1).clamp(2, BIN_COUNT);
             let last = (count - 1) as f32;
-            radii.extend((0..count).map(|i| (lo * (hi / lo).powf(i as f32 / last), flipped)));
-            let bin_of =
-                |radius: f32| first + ((radius / lo).ln() / (hi / lo).ln() * last).clamp(0.0, last);
-            ghosts.extend(kind().map(|c| {
-                let value = |f: &dyn Fn(usize) -> f32| Vec4::new(f(0), f(1), f(2), 0.0);
-                GpuGhost {
-                    scale: value(&|i| c.scale[i]),
-                    bin: value(&|i| bin_of(blur(c, i))),
-                    gain: value(&|i| c.gain[i] * kept(c, i)),
-                    blurs: (radii.len() - count, count),
-                }
+            let first = radii.len();
+            radii.extend((0..count).map(|i| (lo * ops::powf(hi / lo, i as f32 / last), flipped)));
+
+            let bin = |blur: f32| {
+                let blur = blur.clamp(1.0, max_radius);
+                first as f32 + (ops::ln(blur / lo) / range * last).clamp(0.0, last)
+            };
+            // A ghost whose blur is cut to `max_radius` covers less of the image than it should.
+            // Its light is cut by the same share, so that it isn't brighter for it.
+            let kept = |blur: f32| (max_radius / blur.max(max_radius)).squared();
+            let channels = |f: &dyn Fn(usize) -> f32| Vec4::new(f(0), f(1), f(2), 0.0);
+            ghosts.extend(kind().map(|c| Ghost {
+                scale: channels(&|i| c.scale[i]),
+                bin: channels(&|i| bin(c.blur(i))),
+                gain: channels(&|i| c.gain[i] * kept(c.blur(i))),
+                blurs: (first, count),
             }));
         }
         Ghosts { ghosts, radii }
@@ -670,67 +751,115 @@ impl GhostSetup {
 mod tests {
     use super::*;
 
-    #[test]
-    fn double_gauss_focal_length() {
-        let layout = Layout::new(&LensDesign::double_gauss(), 587.56);
-        let z_sensor = layout.focus();
-        let (stop, sensor, _) = layout.trace(None, z_sensor);
-        let (a, f) = stop_to_sensor(stop, sensor);
-        // In focus: every ray from one direction lands at one point, whatever its stop height.
-        assert!(a.abs() < 1e-3, "{a}");
-        assert!((f - 50.0).abs() < 5.0, "focal length {f}");
+    /// The d line, which the designs' focal lengths are given at.
+    const D_LINE: f32 = 587.56;
+
+    /// Every preset camera lens, with its documented focal length and widest f-number.
+    fn cameras() -> [(LensDesign, f32, f32); 5] {
+        [
+            (LensDesign::double_gauss(), 50.0, 2.0),
+            (LensDesign::cooke_triplet(), 50.0, 5.0),
+            (LensDesign::tessar(), 50.0, 3.5),
+            (LensDesign::wide_angle_24mm(), 24.0, 2.8),
+            (LensDesign::telephoto_180mm(), 180.0, 2.8),
+        ]
+    }
+
+    /// How a ray's height at the stop and its angle map to its height at the focus. The second is
+    /// the focal length.
+    fn at_focus(design: &LensDesign) -> (f32, f32) {
+        let layout = Layout::new(design, D_LINE);
+        layout.trace(None).stop_to_sensor(layout.focus().unwrap())
     }
 
     #[test]
-    fn designs_focus_near_their_focal_lengths() {
-        for (design, focal_length) in [
-            (LensDesign::double_gauss(), 50.0),
-            (LensDesign::cooke_triplet(), 50.0),
-            (LensDesign::tessar(), 50.0),
-            (LensDesign::wide_angle_24mm(), 24.0),
-            (LensDesign::telephoto_180mm(), 180.0),
-        ] {
-            let layout = Layout::new(&design, 587.56);
-            let (stop, sensor, _) = layout.trace(None, layout.focus());
-            let (_, f) = stop_to_sensor(stop, sensor);
+    fn designs_focus_at_their_focal_lengths() {
+        for (design, focal_length, _) in cameras() {
+            let (a, f) = at_focus(&design);
+            // In focus: every ray from one direction lands at one point, whatever its stop height.
+            assert!(a.abs() < 1e-3, "{a}");
             assert!(
                 (f / focal_length - 1.0).abs() < 0.08,
                 "{f} for {focal_length}"
             );
         }
         // The eye's focal length in air terms is about 17 mm; its image lands in the vitreous.
-        let eye = Layout::new(&LensDesign::human_eye(), 587.56);
-        let (stop, sensor, _) = eye.trace(None, eye.focus());
-        let (_, f) = stop_to_sensor(stop, sensor);
+        let eye = LensDesign::human_eye();
+        let (_, f) = at_focus(&eye);
         assert!((15.0..18.5).contains(&f), "eye {f}");
-        // In focus about on the retina, 24 mm behind the cornea.
-        assert!(
-            (eye.focus() - 24.0).abs() < 1.0,
-            "retina at {}",
-            eye.focus()
-        );
+        // In focus about on the retina, at the end of the vitreous.
+        let focus = Layout::new(&eye, D_LINE).focus().unwrap();
+        let vitreous = eye.surfaces.last().unwrap().thickness;
+        assert!((focus - vitreous).abs() < 1.0, "retina at {focus}");
+    }
+
+    #[test]
+    fn stops_open_to_the_documented_f_numbers() {
+        for (design, _, f_number) in cameras() {
+            let (_, f) = at_focus(&design);
+            let stop_height = Layout::new(&design, D_LINE).trace(None).at_stop[0];
+            let pupil = design.surfaces[design.stop].diameter / stop_height.abs();
+            let widest = f.abs() / pupil;
+            assert!(
+                (widest / f_number - 1.0).abs() < 0.05,
+                "f/{widest} for f/{f_number}"
+            );
+        }
+    }
+
+    fn ghosts_of(lens: LensDesign, f_number: f32) -> Ghosts {
+        GhostSetup {
+            lens,
+            f_number,
+            vertical_fov: 40f32.to_radians(),
+            region: UVec2::new(512, 288),
+            turn_shows: true,
+        }
+        .ghosts()
     }
 
     #[test]
     fn every_design_has_ghosts() {
-        for design in [
-            LensDesign::double_gauss(),
-            LensDesign::cooke_triplet(),
-            LensDesign::tessar(),
-            LensDesign::wide_angle_24mm(),
-            LensDesign::telephoto_180mm(),
-            LensDesign::human_eye(),
-        ] {
-            let ghosts = GhostSetup {
-                lens: design,
-                f_number: 4.0,
-                vertical_fov: 40f32.to_radians(),
-                region: UVec2::new(512, 288),
-                turn_shows: true,
-            }
-            .ghosts();
-            assert!(!ghosts.ghosts.is_empty());
+        let eye = LensDesign::human_eye();
+        for design in cameras()
+            .map(|(design, ..)| design)
+            .into_iter()
+            .chain([eye])
+        {
+            assert!(!ghosts_of(design, 4.0).ghosts.is_empty());
         }
+    }
+
+    fn assert_no_ghosts(lens: LensDesign, f_number: f32) {
+        let Ghosts { ghosts, radii } = ghosts_of(lens, f_number);
+        assert!(ghosts.is_empty() && radii.is_empty());
+    }
+
+    #[test]
+    fn an_infinite_f_number_has_no_ghosts() {
+        assert_no_ghosts(LensDesign::default(), f32::INFINITY);
+    }
+
+    #[test]
+    fn a_shut_stop_has_no_ghosts() {
+        let mut lens = LensDesign::default();
+        lens.surfaces[lens.stop].diameter = 0.0;
+        assert_no_ghosts(lens, 8.0);
+    }
+
+    #[test]
+    fn flat_plates_have_no_ghosts() {
+        let lens = LensDesign {
+            surfaces: vec![
+                LensSurface::new(0.0, 5.0, 1.517, 64.2, 25.0),
+                LensSurface::air(0.0, 5.0, 25.0),
+                LensSurface::stop(5.0, 12.0),
+            ],
+            stop: 2,
+            coating: Coating::None,
+        };
+        assert_eq!(Layout::new(&lens, D_LINE).focus(), None);
+        assert_no_ghosts(lens, 8.0);
     }
 
     fn default_ghosts(fov: f32, region: UVec2) -> Ghosts {
@@ -750,7 +879,7 @@ mod tests {
     fn ghosts_show_the_aperture_both_ways_round() {
         let ghosts = default_ghosts(40.0, UVec2::new(480, 270));
         assert!(ghosts.radii.len() < 2 * BIN_COUNT);
-        let flipped = |g: &&GpuGhost| ghosts.radii[g.blurs.0].1;
+        let flipped = |g: &&Ghost| ghosts.radii[g.blurs.0].1;
         assert_eq!(ghosts.ghosts.iter().filter(flipped).count(), 10);
         assert_eq!(ghosts.ghosts.len(), 20);
     }
@@ -777,47 +906,10 @@ mod tests {
         assert!(at(550.0) < 0.01);
         assert!(at(550.0) < at(450.0) && at(550.0) < at(650.0));
         // Uncoated glass reflects about 6%.
-        assert!(((1.0f32 - 1.67) / 2.67).powi(2) > 0.05);
-    }
-}
-
-#[cfg(test)]
-mod print {
-    use super::*;
-
-    /// `cargo test --release print_ghosts -- --nocapture --ignored`
-    #[test]
-    #[ignore]
-    fn print_ghosts() {
-        for (name, lens) in [
-            ("dg", LensDesign::double_gauss()),
-            ("triplet", LensDesign::cooke_triplet()),
-            ("tessar", LensDesign::tessar()),
-            ("wide", LensDesign::wide_angle_24mm()),
-            ("tele", LensDesign::telephoto_180mm()),
-        ] {
-            let setup = GhostSetup {
-                lens,
-                f_number: 8.0,
-                vertical_fov: 40f32.to_radians(),
-                region: UVec2::new(1024, 576),
-                turn_shows: false,
-            };
-            let ghosts = setup.ghosts();
-            let lo = ghosts.radii.first().map_or(0.0, |r| r.0);
-            let hi = ghosts.radii.last().map_or(0.0, |r| r.0);
-            let mut total = 0.0;
-            println!("== {name}: blur radii {lo:.1}..{hi:.1}");
-            for g in &ghosts.ghosts {
-                let blur = lo * (hi / lo).powf(g.bin.y / 5.0);
-                let energy = g.gain.y * g.scale.y * g.scale.y;
-                total += energy;
-                println!(
-                    "  scale {:7.3} blur {:6.1} gain {:9.2e} energy {:9.2e}",
-                    g.scale.y, blur, g.gain.y, energy
-                );
-            }
-            println!("  total energy {total:.2e}");
-        }
+        let bare = reflectance(1.0, 1.67, 550.0, Coating::None);
+        assert!((0.055..0.07).contains(&bare), "{bare}");
+        // A coating only goes on surfaces that face air.
+        let cemented = |coating| reflectance(1.5, 1.7, 550.0, coating);
+        assert_eq!(cemented(Coating::MGF2), cemented(Coating::None));
     }
 }

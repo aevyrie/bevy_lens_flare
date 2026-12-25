@@ -94,8 +94,8 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{ou
 <aside>
  <div id="bar">
   <div id="time"><h2>Frame time</h2><div class="stat"><span id="ms">–</span> ms</div></div>
-  <div id="effect"><h2>Effect</h2><div class="seg" id="mode" role="group" aria-label="Effect">
-    <button data-mode="0" aria-pressed="true">Lens flare</button><button data-mode="1" aria-pressed="false">Bevy bloom</button><button data-mode="3" aria-pressed="false">Bloom by FFT</button><button data-mode="2" aria-pressed="false">None</button>
+  <div id="effect"><h2>Effect</h2><div class="seg" id="effects" role="group" aria-label="Effect">
+    <button data-effect="LensFlare" aria-pressed="true">Lens flare</button><button data-effect="BevyBloom" aria-pressed="false">Bevy bloom</button><button data-effect="BloomByFft" aria-pressed="false">Bloom by FFT</button><button data-effect="Off" aria-pressed="false">None</button>
   </div></div>
   <button id="toggle" type="button" aria-expanded="false" aria-controls="panel">Settings</button>
  </div>
@@ -112,7 +112,7 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{ou
     <label><span>Dust <output id="dust-out"></output></span><input id="dust" type="range" min="0" max="1" step="0.05" value="0"></label>
     <label><span>f-number <output id="fnum-out"></output></span><input id="fnum" type="range" min="1.4" max="22" step="0.1" value="8"></label>
     <label><span>FFT grid</span><select id="res"><option>512</option><option selected>1024</option><option value="2048">2048 (high end)</option></select></label>
-    <label><span>Fireflies</span><select id="fireflies"><option value="0" selected>Off</option><option value="1">Clamp</option><option value="2">Bloom</option></select></label>
+    <label><span>Fireflies</span><select id="fireflies"><option selected>Off</option><option>Clamp</option><option>Bloom</option></select></label>
   </div>
   <p class="hint">Click the view, then drag to look. WASD to fly, Q E down and up, Shift faster, scroll for speed. Needs WebGPU.</p>
  </div>
@@ -128,24 +128,24 @@ const how=touch=>orbits[current]?`Drag to circle ${orbits[current]}, ${touch?'pi
 if(how(false))document.querySelector('.hint').textContent=how(false)+' Needs WebGPU.';
 document.getElementById('scenes').innerHTML=scenes.map(([id,name])=>`<a class="scene" href="?scene=${id}"${id===current?' aria-current="page"':''}>${name}</a>`).join(' ');
 // Each preset is a whole camera: a lens design and the aperture it comes with.
-// blades: fewer than 3 is round, 100 the human pupil, 101 a reflecting telescope's mirrors.
-// lens: 0 double-Gauss, 1 Cooke triplet, 2 Tessar, 3 24 mm wide angle, 4 180 mm telephoto, 5 eye.
+// lens and aperture are names in the engine's LensPreset and AperturePreset. Without an aperture, it
+// is an iris with this many blades.
 const presets=[
-  {name:'50 mm double-Gauss, 6 blades',lens:0,blades:6,f:8,halo:0.44},
-  {name:'Cooke triplet, 10 blades',lens:1,blades:10,f:8,halo:0.44},
-  {name:'Tessar, 5 blades',lens:2,blades:5,f:8,halo:0.44},
-  {name:'24 mm wide angle, 7 blades',lens:3,blades:7,f:8,halo:0.44},
-  {name:'180 mm telephoto, 9 blades',lens:4,blades:9,f:8,halo:0.44},
-  {name:'Human eye',lens:5,blades:100,f:4,halo:0.83,dust:0.5},
+  {name:'50 mm double-Gauss, 6 blades',lens:'DoubleGauss',blades:6,f:8,halo:0.44},
+  {name:'Cooke triplet, 10 blades',lens:'CookeTriplet',blades:10,f:8,halo:0.44},
+  {name:'Tessar, 5 blades',lens:'Tessar',blades:5,f:8,halo:0.44},
+  {name:'24 mm wide angle, 7 blades',lens:'WideAngle',blades:7,f:8,halo:0.44},
+  {name:'180 mm telephoto, 9 blades',lens:'Telephoto',blades:9,f:8,halo:0.44},
+  {name:'Human eye',lens:'HumanEye',aperture:'HumanPupil',f:4,halo:0.83,dust:0.5},
   // Mirrors make no ghosts, so this one starts with none.
-  {name:'Reflecting telescope',lens:4,blades:101,f:8,halo:0.44,ghosts:0},
+  {name:'Reflecting telescope',lens:'Telephoto',aperture:'Reflector',f:8,halo:0.44,ghosts:0},
 ];
 const camera=document.getElementById('camera');
 camera.innerHTML=presets.map((p,i)=>`<option value="${i}">${p.name}</option>`).join('');
 const $=id=>document.getElementById(id);
 $('toggle').onclick=()=>$('toggle').setAttribute('aria-expanded',$('panel').classList.toggle('open'));
 document.querySelector('#scenes [aria-current]')?.scrollIntoView({inline:'center',block:'nearest'});
-let mode=0;
+let effect='LensFlare';
 const status=$('status'),bar=$('progress');
 const model={
   studio:{name:'the car',file:'assets/scenes/free_1975_porsche_911_930_turbo.glb'},
@@ -178,10 +178,27 @@ else{
     $('ghosts-out').value=(+$('ghosts').value).toFixed(1)+'×';
     $('dust-out').value=(+$('dust').value).toFixed(2);
     $('fnum-out').value='f/'+(+$('fnum').value).toFixed(1);
-    $('flare-only').hidden=mode!==0;
-    if(running)wasm.set_controls(mode,intensity,+$('halo').value/100,+$('ghosts').value,+presets[camera.value].blades,+$('fnum').value,+$('res').value,+presets[camera.value].lens,+$('dust').value,$('ssr').checked?1:0,+$('fireflies').value,$('taa').checked?1:0,$('metal').checked?1:0);
+    $('flare-only').hidden=effect!=='LensFlare';
+    if(!running)return;
+    const preset=presets[camera.value],controls=new wasm.Controls();
+    controls.effect=wasm.EffectChoice[effect];
+    controls.intensity=intensity;
+    controls.halo=+$('halo').value/100;
+    controls.ghost_intensity=+$('ghosts').value;
+    controls.lens=wasm.LensPreset[preset.lens];
+    if(preset.aperture)controls.aperture=wasm.AperturePreset[preset.aperture];
+    else controls.blades=preset.blades;
+    controls.f_number=+$('fnum').value;
+    controls.resolution=+$('res').value;
+    controls.dust=+$('dust').value;
+    controls.fireflies=wasm.FirefliesChoice[$('fireflies').value];
+    controls.taa=$('taa').checked;
+    controls.reflections=$('ssr').checked;
+    controls.metallic=$('metal').checked;
+    // The engine takes `controls` over and frees it.
+    wasm.set_controls(controls);
   };
-  for(const b of document.querySelectorAll('#mode button'))b.onclick=()=>{mode=+b.dataset.mode;for(const o of document.querySelectorAll('#mode button'))o.setAttribute('aria-pressed',o===b);send();};
+  for(const b of document.querySelectorAll('#effects button'))b.onclick=()=>{effect=b.dataset.effect;for(const o of document.querySelectorAll('#effects button'))o.setAttribute('aria-pressed',o===b);send();};
   for(const id of ['intensity','halo','ghosts','dust','fnum'])$(id).oninput=send;
   $('res').onchange=send;
   $('ssr').onchange=send;

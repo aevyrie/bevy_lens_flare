@@ -13,6 +13,9 @@ flare's, so comparing the lowest favours it.
 Bevy's Bloom is timed in the same program, with the same timestamps around its passes as the lens
 flare (see `src/timing.rs`).
 
+Needs Python 3 and the Rust toolchain. Each result records the date, commit and number of runs it
+comes from; the file's own are those of the last run of every setting.
+
 Writes `report/bench/<machine>.json` and regenerates `report/bench.js`, which the report reads.
 Results from other machines can be added by running this there and committing their file.
 
@@ -119,7 +122,11 @@ def main():
         )
     settings = SETTINGS
     if args.only:
-        settings = [s for s in SETTINGS if s[0] in args.only.split(",")]
+        only = args.only.split(",")
+        unknown = set(only) - {s[0] for s in SETTINGS}
+        if unknown:
+            parser.error(f"--only: unknown settings {', '.join(sorted(unknown))}")
+        settings = [s for s in SETTINGS if s[0] in only]
     results = []
     adapter = None
     # Each setting's runs are spread over passes, so slow periods on the machine hit them alike.
@@ -130,6 +137,11 @@ def main():
                 medians, adapter = run(env, size)
                 times.setdefault((id, size), []).extend(medians)
                 print(f"pass {k + 1}/{args.runs} {size} {label} ({detail}): {min(medians):.2f} ms", flush=True)
+    commit = subprocess.run(
+        ["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True
+    ).stdout.strip()
+    # How these results were made: each result carries it, as `--only` mixes them with older ones.
+    made = {"date": datetime.date.today().isoformat(), "commit": commit, "runs": args.runs}
     for id, label, detail, env in settings:
         results.append(
             {
@@ -140,35 +152,35 @@ def main():
                 "median_of_medians": {
                     size: round(statistics.median(times[(id, size)]), 3) for size in SIZES
                 },
+                **made,
             }
         )
     gpu, backend = adapter
     name = args.name or gpu
-    commit = subprocess.run(
-        ["git", "rev-parse", "--short", "HEAD"], cwd=ROOT, capture_output=True, text=True
-    ).stdout.strip()
-    record = {
-        "machine": name,
-        "gpu": gpu,
-        "backend": backend,
-        "date": datetime.date.today().isoformat(),
-        "commit": commit,
-        "runs": args.runs,
-        "results": results,
-    }
     OUT.mkdir(parents=True, exist_ok=True)
     slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")
     path = OUT / f"{slug}.json"
+    record = {"machine": name, "gpu": gpu, "backend": backend, **made, "results": results}
     if args.only and path.exists():
-        # Keep the other settings' results, in the order of SETTINGS.
-        new = {r["id"]: r for r in results}
-        old = {r["id"]: r for r in json.loads(path.read_text())["results"]}
-        old.update(new)
-        order = [s[0] for s in SETTINGS]
-        record["results"] = sorted(old.values(), key=lambda r: order.index(r["id"]) if r["id"] in order else len(order))
-    (OUT / f"{slug}.json").write_text(json.dumps(record, indent=1) + "\n")
+        record = merge(json.loads(path.read_text()), results)
+    path.write_text(json.dumps(record, indent=1) + "\n")
     write_index()
     print(f"wrote report/bench/{slug}.json")
+
+
+def merge(record, results):
+    """Replaces the settings in `results` in a machine's file, and keeps the others.
+
+    The file's own `date`, `commit` and `runs` stay those of its last full run. Older files have
+    them only there, so the results they cover get a copy."""
+    full_run = {key: record[key] for key in ("date", "commit", "runs")}
+    merged = {r["id"]: {**r, **{k: v for k, v in full_run.items() if k not in r}} for r in record["results"]}
+    merged.update({r["id"]: r for r in results})
+    order = [s[0] for s in SETTINGS]
+    record["results"] = sorted(
+        merged.values(), key=lambda r: order.index(r["id"]) if r["id"] in order else len(order)
+    )
+    return record
 
 
 if __name__ == "__main__":

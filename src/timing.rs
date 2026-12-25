@@ -1,55 +1,50 @@
-//! GPU timing of the lens flare, for measuring: with the `timing` feature, every 120 frames two
-//! times are logged as percentiles.
+//! GPU timing of the lens flare, for measuring: with the `timing` feature, the time of the whole
+//! effect is logged every 120 frames, as percentiles. Bevy's Bloom is timed the same way, on cameras
+//! that have it, for comparing the two.
 //!
-//! - The compute pass (the downsample, transforms and blurs), from timestamps at its start and
-//!   end.
-//! - The whole effect, including the composite draw: from the end of a 1×1 marker render pass,
-//!   which reads the input image and so runs after the scene, to the end of the composite. This is
-//!   how Bevy's bloom was timed for comparison (end-of-pass stamps on render passes only), since
-//!   on Metal a compute pass's stamps and a render pass's do not share a timeline.
+//! Each of the effect's two parts runs between a pair of marker passes: one-texel render passes,
+//! each of which reads the image that the work before it wrote, and so runs after it. The time is
+//! from the end of the first marker to the end of the second. TAA, motion blur and depth of field run
+//! between the two parts, and are left out.
 //!
-//! The flare is made before TAA and added after motion blur and depth of field. Two more markers
-//! measure the gap between, and it is left out.
-//!
-//! Pass-level timestamps are used because Metal has none inside encoders.
+//! Bevy's `RenderDiagnosticsPlugin` measures a span with timestamps inside an encoder, which Metal
+//! and WebGPU don't have, so there it gives only CPU times. The stamps here are all at the ends of
+//! render passes because on Metal a compute pass's stamps and a render pass's don't share a timeline.
 //!
 //! Needs the device feature `TIMESTAMP_QUERY`; without it, nothing is measured.
 
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicU8, Ordering},
+};
+
 use bevy::{
-    app::App,
-    core_pipeline::schedule::{Core3d, Core3dSystems},
-    ecs::{query::With, resource::Resource, schedule::IntoScheduleConfigs, system::Res},
+    app::SubApp,
+    core_pipeline::{
+        schedule::{Core3d, Core3dSystems},
+        tonemapping::tonemapping,
+    },
+    ecs::{
+        query::With,
+        resource::Resource,
+        schedule::{IntoScheduleConfigs, ScheduleConfigs},
+        system::{Commands, Res, ScheduleSystem},
+    },
     log::info,
-    post_process::bloom::Bloom,
+    post_process::bloom::{Bloom, bloom},
     render::{
-        Render, RenderApp, RenderStartup, RenderSystems,
+        Render, RenderStartup, RenderSystems,
         render_resource::{
             Buffer, BufferDescriptor, BufferUsages, CommandEncoder, MapMode, WgpuFeatures,
         },
         renderer::{RenderContext, RenderDevice, RenderQueue, ViewQuery},
         view::ViewTarget,
     },
+    utils::default,
 };
-/// How many times the transforms run per frame: `LF_REPEAT`, or 1. The compute pass's logged
-/// time is divided by it.
-pub(crate) fn repeat() -> u32 {
-    static REPEAT: std::sync::OnceLock<u32> = std::sync::OnceLock::new();
-    *REPEAT.get_or_init(|| {
-        std::env::var("LF_REPEAT")
-            .ok()
-            .and_then(|v| v.parse().ok())
-            .unwrap_or(1)
-            .max(1)
-    })
-}
+use wgpu::{QuerySet, QuerySetDescriptor, QueryType, RenderPassTimestampWrites};
 
-use std::sync::{
-    Arc, Mutex,
-    atomic::{AtomicU8, Ordering},
-};
-use wgpu::{
-    ComputePassTimestampWrites, QuerySet, QuerySetDescriptor, QueryType, RenderPassTimestampWrites,
-};
+use crate::render::{ExtractedLensFlare, ViewTextures};
 
 /// The marker pass: one texel that reads the input image.
 const MARKER: &str = r#"
@@ -62,15 +57,28 @@ const MARKER: &str = r#"
     return textureLoad(input, vec2<i32>(0, 0), 0);
 }
 "#;
-const RING: usize = 8;
+/// How many measurements can be under way at once.
+const SLOTS: usize = 8;
 /// Query resolves must start at multiples of 256 bytes.
 const STRIDE: u64 = 256;
-/// Timestamps per frame: the marker's end, the compute pass's start and end, the composite's end,
-/// and the start and end of the gap that other effects run in.
-const STAMPS: u32 = 6;
+/// Timestamps per measurement: the start and end of the effect's first part, then of its second.
+const STAMPS: u32 = 4;
+/// Frames to wait before resolving a slot. A marker's pass can be submitted in a later command
+/// buffer than the one the resolve is encoded into, and resolving in the same frame would read its
+/// stamp before it is written.
+const RESOLVE_AGE: usize = 2;
+/// Measurements per logged line.
+const SAMPLES: usize = 120;
+
+/// What is timed.
+#[derive(Clone, Copy, PartialEq, Debug)]
+enum Effect {
+    LensFlare,
+    Bloom,
+}
 
 #[derive(Clone, Copy, PartialEq)]
-enum Slot {
+enum SlotState {
     Free,
     /// Timestamps encoded in the given frame, not yet resolved.
     Stamped(usize),
@@ -79,32 +87,27 @@ enum Slot {
     Mapping,
 }
 
-/// Frames to wait before resolving a slot. The composite's pass can be submitted in a later
-/// command buffer than the one the compute pass and resolve are encoded into, so resolving in
-/// the same frame reads its stamp before it is written.
-const RESOLVE_AGE: usize = 2;
+struct Slot {
+    state: SlotState,
+    effect: Effect,
+    readback: Buffer,
+    /// Set by the readback's callback: 1 when mapped, 2 if it failed.
+    mapped: Arc<AtomicU8>,
+}
 
 struct State {
-    slots: [Slot; RING],
-    mapped: [Arc<AtomicU8>; RING],
+    slots: Vec<Slot>,
     frame: usize,
-    /// Per frame: the compute pass's time, and the time to the composite's end, in ms.
-    samples: Vec<(f64, f64)>,
-    /// Timing Bevy's bloom instead (see [`bloom_start`]): the slot claimed this frame. Bloom has
-    /// no compute pass, so only the whole time is kept.
-    bloom_slot: Option<u32>,
-    bloom: bool,
-    /// The slot of a flare made and not yet added to the image.
-    split_slot: Option<u32>,
-    /// Which slots have a gap to leave out.
-    split: [bool; RING],
+    /// The measurement under way in the view being rendered.
+    current: Option<u32>,
+    /// Times in ms, for each [`Effect`].
+    samples: [Vec<f64>; 2],
 }
 
 #[derive(Resource)]
-pub struct Timing {
+struct Timing {
     queries: QuerySet,
     resolve: Buffer,
-    readback: Vec<Buffer>,
     period_ns: f32,
     device: wgpu::Device,
     marker: wgpu::RenderPipeline,
@@ -112,67 +115,76 @@ pub struct Timing {
     state: Mutex<State>,
 }
 
-pub(crate) fn install(app: &mut App) {
-    let Some(render_app) = app.get_sub_app_mut(RenderApp) else {
-        return;
-    };
+type Systems = ScheduleConfigs<ScheduleSystem>;
+
+/// Times the flare's two passes, and Bevy's Bloom. Returns the passes with their markers around
+/// them.
+pub(crate) fn install(render_app: &mut SubApp, make: Systems, add: Systems) -> (Systems, Systems) {
     render_app
         .add_systems(RenderStartup, init)
         .add_systems(Render, read_back.in_set(RenderSystems::Cleanup))
-        // Bevy's bloom, timed the same way as the lens flare, for comparing them: from a marker
-        // pass that reads the image bloom reads, to a one-texel pass after bloom's last.
         .add_systems(
             Core3d,
             (
-                bloom_start
-                    .before(bevy::post_process::bloom::bloom)
-                    .in_set(Core3dSystems::PostProcess),
-                bloom_end
-                    .after(bevy::post_process::bloom::bloom)
-                    .before(bevy::core_pipeline::tonemapping::tonemapping)
-                    .in_set(Core3dSystems::PostProcess),
-            ),
+                bloom_start.before(bloom),
+                bloom_end.after(bloom).before(tonemapping),
+            )
+                .in_set(Core3dSystems::PostProcess),
         );
+    (
+        (make_start, make, make_end).chain(),
+        (add_start, add, add_end).chain(),
+    )
 }
 
-/// Stamps the start of Bevy's bloom, on cameras that have it.
-fn bloom_start(
-    view: ViewQuery<&ViewTarget, With<Bloom>>,
-    timing: Option<Res<Timing>>,
-    mut ctx: RenderContext,
-) {
-    let Some(timing) = timing else { return };
-    let view_target = view.into_inner();
-    let Some(slot) = timing.claim() else { return };
-    timing.state.lock().unwrap().bloom_slot = Some(slot);
-    timing.marker(ctx.command_encoder(), view_target.main_texture_view(), slot);
+type FlareView<'w, 's> =
+    ViewQuery<'w, 's, (&'static ViewTarget, &'static ViewTextures), With<ExtractedLensFlare>>;
+
+fn make_start(view: FlareView, timing: Option<Res<Timing>>, mut ctx: RenderContext) {
+    if let Some(timing) = timing {
+        let (target, _) = view.into_inner();
+        timing.start(Effect::LensFlare, target, &mut ctx);
+    }
 }
 
-/// Stamps the end of Bevy's bloom: a one-texel pass that reads the image bloom wrote.
-fn bloom_end(
-    view: ViewQuery<&ViewTarget, With<Bloom>>,
-    timing: Option<Res<Timing>>,
-    mut ctx: RenderContext,
-) {
-    let Some(timing) = timing else { return };
-    let view_target = view.into_inner();
-    let Some(slot) = timing.state.lock().unwrap().bloom_slot.take() else {
-        return;
-    };
-    timing.state.lock().unwrap().bloom = true;
-    timing.stamp(
-        ctx.command_encoder(),
-        view_target.main_texture_view(),
-        slot * STAMPS + 3,
-    );
-    timing.resolve_old(ctx.command_encoder());
+fn make_end(view: FlareView, timing: Option<Res<Timing>>, mut ctx: RenderContext) {
+    if let Some(timing) = timing {
+        let (_, textures) = view.into_inner();
+        timing.mark(1, &textures.flare.default_view, &mut ctx);
+    }
 }
 
-fn init(
-    mut commands: bevy::ecs::system::Commands,
-    device: Res<RenderDevice>,
-    queue: Res<RenderQueue>,
-) {
+fn add_start(view: FlareView, timing: Option<Res<Timing>>, mut ctx: RenderContext) {
+    if let Some(timing) = timing {
+        let (target, _) = view.into_inner();
+        timing.mark(2, target.main_texture_view(), &mut ctx);
+    }
+}
+
+fn add_end(view: FlareView, timing: Option<Res<Timing>>, mut ctx: RenderContext) {
+    if let Some(timing) = timing {
+        let (target, _) = view.into_inner();
+        timing.mark(3, target.main_texture_view(), &mut ctx);
+        timing.finish(ctx.command_encoder());
+    }
+}
+
+type BloomView<'w, 's> = ViewQuery<'w, 's, &'static ViewTarget, With<Bloom>>;
+
+fn bloom_start(view: BloomView, timing: Option<Res<Timing>>, mut ctx: RenderContext) {
+    if let Some(timing) = timing {
+        timing.start(Effect::Bloom, view.into_inner(), &mut ctx);
+    }
+}
+
+fn bloom_end(view: BloomView, timing: Option<Res<Timing>>, mut ctx: RenderContext) {
+    if let Some(timing) = timing {
+        timing.mark(1, view.into_inner().main_texture_view(), &mut ctx);
+        timing.finish(ctx.command_encoder());
+    }
+}
+
+fn init(mut commands: Commands, device: Res<RenderDevice>, queue: Res<RenderQueue>) {
     if !device.features().contains(WgpuFeatures::TIMESTAMP_QUERY) {
         info!("lens flare timing: the device has no timestamp queries");
         return;
@@ -180,19 +192,11 @@ fn init(
     let queries = device.wgpu_device().create_query_set(&QuerySetDescriptor {
         label: Some("lens_flare_timing"),
         ty: QueryType::Timestamp,
-        count: RING as u32 * STAMPS,
+        count: SLOTS as u32 * STAMPS,
     });
-    let buffer = |label, usage| {
-        device.create_buffer(&BufferDescriptor {
-            label: Some(label),
-            size: STAMPS as u64 * 8,
-            usage,
-            mapped_at_creation: false,
-        })
-    };
     let resolve = device.create_buffer(&BufferDescriptor {
         label: Some("lens_flare_timing_resolve"),
-        size: RING as u64 * STRIDE,
+        size: SLOTS as u64 * STRIDE,
         usage: BufferUsages::QUERY_RESOLVE | BufferUsages::COPY_SRC,
         mapped_at_creation: false,
     });
@@ -244,89 +248,54 @@ fn init(
         marker_target,
         queries,
         resolve,
-        readback: (0..RING)
-            .map(|_| {
-                buffer(
-                    "lens_flare_timing_readback",
-                    BufferUsages::MAP_READ | BufferUsages::COPY_DST,
-                )
-            })
-            .collect(),
         period_ns: queue.get_timestamp_period(),
         state: Mutex::new(State {
-            slots: [Slot::Free; RING],
-            mapped: std::array::from_fn(|_| Arc::new(AtomicU8::new(0))),
+            slots: (0..SLOTS)
+                .map(|_| Slot {
+                    state: SlotState::Free,
+                    effect: Effect::LensFlare,
+                    readback: device.create_buffer(&BufferDescriptor {
+                        label: Some("lens_flare_timing_readback"),
+                        size: STAMPS as u64 * 8,
+                        usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                        mapped_at_creation: false,
+                    }),
+                    mapped: Arc::new(AtomicU8::new(0)),
+                })
+                .collect(),
             frame: 0,
-            samples: Vec::new(),
-            bloom_slot: None,
-            bloom: false,
-            split_slot: None,
-            split: [false; RING],
+            current: None,
+            samples: default(),
         }),
     });
 }
 
 impl Timing {
-    /// Claims this frame's slot, if its previous reading has been read back.
-    pub(crate) fn claim(&self) -> Option<u32> {
-        let mut state = self.state.lock().unwrap();
-        let slot = state.frame % RING;
-        state.frame += 1;
-        if state.slots[slot] != Slot::Free {
-            return None;
+    /// Starts a measurement, if a slot is free, and marks its first stamp after the image in
+    /// `target` is drawn.
+    fn start(&self, effect: Effect, target: &ViewTarget, ctx: &mut RenderContext) {
+        {
+            let mut state = self.state.lock().unwrap();
+            let frame = state.frame;
+            state.current = None;
+            for (i, slot) in state.slots.iter_mut().enumerate() {
+                if slot.state == SlotState::Free {
+                    slot.state = SlotState::Stamped(frame);
+                    slot.effect = effect;
+                    state.current = Some(i as u32);
+                    break;
+                }
+            }
         }
-        state.slots[slot] = Slot::Stamped(state.frame - 1);
-        state.split[slot] = false;
-        Some(slot as u32)
+        self.mark(0, target.main_texture_view(), ctx);
     }
 
-    /// Stamps the start of the gap. `input` is the flare's last output, so the stamp follows it.
-    pub(crate) fn pause(&self, encoder: &mut CommandEncoder, input: &wgpu::TextureView, slot: u32) {
-        self.stamp(encoder, input, slot * STAMPS + 4);
-        let mut state = self.state.lock().unwrap();
-        state.split_slot = Some(slot);
-        state.split[slot as usize] = true;
-    }
-
-    /// The slot of the flare made earlier this frame.
-    pub(crate) fn paused(&self) -> Option<u32> {
-        self.state.lock().unwrap().split_slot.take()
-    }
-
-    /// Stamps the end of the gap.
-    pub(crate) fn resume(
-        &self,
-        encoder: &mut CommandEncoder,
-        input: &wgpu::TextureView,
-        slot: u32,
-    ) {
-        self.stamp(encoder, input, slot * STAMPS + 5);
-    }
-
-    pub(crate) fn writes(&self, slot: u32) -> ComputePassTimestampWrites<'_> {
-        ComputePassTimestampWrites {
-            query_set: &self.queries,
-            beginning_of_pass_write_index: Some(slot * STAMPS + 1),
-            end_of_pass_write_index: Some(slot * STAMPS + 2),
+    /// Marks stamp `index` of the current measurement, once `input` is written.
+    fn mark(&self, index: u32, input: &wgpu::TextureView, ctx: &mut RenderContext) {
+        let current = self.state.lock().unwrap().current;
+        if let Some(slot) = current {
+            self.stamp(ctx.command_encoder(), input, slot * STAMPS + index);
         }
-    }
-
-    pub(crate) fn composite_writes(&self, slot: u32) -> RenderPassTimestampWrites<'_> {
-        RenderPassTimestampWrites {
-            query_set: &self.queries,
-            beginning_of_pass_write_index: None,
-            end_of_pass_write_index: Some(slot * STAMPS + 3),
-        }
-    }
-
-    /// Encodes the marker pass, which stamps the start of the whole effect.
-    pub(crate) fn marker(
-        &self,
-        encoder: &mut CommandEncoder,
-        input: &wgpu::TextureView,
-        slot: u32,
-    ) {
-        self.stamp(encoder, input, slot * STAMPS);
     }
 
     /// Encodes a one-texel pass that reads `input` and writes timestamp `index` at its end.
@@ -364,33 +333,28 @@ impl Timing {
         pass.draw(0..3, 0..1);
     }
 
-    /// Resolves the slots stamped at least [`RESOLVE_AGE`] frames ago.
-    pub(crate) fn resolve_old(&self, encoder: &mut CommandEncoder) {
+    /// Ends the current measurement, and resolves those stamped at least [`RESOLVE_AGE`] frames ago.
+    fn finish(&self, encoder: &mut CommandEncoder) {
         let mut state = self.state.lock().unwrap();
+        state.current = None;
         let frame = state.frame;
-        for slot in 0..RING {
-            if let Slot::Stamped(stamped) = state.slots[slot]
+        for (i, slot) in state.slots.iter_mut().enumerate() {
+            if let SlotState::Stamped(stamped) = slot.state
                 && stamped + RESOLVE_AGE <= frame
             {
-                self.resolve(encoder, slot as u32);
-                state.slots[slot] = Slot::Written;
+                let first = i as u32 * STAMPS;
+                let offset = i as u64 * STRIDE;
+                encoder.resolve_query_set(
+                    &self.queries,
+                    first..first + STAMPS,
+                    &self.resolve,
+                    offset,
+                );
+                let size = STAMPS as u64 * 8;
+                encoder.copy_buffer_to_buffer(&self.resolve, offset, &slot.readback, 0, size);
+                slot.state = SlotState::Written;
             }
         }
-    }
-
-    /// Copies the slot's timestamps to its readback buffer.
-    fn resolve(&self, encoder: &mut CommandEncoder, slot: u32) {
-        let offset = slot as u64 * STRIDE;
-        let stamps = slot * STAMPS..(slot + 1) * STAMPS;
-        encoder.resolve_query_set(&self.queries, stamps, &self.resolve, offset);
-        let size = STAMPS as u64 * 8;
-        encoder.copy_buffer_to_buffer(
-            &self.resolve,
-            offset,
-            &self.readback[slot as usize],
-            0,
-            size,
-        );
     }
 }
 
@@ -398,77 +362,68 @@ impl Timing {
 fn read_back(timing: Option<Res<Timing>>) {
     let Some(timing) = timing else { return };
     let mut state = timing.state.lock().unwrap();
-    for slot in 0..RING {
-        match state.slots[slot] {
-            Slot::Written => {
-                state.slots[slot] = Slot::Mapping;
-                let flag = state.mapped[slot].clone();
+    state.frame += 1;
+    let State { slots, samples, .. } = &mut *state;
+    for slot in slots {
+        match slot.state {
+            SlotState::Written => {
+                slot.state = SlotState::Mapping;
+                let flag = slot.mapped.clone();
                 flag.store(0, Ordering::Release);
-                timing.readback[slot]
+                slot.readback
                     .slice(..)
                     .map_async(MapMode::Read, move |result| {
                         flag.store(if result.is_ok() { 1 } else { 2 }, Ordering::Release);
                     });
             }
-            Slot::Mapping => match state.mapped[slot].load(Ordering::Acquire) {
-                0 => {}
-                1 => {
-                    let Ok(range) = timing.readback[slot].slice(..).get_mapped_range() else {
-                        timing.readback[slot].unmap();
-                        state.slots[slot] = Slot::Free;
-                        continue;
-                    };
+            SlotState::Mapping => {
+                let mapped = slot.mapped.load(Ordering::Acquire);
+                if mapped == 0 {
+                    continue;
+                }
+                if mapped == 1
+                    && let Ok(range) = slot.readback.slice(..).get_mapped_range()
+                {
                     let stamps: [u64; STAMPS as usize] =
                         bytemuck::pod_read_unaligned(&range[..STAMPS as usize * 8]);
-                    drop(range);
-                    timing.readback[slot].unmap();
-                    state.slots[slot] = Slot::Free;
-                    let ms = |start: usize, end: usize| {
-                        stamps[end].wrapping_sub(stamps[start]) as f64
-                            * timing.period_ns as f64
-                            * 1e-6
+                    let ms = |start: usize| {
+                        let ticks = stamps[start + 1].wrapping_sub(stamps[start]);
+                        ticks as f64 * timing.period_ns as f64 * 1e-6
                     };
-                    let gap = if state.split[slot] { ms(4, 5) } else { 0.0 };
-                    let total = ms(0, 3) - gap;
-                    let compute = if state.bloom {
-                        total
-                    } else {
-                        ms(1, 2) / repeat() as f64
+                    let time = match slot.effect {
+                        Effect::LensFlare => ms(0) + ms(2),
+                        // Bloom has one part.
+                        Effect::Bloom => ms(0),
                     };
-                    let valid = |ms: f64| ms > 0.0 && ms < 1000.0;
-                    if valid(compute) && valid(total) {
-                        state.samples.push((compute, total));
-                    }
-                    if state.samples.len() == 120 {
-                        for (name, pick) in [
-                            (
-                                "compute pass",
-                                (|s: &(f64, f64)| s.0) as fn(&(f64, f64)) -> f64,
-                            ),
-                            ("whole effect", |s| s.1),
-                        ] {
-                            let mut sorted: Vec<f64> = state.samples.iter().map(pick).collect();
-                            sorted.sort_by(f64::total_cmp);
-                            let pct = |p: usize| sorted[(sorted.len() - 1) * p / 100];
-                            info!(
-                                "lens flare timing, {name}: GPU ms over {} frames: min {:.3}, p10 {:.3}, median {:.3}, p90 {:.3}, max {:.3}",
-                                sorted.len(),
-                                pct(0),
-                                pct(10),
-                                pct(50),
-                                pct(90),
-                                pct(100)
-                            );
-                        }
-                        state.samples.clear();
+                    // A stamp that was never written makes the time nonsense.
+                    if time > 0.0 && time < 1000.0 {
+                        record(slot.effect, &mut samples[slot.effect as usize], time);
                     }
                 }
-                _ => {
-                    timing.readback[slot].unmap();
-                    state.slots[slot] = Slot::Free;
-                }
-            },
-            _ => {}
+                slot.readback.unmap();
+                slot.state = SlotState::Free;
+            }
+            SlotState::Free | SlotState::Stamped(_) => {}
         }
     }
+}
+
+/// Adds a time to `samples`, and logs them once there are enough. `tools/bench.py` reads the line.
+fn record(effect: Effect, samples: &mut Vec<f64>, ms: f64) {
+    samples.push(ms);
+    if samples.len() < SAMPLES {
+        return;
+    }
+    samples.sort_by(f64::total_cmp);
+    let percentile = |p: usize| samples[(samples.len() - 1) * p / 100];
+    info!(
+        "lens flare timing, whole effect: {effect:?}, GPU ms over {} frames: min {:.3}, p10 {:.3}, median {:.3}, p90 {:.3}, max {:.3}",
+        samples.len(),
+        percentile(0),
+        percentile(10),
+        percentile(50),
+        percentile(90),
+        percentile(100)
+    );
+    samples.clear();
 }

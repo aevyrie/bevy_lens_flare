@@ -2,6 +2,9 @@
 # Builds the WebGPU demo with the models it loads and uploads it to the `demo` release, which
 # the Pages workflow unpacks into the site's /demo/. The models are too large for the
 # repository; they are CC-BY 4.0, credited in the report.
+#
+# Needs what tools/build-web.sh needs, with both models, and gh, signed in with write access to the
+# repository. `SKIP_BUILD=1` publishes the site as built.
 set -e
 cd "$(dirname "$0")/.."
 [ -n "$SKIP_BUILD" ] || tools/build-web.sh

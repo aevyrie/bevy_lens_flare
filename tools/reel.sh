@@ -5,16 +5,17 @@
 # Usage: tools/reel.sh [grid]   (default 2048; 2048 needs a native GPU with 32 KiB of
 # workgroup memory)
 #
-# Needs the downloaded showroom models under assets/scenes (see the example's docs), and
-# tools/.venv (pillow, imageio-ffmpeg). Runs on macOS, whose Helvetica it uses for the captions. `LF_RUNNER` is put in front of each render, for a wrapper
-# that queues GPU work, such as `LF_RUNNER="gpu.sh env"`. `SKIP_BUILD=1` uses the example as built.
+# Needs the downloaded showroom model under assets/scenes (see the example's docs), and a Python
+# environment in tools/.venv with pillow and imageio-ffmpeg. Runs on macOS, whose Helvetica it uses
+# for the captions. `LF_RUNNER` is put in front of each render, for a wrapper that queues GPU work,
+# such as `LF_RUNNER="gpu.sh env"`. `SKIP_BUILD=1` uses the example as built.
 set -e
 cd "$(dirname "$0")/.."
 export BEVY_ASSET_ROOT=$PWD
 GRID=${1:-2048}
 WORK=out/reel
 rm -rf $WORK && mkdir -p $WORK
-[[ -n $SKIP_BUILD ]] || cargo build --release --example lens_flare_eval --features timing
+[[ -n $SKIP_BUILD ]] || cargo build --release --example lens_flare_eval
 
 COMMON=(LF_HEADLESS=1 LF_ANIMATE=1 LF_GHOSTS=1 LF_SIZE=1920x1080 LF_RES=$GRID)
 STUDIO=(LF_SCENE=studio LF_LAMP=0.14)

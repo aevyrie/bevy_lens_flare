@@ -20,41 +20,34 @@
 // 4. `fft_rows_inverse_glare`: transforms those rows back, scales them by `intensity`, the glare's
 //    share of the light, and adds the ghosts. The result is the flare, one image the size of the
 //    region.
-// 5. `composite` (fragment): the full resolution image keeps `1 - intensity` of its light and
+// 5. `composite.wesl`: the full resolution image keeps `1 - intensity` of its light and
 //    gets the flare added.
 //
 // The grids are stored column by column: element (x, y) is at `x * size + y`. The passes over
 // every column then read and write memory in order, and only the passes over the image region's
 // rows, a fraction of the grid, read across it.
 //
-// Each FFT is one workgroup per line, held in workgroup memory, transformed with radix-2
-// Cooley-Tukey butterflies after a bit-reversed load. The multiplies, the downsample and the
+// Each FFT is one workgroup per line, held in workgroup memory, transformed with Cooley-Tukey
+// butterflies after a bit-reversed load. The multiplies, the downsample and the
 // copies into textures are done in the FFT passes' loads and stores, so that the grid makes as
 // few trips through memory as possible.
 
-import bevy_core_pipeline::fullscreen_vertex_shader::FullscreenVertexOutput;
+import bevy_render::maths::PI;
 
-@if(FFT_2048) const N: u32 = 2048u;
-@if(FFT_2048) const LOG2_N: u32 = 11u;
-@if(FFT_1024) const N: u32 = 1024u;
-@if(FFT_1024) const LOG2_N: u32 = 10u;
-@if(!FFT_1024 && !FFT_2048 && !FFT_256) const N: u32 = 512u;
-@if(!FFT_1024 && !FFT_2048 && !FFT_256) const LOG2_N: u32 = 9u;
-@if(FFT_256) const N: u32 = 256u;
-@if(FFT_256) const LOG2_N: u32 = 8u;
+// The size of the grid.
+const N: u32 = constants::FFT_SIZE;
+const LOG2_N: u32 = firstTrailingBit(N);
 // The grid a ghost blur is transformed back at: wider blurs have less detail, and use smaller ones.
-@if(BLUR_EIGHTH) const H: u32 = N / 8u;
-@if(BLUR_EIGHTH) const LOG2_H: u32 = LOG2_N - 3u;
-@if(BLUR_QUARTER) const H: u32 = N / 4u;
-@if(BLUR_QUARTER) const LOG2_H: u32 = LOG2_N - 2u;
-@if(!BLUR_QUARTER && !BLUR_EIGHTH) const H: u32 = N / 2u;
-@if(!BLUR_QUARTER && !BLUR_EIGHTH) const LOG2_H: u32 = LOG2_N - 1u;
+const H: u32 = N / constants::BLUR_SHRINK;
+const LOG2_H: u32 = firstTrailingBit(H);
 const THREADS: u32 = 256u;
-const PI: f32 = 3.141592653589793;
-const MAX_GHOSTS: u32 = 32u;
-const MAX_BLURS: u32 = 12u;
+// The largest value a half float holds.
+const MAX_HALF: f32 = 65504.0;
+// The values of `Params::fireflies`: `Fireflies` in settings.rs.
+const FIREFLIES_CLAMP: u32 = 1u;
+const FIREFLIES_BLOOM: u32 = 2u;
 
-// Each member has a value per channel. Set by `GhostDraw` in lib.rs.
+// Each member has a value per channel. Set by `GhostDraw` in uniforms.rs.
 struct Ghost {
     // One over the ghost's position relative to the image centre, as a multiple of the source's.
     inverse_scale: vec4<f32>,
@@ -66,7 +59,7 @@ struct Ghost {
     gain: vec4<f32>,
 }
 
-// Where a blur is in its layer. Set by `BlurPlace` in lib.rs.
+// Where a blur is in its layer. Set by `BlurPlace` in uniforms.rs.
 struct Blur {
     // Takes a position in the grid's texels, from the image's centre, to texture coordinates.
     @align(16) offset: vec2<f32>,
@@ -81,17 +74,17 @@ struct Params {
     ghost_count: u32,
     // The fraction of light that goes into glare.
     intensity: f32,
-    // Fireflies: 0 off, 1 clamped to their neighbours (`clamp_fireflies`), 2 dimmed as Bevy
-    // bloom does (`bloom_compress`).
-    compress: u32,
-    // 1 when `shrink_columns` has already averaged each column down the cells' height: `source`
-    // is then the screen's width and the region's height, and `downsample` only averages rows.
-    rows_shrunk: u32,
+    // `FIREFLIES_CLAMP`: limited to their neighbours (`clamp_fireflies`). `FIREFLIES_BLOOM`: dimmed
+    // as Bevy's bloom does (`bloom_compress`). 0: left alone.
+    fireflies: u32,
+    // 1 when an earlier pass made the image that `downsample` reads: all of `source` is the image,
+    // and its fireflies are already treated.
+    source_is_prepared: u32,
     // The view's part of the screen texture, in pixels: its corner, then its size. Cameras in split
     // screen share the texture.
     view: vec4<u32>,
-    blurs: array<Blur, MAX_BLURS>,
-    ghosts: array<Ghost, MAX_GHOSTS>,
+    blurs: array<Blur, constants::MAX_BLURS>,
+    ghosts: array<Ghost, constants::MAX_GHOSTS>,
 }
 
 @group(0) @binding(0) var<uniform> params: Params;
@@ -99,41 +92,31 @@ struct Params {
 @group(0) @binding(2) var linear_sampler: sampler;
 
 // The grid the FFT passes transform in place.
-@if(COMPUTE)
 @group(0) @binding(3) var<storage, read_write> data: array<vec4<f32>>;
 // The image's spectrum, for the ghost blurs.
-@if(COMPUTE)
 @group(0) @binding(4) var<storage, read> spectrum: array<vec4<f32>>;
 // The glare kernel's spectrum: real, 21 bits per channel (see `glare_at`). It is the same at
 // opposite frequencies, so only columns 0 to N / 2 are stored.
-@if(COMPUTE)
 @group(0) @binding(5) var<storage, read> glare_kernel: array<vec2<u32>>;
 // For the blurs that share a grid size, `DISK` values each: an aperture disk's spectrum at the
 // blur grid's frequencies, complex, in half floats; how many rows past the image, above and below,
 // the blur reaches; and its layer.
-@if(COMPUTE)
 @group(0) @binding(6) var<storage, read> disk_kernel: array<u32>;
-@if(COMPUTE)
 @group(1) @binding(0) var output: texture_storage_2d<rgba16float, write>;
-@if(COMPUTE)
 @group(1) @binding(0) var blur_layers: texture_storage_2d_array<rgba16float, write>;
 
-@if(COMPUTE)
 var<workgroup> line: array<vec4<f32>, N>;
 
-@if(COMPUTE)
 fn complex_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
     return vec2(a.x * b.x - a.y * b.y, a.x * b.y + a.y * b.x);
 }
 
 // The bit-reversed position in `line` of element `i` of a line of `1 << log2` elements.
-@if(COMPUTE)
 fn slot(i: u32, log2: u32) -> u32 {
     return reverseBits(i) >> (32u - log2);
 }
 
 // Both complex numbers of `v` times `w`.
-@if(COMPUTE)
 fn times(w: vec2<f32>, v: vec4<f32>) -> vec4<f32> {
     return vec4(complex_mul(w, v.xy), complex_mul(w, v.zw));
 }
@@ -145,7 +128,6 @@ fn times(w: vec2<f32>, v: vec4<f32>) -> vec4<f32> {
 // Radix-2 stages are done two at a time, as one radix-4 stage: each thread loads four elements,
 // does both stages' butterflies on them in registers, and stores them back. That halves the trips
 // through workgroup memory and the barriers between them. An odd last stage is done alone.
-@if(COMPUTE)
 fn butterflies(sign: f32, thread: u32, len: u32) {
     workgroupBarrier();
     var half = 1u;
@@ -203,32 +185,33 @@ fn luminance(color: vec3<f32>) -> f32 {
 // A pixel read from the image, kept to what a half float holds. The transform would spread one NaN or
 // infinite pixel over the whole screen.
 fn finite(color: vec3<f32>) -> vec3<f32> {
-    return clamp(color, vec3(0.0), vec3(65504.0));
+    return clamp(color, vec3(0.0), vec3(MAX_HALF));
 }
 
-// A 32 x 32 block of pixels and a border of one around it, each as half floats: red and green,
-// then blue and luminance.
-@if(COMPUTE)
-var<workgroup> tile: array<vec2<u32>, 1156>;
+// The block of pixels each `clamp_fireflies` workgroup treats, and the block with a border of one
+// pixel around it.
+const TILE: u32 = 32u;
+const BORDERED: u32 = TILE + 2u;
+// That block's pixels as half floats: red and green, then blue and luminance.
+var<workgroup> tile: array<vec2<u32>, BORDERED * BORDERED>;
 
 // Writes the source at half size, each texel the average of two by two pixels after each pixel's
 // luminance is limited to that of the brightest of its eight neighbours. A lone bright pixel, a
 // firefly, drops to its surroundings' level. The pixels of a light more than a pixel across keep
 // theirs. Each workgroup reads its block of pixels, and their border, once.
-@if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn clamp_fireflies(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
     let corner_of_view = vec2<i32>(params.view.xy);
     let size = vec2<i32>(params.view.zw);
-    let origin = vec2<i32>(group.xy) * 32 - 1;
-    for (var i = thread; i < 1156u; i += 256u) {
-        let q = clamp(origin + vec2(i32(i % 34u), i32(i / 34u)), vec2(0), size - 1);
+    let origin = vec2<i32>(group.xy) * i32(TILE) - 1;
+    for (var i = thread; i < BORDERED * BORDERED; i += THREADS) {
+        let q = clamp(origin + vec2<i32>(vec2(i % BORDERED, i / BORDERED)), vec2(0), size - 1);
         let c = finite(textureLoad(source, corner_of_view + q, 0).rgb);
         tile[i] = vec2(pack2x16float(c.rg), pack2x16float(vec2(c.b, luminance(c))));
     }
     workgroupBarrier();
     // This thread's two by two pixels, in the tile.
-    let corner = vec2(i32(thread % 16u), i32(thread / 16u)) * 2 + 1;
+    let corner = vec2<i32>(vec2(thread % (TILE / 2u), thread / (TILE / 2u))) * 2 + 1;
     var sum = vec3(0.0);
     for (var j = 0; j < 2; j++) {
         for (var i = 0; i < 2; i++) {
@@ -237,11 +220,11 @@ fn clamp_fireflies(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invoc
             for (var y = -1; y <= 1; y++) {
                 for (var x = -1; x <= 1; x++) {
                     if x != 0 || y != 0 {
-                        brightest = max(brightest, unpack2x16float(tile[(p.y + y) * 34 + p.x + x].y).y);
+                        brightest = max(brightest, unpack2x16float(tile[(p.y + y) * i32(BORDERED) + p.x + x].y).y);
                     }
                 }
             }
-            let t = tile[p.y * 34 + p.x];
+            let t = tile[p.y * i32(BORDERED) + p.x];
             let ba = unpack2x16float(t.y);
             let color = vec3(unpack2x16float(t.x), ba.x);
             sum += color * min(1.0, brightest / max(ba.y, 1e-6));
@@ -253,28 +236,29 @@ fn clamp_fireflies(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invoc
     }
 }
 
+// How far from a whole number of pixels a cell can be and still count as whole. `shrunk_columns_size`
+// in textures.rs allows for it.
+const CELL_TOLERANCE: f32 = 0.05;
+
 // The width of a grid cell in pixels of an image `pixels` wide, along one axis.
 // The image region is an exact fraction of the screen, so a cell is a whole number of pixels
 // across (see `image_region`). Rounded to whole pixels when within a few percent: at sizes the
 // region doesn't divide exactly, such as 1366 x 768, the remainder would otherwise build up
 // across the screen and move the taps off the pixel corners. The last pixel or so of a row is
 // then left unread.
-@if(COMPUTE)
 fn cell_size(pixels: vec2<f32>) -> vec2<f32> {
     let exact = pixels / vec2<f32>(params.region);
-    return select(exact, round(exact), abs(exact - round(exact)) < vec2(0.05));
+    return select(exact, round(exact), abs(exact - round(exact)) < vec2(CELL_TOLERANCE));
 }
 
 // The part of `source` that holds the image, its corner then its size: the view's part of the
 // screen, or all of a texture an earlier pass made for this view.
-@if(COMPUTE)
 fn source_rect(screen: bool) -> vec4<f32> {
     return select(vec4(vec2(0.0), vec2<f32>(textureDimensions(source))), vec4<f32>(params.view), screen);
 }
 
 // Reads `source` at `p`, in pixels from the corner of `rect`. It never reads outside `rect`, where
 // another camera's image may be.
-@if(COMPUTE)
 fn read_source(p: vec2<f32>, rect: vec4<f32>) -> vec3<f32> {
     let inside = rect.xy + clamp(p, vec2(0.5), rect.zw - 0.5);
     let uv = inside / vec2<f32>(textureDimensions(source));
@@ -286,17 +270,17 @@ fn read_source(p: vec2<f32>, rect: vec4<f32>) -> vec3<f32> {
 // neighbouring pixels. `fft_rows_forward` then averages the result across each cell's width.
 // Taken in one step, each of its threads would read a whole cell one tap after another, 64 taps
 // at 4K with the 512 grid; in two, each reads 8.
-@if(COMPUTE)
 @compute @workgroup_size(64, 1, 1)
 fn shrink_columns(@builtin(global_invocation_id) id: vec3<u32>) {
     // With fireflies clamped, `source` is already the clamped image.
-    let rect = source_rect(params.compress != 1u);
+    let rect = source_rect(params.fireflies != FIREFLIES_CLAMP);
     let pixels = rect.zw;
     if f32(id.x) >= pixels.x || id.y >= params.region.y {
         return;
     }
     let cell = cell_size(pixels).y;
     let origin = f32(id.y) * cell;
+    // The 0.01 keeps rounding in `cell` from adding a tap.
     let taps = u32(ceil(cell * 0.5 - 0.01));
     var color = vec3(0.0);
     var total = 0.0;
@@ -304,7 +288,7 @@ fn shrink_columns(@builtin(global_invocation_id) id: vec3<u32>) {
         let start = 2.0 * f32(i);
         let width = min(2.0, cell - start);
         var tap = read_source(vec2(f32(id.x) + 0.5, origin + start + width * 0.5), rect);
-        if params.compress == 2u {
+        if params.fireflies == FIREFLIES_BLOOM {
             tap = bloom_compress(tap);
         }
         color += tap * width;
@@ -314,17 +298,17 @@ fn shrink_columns(@builtin(global_invocation_id) id: vec3<u32>) {
 }
 
 // The image averaged over grid texel `texel` of the image region, from bilinear taps. After
-// `shrink_columns`, `source` is a cell tall already, so this averages only across each row.
-@if(COMPUTE)
+// `shrink_columns`, `source` has one row per cell, so this averages only across each row.
 fn downsample(texel: vec2<u32>) -> vec4<f32> {
     // With fireflies clamped, `source` is already the clamped image.
-    let rect = source_rect(params.compress != 1u && params.rows_shrunk == 0u);
+    let rect = source_rect(params.fireflies != FIREFLIES_CLAMP && params.source_is_prepared == 0u);
     let pixels = rect.zw;
     // A bilinear tap where four pixels meet averages those four equally, so taps two pixels
     // apart weigh every pixel exactly once. With an odd number of pixels, the last tap along that
     // axis sits on a pixel's centre and reads that one pixel, weighted half as much.
     let cell = cell_size(pixels);
     let origin = vec2<f32>(texel) * cell;
+    // The 0.01 keeps rounding in `cell` from adding a tap.
     let taps = vec2<u32>(ceil(cell * 0.5 - 0.01));
     var color = vec3(0.0);
     var total = 0.0;
@@ -333,7 +317,7 @@ fn downsample(texel: vec2<u32>) -> vec4<f32> {
             let start = 2.0 * vec2(f32(i), f32(j));
             let width = min(vec2(2.0), cell - start);
             var tap = read_source(origin + start + width * 0.5, rect);
-            if params.compress == 2u && params.rows_shrunk == 0u {
+            if params.fireflies == FIREFLIES_BLOOM && params.source_is_prepared == 0u {
                 tap = bloom_compress(tap);
             }
             let weight = width.x * width.y;
@@ -344,7 +328,6 @@ fn downsample(texel: vec2<u32>) -> vec4<f32> {
     return vec4(color / total, 0.0);
 }
 
-@if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn fft_rows_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
     let y = group.x;
@@ -364,7 +347,6 @@ fn fft_rows_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invo
     }
 }
 
-@if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn fft_columns_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
     let x = group.x;
@@ -383,8 +365,7 @@ fn fft_columns_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
 
 // The glare kernel's spectrum, for columns up to N / 2. Each channel is from -1 to 1 in 21 bits:
 // red then blue's low 11 bits, green then blue's high 10. Half floats would take the same space,
-// but their rounding showed as mottling in the dark around bright lamps.
-@if(COMPUTE)
+// but they are too coarse: they mottle the dark around bright lamps.
 fn glare_at(x: u32, y: u32) -> vec3<f32> {
     let k = glare_kernel[x * N + y];
     let rgb = vec3(k.x & 0x1fffffu, k.y & 0x1fffffu, (k.x >> 21u) | ((k.y >> 21u) << 11u));
@@ -397,7 +378,6 @@ fn glare_at(x: u32, y: u32) -> vec3<f32> {
 // X' = conj(X(-k)):
 //   R(k) = (X + X') / 2,   G(k) = (X - X') / 2i
 //   R K_r + i G K_g = X (K_r + K_g) / 2 + X' (K_r - K_g) / 2
-@if(COMPUTE)
 fn times_glare(s: vec4<f32>, sm: vec4<f32>, k: vec3<f32>) -> vec4<f32> {
     let conj_sm = vec2(sm.x, -sm.y);
     let rg = s.xy * (k.r + k.g) * 0.5 + conj_sm * (k.r - k.g) * 0.5;
@@ -407,7 +387,6 @@ fn times_glare(s: vec4<f32>, sm: vec4<f32>, k: vec3<f32>) -> vec4<f32> {
 // Transforms column `x` and its opposite forward, multiplies each by the glare kernel, for which each
 // needs the other's spectrum, and transforms them back. In one pass, the spectrum is never stored,
 // which would add two fifths to the memory traffic that bounds the compute pass's speed.
-@if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn fft_columns_glare(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
     let x = group.x;
@@ -467,7 +446,6 @@ fn fft_columns_glare(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_inv
     }
 }
 
-@if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn fft_rows_inverse_glare(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
     let y = group.x;
@@ -484,13 +462,13 @@ fn fft_rows_inverse_glare(@builtin(workgroup_id) group: vec3<u32>, @builtin(loca
             let uv = (vec2(f32(x), f32(y)) + 0.5) / vec2<f32>(params.region);
             color += textureSampleLevel(source, linear_sampler, uv, 0.0).rgb;
         }
-        textureStore(output, vec2(x, y), vec4(color, 1.0));
+        // The history averages this, and an infinity would never leave it.
+        textureStore(output, vec2(x, y), vec4(min(color, vec3(MAX_HALF)), 1.0));
     }
 }
 
 // The full grid's index of the blur grid's frequency (x, y): the lowest H / 2 frequencies of
 // each sign, along each axis.
-@if(COMPUTE)
 fn full_frequency(x: u32, y: u32) -> u32 {
     let fx = select(x, x + N - H, x >= H / 2u);
     let fy = select(y, y + N - H, y >= H / 2u);
@@ -501,7 +479,6 @@ fn full_frequency(x: u32, y: u32) -> u32 {
 const DISK: u32 = H * H + 2u;
 
 // The image region's rows in the blur's grid.
-@if(COMPUTE)
 fn blur_rows() -> u32 {
     return (params.region.y * H + N - 1u) / N;
 }
@@ -511,7 +488,6 @@ fn blur_rows() -> u32 {
 // no separating. Scaling by (H / N)^2 makes the blur grid's inverse, scaled by 1 / H per axis,
 // match the full grid's. One dispatch does every blur of this size, each in its own part of
 // `data`: a dispatch waits for the one before it, and one blur is too little to fill the GPU.
-@if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn fft_columns_inverse_disk(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
     const SCALE: f32 = f32(H) / f32(N) * f32(H) / f32(N);
@@ -521,7 +497,7 @@ fn fft_columns_inverse_disk(@builtin(workgroup_id) group: vec3<u32>, @builtin(lo
     for (var y = thread; y < H; y += THREADS) {
         let k = unpack2x16float(disk_kernel[disk + x * H + y]) * SCALE;
         let s = spectrum[full_frequency(x, y)];
-        line[slot(y, LOG2_H)] = vec4(complex_mul(s.xy, k), complex_mul(s.zw, k));
+        line[slot(y, LOG2_H)] = times(k, s);
     }
     butterflies(1.0, thread, H);
     let margin = disk_kernel[disk + H * H];
@@ -534,7 +510,6 @@ fn fft_columns_inverse_disk(@builtin(workgroup_id) group: vec3<u32>, @builtin(lo
 
 // Stores the blurs with the image in the middle of their grid, so that reading around the image
 // never crosses the grid's edge. Only the rows a blur reaches are transformed.
-@if(COMPUTE)
 @compute @workgroup_size(256, 1, 1)
 fn fft_rows_inverse_blur(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
     let disk = group.y * DISK;
@@ -556,15 +531,10 @@ fn fft_rows_inverse_blur(@builtin(workgroup_id) group: vec3<u32>, @builtin(local
     }
 }
 
-@if(COMPOSITE)
-@group(0) @binding(3) var flare_texture: texture_2d<f32>;
-
 // The image blurred by each aperture disk, over the whole grid.
-@if(COMPUTE)
 @group(0) @binding(7) var blurs: texture_2d_array<f32>;
 
 // Reads blur `layer` at `p`, in the grid's texels from the image's centre.
-@if(COMPUTE)
 fn blur_sample(p: vec2<f32>, layer: u32) -> vec4<f32> {
     let extent = params.blurs[layer].extent;
     let uv = clamp(p, -extent, extent) * params.blurs[layer].scale + params.blurs[layer].offset;
@@ -573,7 +543,6 @@ fn blur_sample(p: vec2<f32>, layer: u32) -> vec4<f32> {
 
 // This runs for every ghost and channel at every pixel, so all that can be worked out beforehand
 // is, on the CPU.
-@if(COMPUTE)
 @compute @workgroup_size(8, 8, 1)
 fn ghosts(@builtin(global_invocation_id) id: vec3<u32>) {
     if any(id.xy >= params.region) {
@@ -595,51 +564,5 @@ fn ghosts(@builtin(global_invocation_id) id: vec3<u32>) {
             color[c] += ghost.gain[c] * mix(a, b, ghost.blend[c]);
         }
     }
-    textureStore(output, id.xy, vec4(color, 1.0));
-}
-
-// Reads `texture` at `uv` through a cubic B-spline instead of bilinearly. The glare comes from a
-// grid coarser than the screen, and stretched bilinearly a small light's glow takes the grid's
-// square shape; the B-spline is smooth across cells, and never overshoots. It takes four bilinear
-// reads, each placed to blend a 2x2 block of texels with two of the spline's weights per axis.
-@if(COMPOSITE)
-fn sample_cubic(texture: texture_2d<f32>, uv: vec2<f32>) -> vec4<f32> {
-    let size = vec2<f32>(textureDimensions(texture));
-    let p = uv * size - 0.5;
-    let base = floor(p);
-    let f = p - base;
-    // The cubic B-spline's weights for the four texels along each axis.
-    let f2 = f * f;
-    let f3 = f2 * f;
-    let w0 = (1.0 - 3.0 * f + 3.0 * f2 - f3) / 6.0;
-    let w1 = (4.0 - 6.0 * f2 + 3.0 * f3) / 6.0;
-    let w2 = (1.0 + 3.0 * f + 3.0 * f2 - 3.0 * f3) / 6.0;
-    let w3 = f3 / 6.0;
-    let g0 = w0 + w1;
-    let g1 = w2 + w3;
-    // Where to read between texels so the bilinear blend gives each pair's weights.
-    let h0 = (base - 0.5 + w1 / g0) / size;
-    let h1 = (base + 1.5 + w3 / g1) / size;
-    return g0.y * (g0.x * textureSampleLevel(texture, linear_sampler, vec2(h0.x, h0.y), 0.0)
-        + g1.x * textureSampleLevel(texture, linear_sampler, vec2(h1.x, h0.y), 0.0))
-        + g1.y * (g0.x * textureSampleLevel(texture, linear_sampler, vec2(h0.x, h1.y), 0.0)
-        + g1.x * textureSampleLevel(texture, linear_sampler, vec2(h1.x, h1.y), 0.0));
-}
-
-@if(COMPOSITE)
-@fragment
-fn composite(in: FullscreenVertexOutput) -> @location(0) vec4<f32> {
-    let original = textureLoad(source, vec2<i32>(in.position.xy), 0);
-    // Outside the view, the screen may hold another camera's image: it is passed on as it is.
-    let uv = (in.position.xy - vec2<f32>(params.view.xy)) / vec2<f32>(params.view.zw);
-    if any(uv < vec2(0.0)) || any(uv > vec2(1.0)) {
-        return original;
-    }
-    let flare = sample_cubic(flare_texture, uv).rgb;
-    // Bevy's TAA divides by 1 - the pixel's compressed brightness, which can round to 0 at the edge
-    // of a very bright light. The infinity it leaves turns black in tonemapping, so the image and
-    // the result stop at the brightest value a half float holds.
-    const BRIGHTEST = vec3(65504.0);
-    let scene = clamp(original.rgb, vec3(0.0), BRIGHTEST);
-    return vec4(min(scene * (1.0 - params.intensity) + flare, BRIGHTEST), original.a);
+    textureStore(output, id.xy, vec4(min(color, vec3(MAX_HALF)), 1.0));
 }

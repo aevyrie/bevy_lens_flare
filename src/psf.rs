@@ -10,15 +10,19 @@
 //! sum of rescaled copies (Ritschel et al. 2009, *Temporal Glare*). The weights are the CIE 1931
 //! colour matching functions converted to linear sRGB, so white light keeps its colour.
 
+use std::{
+    f32::consts::{PI, TAU},
+    sync::Arc,
+};
+
 use bevy::{
     asset::Handle,
+    color::Luminance,
     image::Image,
-    math::Vec2,
+    math::{FloatPow, Vec2, ops},
     reflect::{Reflect, std_traits::ReflectDefault},
 };
-use rustfft::{FftPlanner, num_complex::Complex32};
-use std::f32::consts::{PI, TAU};
-use std::sync::Arc;
+use rustfft::{Fft, FftPlanner, num_complex::Complex32};
 
 /// The wavelength the monochrome pattern is computed at, in nanometres.
 const REFERENCE_WAVELENGTH: f32 = 550.0;
@@ -30,11 +34,12 @@ const REFERENCE_WAVELENGTH: f32 = 550.0;
 /// [`obstructions`](Self::obstructions) are drawn over it: dust, struts, the lashes and lens
 /// fibres of an eye, or anything else built from [`Obstruction`]s.
 #[derive(Clone, Debug, PartialEq, Reflect)]
-#[reflect(Default, Clone)]
+#[reflect(Debug, Default, Clone, PartialEq)]
 pub struct Aperture {
     /// The number of iris blades. Fewer than 3 gives a round aperture.
     pub blades: u32,
-    /// Rotation of the iris, in radians.
+    /// Counter-clockwise rotation of the iris, in radians. At `0.0`, one of its corners points
+    /// right (`+x`).
     pub rotation: f32,
     /// How curved the blades are, from `0.0` (straight edges: a regular polygon) to `1.0` (a
     /// circle).
@@ -48,14 +53,15 @@ pub struct Aperture {
     /// painted iris or scanned dust. The image needs its pixels kept on the CPU (the default
     /// for loaded images). It shapes the glare; ghosts keep the outline.
     ///
-    /// The aperture fills at most a quarter of the FFT grid's width, about 128 pixels across
-    /// at the default resolution, so finer detail in the image is averaged away.
+    /// The aperture fills at most half of the FFT grid's width: 512 texels at the default
+    /// resolution and starburst size, and fewer for a larger starburst. Finer detail in the image
+    /// is averaged away.
     pub mask: Option<Handle<Image>>,
 }
 
 /// An aperture mask's transmission, read from its image on the CPU.
 #[derive(Debug, PartialEq)]
-pub struct MaskPixels {
+pub(crate) struct MaskPixels {
     width: usize,
     height: usize,
     transmission: Vec<f32>,
@@ -72,8 +78,9 @@ impl MaskPixels {
         for y in 0..height {
             for x in 0..width {
                 let color = image.get_color_at(x, y).ok()?.to_linear();
-                let luminance = 0.2126 * color.red + 0.7152 * color.green + 0.0722 * color.blue;
-                transmission.push((luminance * color.alpha).clamp(0.0, 1.0));
+                let value = color.luminance() * color.alpha;
+                // Float images can hold NaN, which is read as opaque.
+                transmission.push(if value > 0.0 { value.min(1.0) } else { 0.0 });
             }
         }
         Some(Self {
@@ -83,12 +90,12 @@ impl MaskPixels {
         })
     }
 
-    /// Bilinear transmission at aperture coordinates `(x, y)`, `+y` up, the image spanning
-    /// `-1..1` on both axes. Outside it, opaque.
-    fn sample(&self, x: f32, y: f32) -> f32 {
+    /// Bilinear transmission at `p` in aperture units, the image spanning `-1..1` on both axes.
+    /// Outside it, opaque.
+    fn sample(&self, p: Vec2) -> f32 {
         let (w, h) = (self.width as f32, self.height as f32);
-        let fx = (x + 1.0) * 0.5 * w - 0.5;
-        let fy = (1.0 - y) * 0.5 * h - 0.5;
+        let fx = (p.x + 1.0) * 0.5 * w - 0.5;
+        let fy = (1.0 - p.y) * 0.5 * h - 0.5;
         if fx < -0.5 || fy < -0.5 || fx > w - 0.5 || fy > h - 0.5 {
             return 0.0;
         }
@@ -107,21 +114,41 @@ impl MaskPixels {
 
 /// Something that blocks light inside an [`Aperture`], in aperture units (radius 1, `+y` up).
 #[derive(Clone, Copy, Debug, PartialEq, Reflect)]
+#[reflect(Debug, Clone, PartialEq)]
 pub enum Obstruction {
-    /// Specks of dust and fine scratches on the front element, from `0.0` (clean) to `1.0`.
-    /// They scatter a little light into fine streaks and a faint haze around sources.
-    Dust { amount: f32, seed: u32 },
-    /// An opaque straight strip from `start` to `end`, `width` wide: a strut, a wire, an
-    /// eyelash. Diffraction at its long edges spreads light into a streak across it.
-    Line { start: Vec2, end: Vec2, width: f32 },
+    /// Specks of dust and fine scratches on the front element. They scatter a little light into
+    /// fine streaks and a faint haze around sources.
+    Dust {
+        /// How much dust there is, from `0.0` (clean) to `1.0`.
+        amount: f32,
+        /// Picks where the specks and scratches are.
+        seed: u32,
+    },
+    /// An opaque straight strip with round ends: a strut, a wire, an eyelash. Diffraction at its
+    /// long edges spreads light into a streak across it.
+    Line {
+        /// Where the strip starts.
+        start: Vec2,
+        /// Where the strip ends.
+        end: Vec2,
+        /// How wide the strip is.
+        width: f32,
+    },
     /// An opaque disk, such as a telescope's secondary mirror.
-    Disk { center: Vec2, radius: f32 },
-    /// `count` thin opaque lines pointing outwards from radius `inner` to the edge, each
-    /// covering `coverage` of its share of the circle: a radial grating, which spreads light
+    Disk {
+        /// The disk's centre.
+        center: Vec2,
+        /// The disk's radius.
+        radius: f32,
+    },
+    /// Thin opaque lines pointing outwards to the edge: a radial grating, which spreads light
     /// into a coloured ring around a source, as the fibres of the eye's lens do.
     RadialLines {
+        /// How many lines there are, evenly spaced around the circle.
         count: u32,
+        /// The radius the lines start at.
         inner: f32,
+        /// The share of the circle the lines cover, from `0.0` to `1.0`.
         coverage: f32,
     },
 }
@@ -214,13 +241,20 @@ impl Aperture {
         }
     }
 
-    /// Sets the amount of dust, replacing any there is.
+    /// Sets the amount of dust, replacing any there is. The new dust keeps the seed of the first
+    /// it replaces.
     pub fn with_dust(mut self, amount: f32) -> Self {
+        let seed = self.obstructions.iter().find_map(|o| match o {
+            Obstruction::Dust { seed, .. } => Some(*seed),
+            _ => None,
+        });
         self.obstructions
             .retain(|o| !matches!(o, Obstruction::Dust { .. }));
         if amount > 0.0 {
-            self.obstructions
-                .push(Obstruction::Dust { amount, seed: 0 });
+            self.obstructions.push(Obstruction::Dust {
+                amount,
+                seed: seed.unwrap_or(0),
+            });
         }
         self
     }
@@ -240,8 +274,8 @@ impl Aperture {
         }
     }
 
-    /// The radius of the aperture's edge at polar angle `theta`, for an aperture of radius 1 at
-    /// its corners.
+    /// The radius of the aperture's edge at polar angle `theta`, counter-clockwise from `+x`, for
+    /// an aperture of radius 1 at its corners.
     fn edge_radius(&self, theta: f32) -> f32 {
         if self.blades < 3 {
             return 1.0;
@@ -250,14 +284,13 @@ impl Aperture {
         let sector = TAU / n;
         // Distance from the centre to a straight edge, at this angle within the edge's sector.
         let local = (theta - self.rotation).rem_euclid(sector) - sector * 0.5;
-        let polygon = (PI / n).cos() / local.cos();
+        let polygon = ops::cos(PI / n) / ops::cos(local);
         polygon + (1.0 - polygon) * self.roundness.clamp(0.0, 1.0)
     }
 
-    /// Whether the outline lets light through at `(x, y)`, ignoring obstructions.
-    fn transmits(&self, x: f32, y: f32) -> bool {
-        let r = (x * x + y * y).sqrt();
-        r <= self.edge_radius(y.atan2(x))
+    /// Whether the outline lets light through at `p`, ignoring obstructions.
+    fn transmits(&self, p: Vec2) -> bool {
+        p.length() <= self.edge_radius(ops::atan2(p.y, p.x))
     }
 }
 
@@ -276,62 +309,86 @@ impl Rng {
     }
 }
 
-/// Opaque specks and thin scratches on the front element, in aperture units (radius 1).
+/// An opaque speck of dust, in aperture units.
+struct Speck {
+    center: Vec2,
+    radius: f32,
+}
+
+/// A thin straight scratch, in aperture units.
+struct Scratch {
+    center: Vec2,
+    direction: Vec2,
+    half_length: f32,
+}
+
+/// The specks and scratches of an [`Obstruction::Dust`].
 struct Dust {
-    specks: Vec<(f32, f32, f32)>,
-    scratches: Vec<(f32, f32, f32, f32, f32)>,
+    specks: Vec<Speck>,
+    scratches: Vec<Scratch>,
 }
 
 impl Dust {
+    /// How many specks and scratches there are at an amount of 1.
+    const MOST_SPECKS: f32 = 160.0;
+    const MOST_SCRATCHES: f32 = 10.0;
+
     fn new(amount: f32, seed: u32) -> Self {
         let amount = amount.clamp(0.0, 1.0);
         let mut rng = Rng(0x5EED ^ ((seed as u64) << 32));
-        let speck_count = (amount * 160.0) as usize;
-        let scratch_count = (amount * 10.0) as usize;
-        let specks = (0..speck_count)
+        // Specks are spread evenly over the disk. The product of two random numbers makes most of
+        // them small: the radii are 0.4% to 2.4% of the aperture's.
+        let specks = (0..(amount * Self::MOST_SPECKS) as usize)
             .map(|_| {
-                let r = rng.next().sqrt();
-                let a = rng.next() * TAU;
-                (
-                    r * a.cos(),
-                    r * a.sin(),
-                    0.004 + 0.02 * rng.next() * rng.next(),
-                )
+                let distance = rng.next().sqrt();
+                let (sin, cos) = ops::sin_cos(-rng.next() * TAU);
+                Speck {
+                    center: Vec2::new(cos, sin) * distance,
+                    radius: 0.004 + 0.02 * rng.next() * rng.next(),
+                }
             })
             .collect();
-        let scratches = (0..scratch_count)
+        // Scratches lie anywhere, at any angle, and are 10% to 50% of the aperture's width long.
+        let scratches = (0..(amount * Self::MOST_SCRATCHES) as usize)
             .map(|_| {
-                let (x, y) = (rng.next() * 2.0 - 1.0, rng.next() * 2.0 - 1.0);
-                let a = rng.next() * PI;
-                let half_length = 0.1 + 0.4 * rng.next();
-                (x, y, a.cos(), a.sin(), half_length)
+                let center = Vec2::new(rng.next() * 2.0 - 1.0, 1.0 - rng.next() * 2.0);
+                let (sin, cos) = ops::sin_cos(-rng.next() * PI);
+                Scratch {
+                    center,
+                    direction: Vec2::new(cos, sin),
+                    half_length: 0.1 + 0.4 * rng.next(),
+                }
             })
             .collect();
         Self { specks, scratches }
     }
 
-    /// Whether `(x, y)` is blocked by dust. `width` is the scratch width.
-    fn blocks(&self, x: f32, y: f32, width: f32) -> bool {
+    fn blocks(&self, p: Vec2, scratch_half_width: f32) -> bool {
         self.specks
             .iter()
-            .any(|&(sx, sy, r)| (x - sx).powi(2) + (y - sy).powi(2) < r * r)
-            || self.scratches.iter().any(|&(sx, sy, dx, dy, half_length)| {
-                let (px, py) = (x - sx, y - sy);
-                let along = px * dx + py * dy;
-                let across = -px * dy + py * dx;
-                along.abs() < half_length && across.abs() < width
+            .any(|speck| p.distance_squared(speck.center) < speck.radius.squared())
+            || self.scratches.iter().any(|scratch| {
+                let offset = p - scratch.center;
+                offset.dot(scratch.direction).abs() < scratch.half_length
+                    && scratch.direction.perp_dot(offset).abs() < scratch_half_width
             })
     }
 }
 
 /// An aperture's obstructions, ready to test points against.
-struct Mask {
+struct Blockers {
     dust: Vec<Dust>,
+    scratch_half_width: f32,
+    /// Every obstruction but the dust.
     shapes: Vec<Obstruction>,
 }
 
-impl Mask {
-    fn new(aperture: &Aperture) -> Self {
+impl Blockers {
+    /// `texel` is the size of the pupil grid's texels in aperture units. Scratches are thinner
+    /// than most grids can show, so they are drawn at least a texel to each side of their centre,
+    /// which keeps them unbroken.
+    fn new(aperture: &Aperture, texel: f32) -> Self {
+        const SCRATCH_HALF_WIDTH: f32 = 0.0015;
         let mut dust = Vec::new();
         let mut shapes = Vec::new();
         for obstruction in &aperture.obstructions {
@@ -340,17 +397,16 @@ impl Mask {
                 other => shapes.push(other),
             }
         }
-        Self { dust, shapes }
+        Self {
+            dust,
+            scratch_half_width: SCRATCH_HALF_WIDTH + texel,
+            shapes,
+        }
     }
 
-    /// Whether `(x, y)` is blocked. `scratch_width` is the width of dust scratches.
-    fn blocks(&self, x: f32, y: f32, scratch_width: f32) -> bool {
-        if self.dust.iter().any(|d| d.blocks(x, y, scratch_width)) {
-            return true;
-        }
-        // Grid rows run down the image; obstructions are drawn with `+y` up.
-        let (y, p) = (-y, Vec2::new(x, -y));
-        self.shapes.iter().any(|shape| match *shape {
+    /// Whether `p` is blocked.
+    fn blocks(&self, p: Vec2) -> bool {
+        let in_shape = |shape: &Obstruction| match *shape {
             Obstruction::Line { start, end, width } => {
                 let along = end - start;
                 let t =
@@ -363,11 +419,17 @@ impl Mask {
                 inner,
                 coverage,
             } => {
-                p.length() > inner
-                    && (y.atan2(x) / TAU * count as f32).rem_euclid(1.0) < coverage.clamp(0.0, 1.0)
+                let turns = ops::atan2(p.y, p.x) / TAU;
+                count > 0
+                    && p.length() > inner
+                    && (turns * count as f32).rem_euclid(1.0) < coverage.clamp(0.0, 1.0)
             }
             Obstruction::Dust { .. } => false,
-        })
+        };
+        self.dust
+            .iter()
+            .any(|dust| dust.blocks(p, self.scratch_half_width))
+            || self.shapes.iter().any(in_shape)
     }
 }
 
@@ -386,23 +448,70 @@ impl Grid {
     }
 
     /// In-place 2D FFT: every row, then every column.
-    fn fft(&mut self, planner: &mut FftPlanner<f32>, inverse: bool) {
+    fn fft(&mut self, fft: &dyn Fft<f32>) {
         let n = self.size;
-        let fft = if inverse {
-            planner.plan_fft_inverse(n)
-        } else {
-            planner.plan_fft_forward(n)
-        };
-        fft.process(&mut self.data);
+        let mut scratch = vec![Complex32::default(); fft.get_inplace_scratch_len()];
+        fft.process_with_scratch(&mut self.data, &mut scratch);
         let mut column = vec![Complex32::default(); n];
         for x in 0..n {
             for y in 0..n {
                 column[y] = self.data[y * n + x];
             }
-            fft.process(&mut column);
+            fft.process_with_scratch(&mut column, &mut scratch);
             for y in 0..n {
                 self.data[y * n + x] = column[y];
             }
+        }
+    }
+}
+
+/// Draws an aperture of `radius` texels, centred on texel 0 of a wrapped `n` by `n` grid.
+/// `transmission` gives the light let through at a point in aperture units (radius 1, `+y` up).
+/// Each texel is its average over a grid of points.
+fn rasterize(n: usize, radius: f32, transmission: impl Fn(Vec2) -> f32) -> Grid {
+    /// Points along each side of a texel.
+    const SUBSAMPLES: usize = 4;
+    let offsets: [f32; SUBSAMPLES] =
+        std::array::from_fn(|i| (i as f32 + 0.5) / SUBSAMPLES as f32 - 0.5);
+    let reach = radius + 1.0;
+    let mut grid = Grid::new(n);
+    for y in 0..n {
+        let py = wrapped(y, n);
+        if py.abs() > reach {
+            continue;
+        }
+        for x in 0..n {
+            let px = wrapped(x, n);
+            if px.abs() > reach {
+                continue;
+            }
+            let mut sum = 0.0;
+            for dy in offsets {
+                for dx in offsets {
+                    // The grid's rows run down the image.
+                    sum += transmission(Vec2::new(px + dx, -(py + dy)) / radius);
+                }
+            }
+            grid.data[y * n + x].re = sum / (SUBSAMPLES * SUBSAMPLES) as f32;
+        }
+    }
+    grid
+}
+
+/// Scales one channel of a wrapped image to sum to 1, so that convolving with it conserves energy.
+/// `channel` picks the channel out of a texel. A channel with nothing in it, such as the light
+/// through an aperture that blocks everything, becomes a unit impulse, which leaves the image as it
+/// is.
+fn normalize<T>(texels: &mut [T], channel: impl Fn(&mut T) -> &mut f32) {
+    let sum: f64 = texels.iter_mut().map(|t| *channel(t) as f64).sum();
+    let sum = sum as f32;
+    if sum.is_normal() {
+        for texel in texels {
+            *channel(texel) /= sum;
+        }
+    } else {
+        for (i, texel) in texels.iter_mut().enumerate() {
+            *channel(texel) = if i == 0 { 1.0 } else { 0.0 };
         }
     }
 }
@@ -414,6 +523,16 @@ fn wrapped(i: usize, n: usize) -> f32 {
     } else {
         i as f32 - n as f32
     }
+}
+
+/// Distance of texel `(x, y)` from texel 0 of a wrapped `n` by `n` grid.
+fn wrapped_distance(x: usize, y: usize, n: usize) -> f32 {
+    (wrapped(x, n).squared() + wrapped(y, n).squared()).sqrt()
+}
+
+/// The index of the texel opposite `(x, y)` through texel 0 of a wrapped `n` by `n` grid.
+fn mirrored(x: usize, y: usize, n: usize) -> usize {
+    ((n - y) % n) * n + (n - x) % n
 }
 
 /// Bilinear lookup in a wrapped real image, at signed coordinates.
@@ -439,7 +558,7 @@ fn sample_wrapped(image: &[f32], n: usize, x: f32, y: f32) -> f32 {
 fn cie_xyz(wavelength: f32) -> [f32; 3] {
     let g = |x: f32, mu: f32, s1: f32, s2: f32| {
         let t = (x - mu) / if x < mu { s1 } else { s2 };
-        (-0.5 * t * t).exp()
+        ops::exp(-0.5 * t * t)
     };
     let l = wavelength;
     [
@@ -462,45 +581,36 @@ fn wavelength_rgb(wavelength: f32) -> [f32; 3] {
 
 /// Settings that determine the glare kernel.
 #[derive(Clone, Debug, PartialEq)]
-pub struct GlareSettings {
+pub(crate) struct GlareSettings {
     pub aperture: Aperture,
-    /// The radius of the diffraction pattern's central disk at 550 nm, in pixels of the FFT
+    /// The radius of the diffraction pattern's central disk at 550 nm, in texels of the FFT
     /// grid. Larger values make the starburst larger.
     pub airy_radius: f32,
     /// The fraction of the glare that is a smooth halo rather than diffraction.
     pub halo: f32,
-    /// The halo's falloff exponent: its intensity drops as `1 / r^halo_falloff` far from the
-    /// source.
-    pub halo_falloff: f32,
     /// The pixels of [`Aperture::mask`], once loaded.
     pub mask: Option<Arc<MaskPixels>>,
 }
 
-/// Kernels for one FFT grid size, as the GPU reads them.
-pub struct Kernels {
-    /// The glare kernel's spectrum, one `[r, g, b, 0]` per frequency. The PSF is symmetric
-    /// about its centre, so its spectrum is real.
-    pub glare: Vec<[f32; 4]>,
-    /// The PSF itself, in the same layout (wrapped so the centre is at index 0), for tests and
-    /// debug views.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub psf: Vec<[f32; 3]>,
-}
+/// The radius of the first dark ring of a circular aperture's pattern on an `n` grid, times the
+/// aperture's diameter over `n`: the first zero of the Airy pattern.
+const AIRY_ZERO: f32 = 1.22;
 
-/// The radius of the diffraction pattern's central disk, in texels of an `n` by `n` grid, for a
-/// requested radius. The pupil fills at most half the grid, so its far field is sampled without
-/// aliasing, which sets a minimum of 2.44 texels. The first dark ring of a circular aperture is
-/// at 1.22 n / diameter texels.
-pub fn effective_airy_radius(airy_radius: f32, n: usize) -> f32 {
-    let diameter = (1.22 * n as f32 / airy_radius.max(1.0)).min(n as f32 * 0.5);
-    1.22 * n as f32 / diameter
+/// The smallest the pattern's central disk can be drawn, in texels. The aperture is then half the
+/// grid wide. A wider one would alias, since its pattern has detail finer than the texels.
+const MIN_AIRY_RADIUS: f32 = 2.0 * AIRY_ZERO;
+
+/// The radius the diffraction pattern's central disk is drawn at, in texels, for a requested
+/// radius.
+pub(crate) fn effective_airy_radius(airy_radius: f32) -> f32 {
+    airy_radius.max(MIN_AIRY_RADIUS)
 }
 
 /// The blur of Bevy's `Bloom::NATURAL`, as a sum of Gaussians `(sigma, weight)`, with `sigma` a
 /// fraction of the image's height. Bloom blurs through a chain of mips whose first is 512 texels
 /// tall at any screen size, so its blur scales with the screen's height. This is a fit, within 2.4%,
 /// to that chain simulated from Bevy's shaders without its firefly weighting. The weights sum to 1.
-pub const BLOOM_GAUSSIANS: [(f32, f32); 14] = {
+pub(crate) const BLOOM_GAUSSIANS: [(f32, f32); 14] = {
     // Fitted weights, normalized below to sum to 1.
     const FIT: [(f32, f32); 14] = [
         (0.002222, 0.295178),
@@ -534,162 +644,195 @@ pub const BLOOM_GAUSSIANS: [(f32, f32); 14] = {
 };
 
 /// The share of the image Bevy's `Bloom::NATURAL` replaces with its blur.
-pub const BLOOM_INTENSITY: f32 = 0.15;
+pub(crate) const BLOOM_INTENSITY: f32 = 0.15;
 
-/// A kernel for an `n` by `n` grid from a sum of Gaussians `(sigma, weight)` whose
-/// sigmas are fractions of the image's height: `texels_per_height` is the image region's height
-/// in grid texels. Each Gaussian is averaged over each texel and normalized on the grid, so ones
-/// narrower than a texel become a single texel.
-pub fn gaussian_kernel(gaussians: &[(f32, f32)], texels_per_height: f32, n: usize) -> Kernels {
-    const SUB: usize = 8;
-    let profile = |sigma: f32| -> Vec<f32> {
+/// The spectrum of a sum of Gaussians `(sigma, weight)` on an `n` by `n` grid, in the layout of
+/// [`glare_kernel`]. The sigmas are fractions of the image's height, and `texels_per_height` is that
+/// height in grid texels. Each Gaussian is averaged over each texel and normalized on the grid, so
+/// ones narrower than a texel become a single texel.
+pub(crate) fn gaussian_kernel(
+    gaussians: &[(f32, f32)],
+    texels_per_height: f32,
+    n: usize,
+) -> Vec<[f32; 3]> {
+    /// Points along each side of a texel.
+    const SUBSAMPLES: usize = 8;
+    let mut grid = Grid::new(n);
+    for &(sigma, weight) in gaussians {
         let sigma = sigma * texels_per_height;
         let mut row: Vec<f32> = (0..n)
             .map(|x| {
                 let d = wrapped(x, n);
-                (0..SUB)
+                (0..SUBSAMPLES)
                     .map(|s| {
-                        let t = d + (s as f32 + 0.5) / SUB as f32 - 0.5;
-                        (-t * t / (2.0 * sigma * sigma)).exp()
+                        let t = d + (s as f32 + 0.5) / SUBSAMPLES as f32 - 0.5;
+                        ops::exp(-t * t / (2.0 * sigma * sigma))
                     })
-                    .sum::<f32>()
+                    .sum()
             })
             .collect();
-        let total: f32 = row.iter().sum();
-        row.iter_mut().for_each(|v| *v /= total);
-        row
-    };
-    let mut grid = Grid::new(n);
-    for &(sigma, weight) in gaussians {
-        let row = profile(sigma);
+        normalize(&mut row, |v| v);
         for y in 0..n {
             for x in 0..n {
                 grid.data[y * n + x].re += weight * row[x] * row[y];
             }
         }
     }
-    let psf = grid.data.iter().map(|c| [c.re; 3]).collect();
-    grid.fft(&mut FftPlanner::new(), false);
-    let glare = grid.data.iter().map(|c| [c.re, c.re, c.re, 0.0]).collect();
-    Kernels { glare, psf }
+    grid.fft(&*FftPlanner::new().plan_fft_forward(n));
+    grid.data.iter().map(|c| [c.re; 3]).collect()
 }
 
-/// Computes the glare kernel for an `n` by `n` FFT grid.
-pub fn glare_kernel(settings: &GlareSettings, n: usize) -> Kernels {
-    let mut planner = FftPlanner::new();
+/// The glare kernel for an `n` by `n` FFT grid: the spectrum of [`glare_psf`], one `[r, g, b]` per
+/// frequency, row by row. The PSF is symmetric about its centre, so its spectrum is real.
+pub(crate) fn glare_kernel(settings: &GlareSettings, n: usize) -> Vec<[f32; 3]> {
+    real_spectrum(&glare_psf(settings, n), n)
+}
 
-    let diameter = 1.22 * n as f32 / effective_airy_radius(settings.airy_radius, n);
-    let radius = diameter * 0.5;
-    let mask = Mask::new(&settings.aperture);
-    let scratch_width = 0.0015 + 1.0 / radius;
-    let mut pupil = Grid::new(n);
-    const SUBSAMPLES: usize = 4;
+/// The glare's PSF on an `n` by `n` grid, one `[r, g, b]` per texel, row by row, wrapped so that its
+/// centre is at texel 0. Each channel sums to 1.
+pub(crate) fn glare_psf(settings: &GlareSettings, n: usize) -> Vec<[f32; 3]> {
+    let mut psf = spectral_sum(&diffraction_pattern(settings, n), n);
     for y in 0..n {
-        let py = wrapped(y, n);
-        if py.abs() > radius + 1.0 {
-            continue;
-        }
         for x in 0..n {
-            let px = wrapped(x, n);
-            if px.abs() > radius + 1.0 {
-                continue;
+            let fade = edge_fade(wrapped_distance(x, y, n), n);
+            for value in &mut psf[y * n + x] {
+                *value *= fade;
             }
-            let mut covered = 0.0;
-            for sy in 0..SUBSAMPLES {
-                for sx in 0..SUBSAMPLES {
-                    let u = (px + (sx as f32 + 0.5) / SUBSAMPLES as f32 - 0.5) / radius;
-                    let v = (py + (sy as f32 + 0.5) / SUBSAMPLES as f32 - 0.5) / radius;
-                    if settings.aperture.transmits(u, v) && !mask.blocks(u, v, scratch_width) {
-                        // Grid rows run down the image; the mask image is top up.
-                        covered += settings.mask.as_ref().map_or(1.0, |m| m.sample(u, -v));
-                    }
-                }
-            }
-            pupil.data[y * n + x].re = covered / (SUBSAMPLES * SUBSAMPLES) as f32;
         }
     }
-    pupil.fft(&mut planner, false);
-    let mono: Vec<f32> = pupil.data.iter().map(|c| c.norm_sqr()).collect();
+    for c in 0..3 {
+        normalize(&mut psf, |texel| &mut texel[c]);
+    }
+    let halo = settings.halo.clamp(0.0, 1.0);
+    for (texel, h) in psf.iter_mut().zip(halo_profile(settings.airy_radius, n)) {
+        for value in texel {
+            *value = (1.0 - halo) * *value + halo * h;
+        }
+    }
+    psf
+}
 
-    // Sum copies of the pattern scaled to each wavelength.
+/// The diffraction pattern of the aperture at [`REFERENCE_WAVELENGTH`], in any unit.
+fn diffraction_pattern(settings: &GlareSettings, n: usize) -> Vec<f32> {
+    let aperture = &settings.aperture;
+    let diameter = AIRY_ZERO * n as f32 / effective_airy_radius(settings.airy_radius);
+    let radius = diameter * 0.5;
+    let blockers = Blockers::new(aperture, 1.0 / radius);
+    let mut pupil = rasterize(n, radius, |p| {
+        if !aperture.transmits(p) || blockers.blocks(p) {
+            return 0.0;
+        }
+        settings.mask.as_ref().map_or(1.0, |mask| mask.sample(p))
+    });
+    pupil.fft(&*FftPlanner::new().plan_fft_forward(n));
+    pupil.data.iter().map(Complex32::norm_sqr).collect()
+}
+
+/// The pattern in linear sRGB: the sum of copies of the monochrome `pattern`, each scaled to its
+/// wavelength.
+fn spectral_sum(pattern: &[f32], n: usize) -> Vec<[f32; 3]> {
+    // 410 to 710 nm, where the eye sees nearly all it can. The steps are close enough that the
+    // copies of a spike or ring run together.
+    const WAVELENGTHS: usize = 16;
+    const FIRST_WAVELENGTH: f32 = 410.0;
+    const WAVELENGTH_STEP: f32 = 20.0;
     let mut psf = vec![[0.0f32; 3]; n * n];
-    let wavelengths: Vec<f32> = (0..16).map(|i| 400.0 + 20.0 * i as f32 + 10.0).collect();
-    for &wavelength in &wavelengths {
+    for i in 0..WAVELENGTHS {
+        let wavelength = FIRST_WAVELENGTH + WAVELENGTH_STEP * i as f32;
         let weight = wavelength_rgb(wavelength);
         // At a longer wavelength the pattern is larger: the value at `x` is the reference
         // pattern's value at `x * λ₀ / λ`. The factor `s²` keeps each copy's energy equal.
         let s = REFERENCE_WAVELENGTH / wavelength;
-        for y in 0..n {
+        for y in 0..=n / 2 {
             let py = wrapped(y, n) * s;
             for x in 0..n {
-                let value = sample_wrapped(&mono, n, wrapped(x, n) * s, py) * s * s;
-                let texel = &mut psf[y * n + x];
-                for c in 0..3 {
-                    texel[c] += value * weight[c];
+                let value = sample_wrapped(pattern, n, wrapped(x, n) * s, py) * s * s;
+                for (sum, weight) in psf[y * n + x].iter_mut().zip(weight) {
+                    *sum += value * weight;
                 }
             }
         }
     }
+    // The pattern is symmetric about its centre, so the other rows mirror these.
+    for y in n / 2 + 1..n {
+        for x in 0..n {
+            psf[y * n + x] = psf[mirrored(x, y, n)];
+        }
+    }
+    psf
+}
 
-    // Normalise each channel to unit energy, then mix in the halo, which is also unit energy, and
-    // fade both out before they would wrap around the grid.
-    let window = |r: f32| {
-        let t = ((r / (n as f32 * 0.5) - 0.8) / 0.2).clamp(0.0, 1.0);
-        1.0 - t * t * (3.0 - 2.0 * t)
+/// How fast the halo falls off: its intensity drops as `1 / r^HALO_FALLOFF` far from the source.
+const HALO_FALLOFF: f32 = 2.5;
+
+/// The halo of light scattered in the glass, on an `n` by `n` grid. It sums to 1. Its core is the
+/// requested `airy_radius`, which on coarse grids is under a texel, so near the centre each texel is
+/// the halo's average over it. That gives the halo the same strength on every grid.
+fn halo_profile(airy_radius: f32, n: usize) -> Vec<f32> {
+    /// Keeps the core from vanishing, in texels.
+    const MIN_CORE: f32 = 0.25;
+    /// Further out than this, in texels, the halo is smooth enough to read once per texel.
+    const AVERAGED: f32 = 8.0;
+    /// Points along each side of an averaged texel.
+    const SUBSAMPLES: usize = 16;
+    let core = airy_radius.max(MIN_CORE);
+    let halo_at = |r_squared: f32| ops::powf(1.0 + r_squared / core.squared(), -0.5 * HALO_FALLOFF);
+    let average_at = |x: f32, y: f32| {
+        let mut sum = 0.0;
+        for i in 0..SUBSAMPLES * SUBSAMPLES {
+            let offset = |i: usize| (i as f32 + 0.5) / SUBSAMPLES as f32 - 0.5;
+            let (dx, dy) = (offset(i % SUBSAMPLES), offset(i / SUBSAMPLES));
+            sum += halo_at((x + dx).squared() + (y + dy).squared());
+        }
+        sum / (SUBSAMPLES * SUBSAMPLES) as f32
     };
-    // The halo's core is the requested pattern's size, which on coarse grids is under a texel.
-    // Clamped to a whole texel, it spread the halo's light further out on the 512 grid than on
-    // the others, so the image was brighter there; a quarter texel only guards against zero.
-    let halo_core = settings.airy_radius.max(0.25);
-    let halo_at = |r: f32| (1.0 + (r / halo_core).powi(2)).powf(-0.5 * settings.halo_falloff);
-    let mut sums = [0.0f64; 3];
-    let mut halo_sum = 0.0f64;
+    let mut halo = Vec::with_capacity(n * n);
     for y in 0..n {
         for x in 0..n {
-            let r = (wrapped(x, n).powi(2) + wrapped(y, n).powi(2)).sqrt();
-            let w = window(r);
-            let texel = &mut psf[y * n + x];
-            for c in 0..3 {
-                texel[c] *= w;
-                sums[c] += texel[c] as f64;
-            }
-            halo_sum += (halo_at(r) * w) as f64;
+            let r = wrapped_distance(x, y, n);
+            let value = if r < AVERAGED {
+                average_at(wrapped(x, n), wrapped(y, n))
+            } else {
+                halo_at(r.squared())
+            };
+            halo.push(value * edge_fade(r, n));
         }
     }
-    let halo = settings.halo.clamp(0.0, 1.0);
-    for y in 0..n {
-        for x in 0..n {
-            let r = (wrapped(x, n).powi(2) + wrapped(y, n).powi(2)).sqrt();
-            let h = halo_at(r) * window(r) / halo_sum as f32;
-            let texel = &mut psf[y * n + x];
-            for c in 0..3 {
-                texel[c] = (1.0 - halo) * texel[c] / sums[c] as f32 + halo * h;
-            }
-        }
-    }
+    normalize(&mut halo, |v| v);
+    halo
+}
 
-    // The spectra of R and G are taken in one complex FFT, and B in another.
+/// Fades the PSF out over the outer fifth of the grid's half-width, so that it ends smoothly before
+/// it would wrap around.
+fn edge_fade(r: f32, n: usize) -> f32 {
+    const START: f32 = 0.8;
+    let t = ((r / (n as f32 * 0.5) - START) / (1.0 - START)).clamp(0.0, 1.0);
+    1.0 - t * t * (3.0 - 2.0 * t)
+}
+
+/// The spectrum of each channel of an image that is symmetric about texel 0, and so has a real
+/// spectrum.
+fn real_spectrum(image: &[[f32; 3]], n: usize) -> Vec<[f32; 3]> {
+    // R and G are taken in one complex FFT, and B in another.
     let mut rg = Grid::new(n);
     let mut b = Grid::new(n);
-    for (i, texel) in psf.iter().enumerate() {
+    for (i, texel) in image.iter().enumerate() {
         rg.data[i] = Complex32::new(texel[0], texel[1]);
         b.data[i] = Complex32::new(texel[2], 0.0);
     }
-    rg.fft(&mut planner, false);
-    b.fft(&mut planner, false);
-    let glare = (0..n * n)
+    let fft = FftPlanner::new().plan_fft_forward(n);
+    rg.fft(&*fft);
+    b.fft(&*fft);
+    (0..n * n)
         .map(|i| {
-            // Separate the two real signals: X(k) = R(k) + i G(k), and R, G are real-valued
-            // spectra because the PSF is symmetric.
-            let (ky, kx) = (i / n, i % n);
-            let mirror = ((n - ky) % n) * n + (n - kx) % n;
-            let (x, xm) = (rg.data[i], rg.data[mirror].conj());
+            // Separate the two real signals: X(k) = R(k) + i G(k), where the real parts of R and G
+            // are even and their imaginary parts are odd.
+            let (x, xm) = (rg.data[i], rg.data[mirrored(i % n, i / n, n)].conj());
             let r = (x + xm) * 0.5;
             let g = (x - xm) * Complex32::new(0.0, -0.5);
-            [r.re, g.re, b.data[i].re, 0.0]
+            [r.re, g.re, b.data[i].re]
         })
-        .collect();
-    Kernels { glare, psf }
+        .collect()
 }
 
 /// The size of the grid a ghost blur of `radius` texels of the `n` grid is transformed back at.
@@ -698,7 +841,7 @@ pub fn glare_kernel(settings: &GlareSettings, n: usize) -> Kernels {
 /// in [`disk_kernels`] softens an edge by about 0.8 texels of the blur's own grid. Quarter and
 /// eighth grids are used where that is under 6% of the radius. Narrower blurs use the half grid:
 /// a full grid costs four times as much, and only sharpens ghosts a few texels wide.
-pub fn blur_grid_size(radius: f32, n: usize) -> usize {
+pub(crate) fn blur_grid_size(radius: f32, n: usize) -> usize {
     if radius >= 108.0 {
         n / 8
     } else if radius >= 54.0 {
@@ -715,57 +858,27 @@ pub fn blur_grid_size(radius: f32, n: usize) -> usize {
 /// ghost the aperture's shape. Each is returned with the size `h` of its [`blur_grid_size`] grid,
 /// and has that grid's `h * h` frequencies, column by column. Those marked `true` have the
 /// aperture turned half a turn.
-pub fn disk_kernels(
+pub(crate) fn disk_kernels(
     aperture: &Aperture,
     radii: &[(f32, bool)],
     n: usize,
 ) -> Vec<(usize, Vec<Complex32>)> {
-    let mut planner = FftPlanner::new();
-    let clean = aperture.outline();
+    let fft = FftPlanner::new().plan_fft_forward(n);
     radii
         .iter()
         .map(|&(radius, flipped)| {
+            // Narrower than a texel, a disk is about an impulse.
             let radius = radius.max(0.5);
-            let mut grid = Grid::new(n);
-            let mut sum = 0.0f64;
-            const SUBSAMPLES: usize = 4;
-            let reach = radius + 1.0;
-            for y in 0..n {
-                let py = wrapped(y, n);
-                if py.abs() > reach {
-                    continue;
-                }
-                for x in 0..n {
-                    let px = wrapped(x, n);
-                    if px.abs() > reach {
-                        continue;
-                    }
-                    let mut covered = 0;
-                    for sy in 0..SUBSAMPLES {
-                        for sx in 0..SUBSAMPLES {
-                            let u = (px + (sx as f32 + 0.5) / SUBSAMPLES as f32 - 0.5) / radius;
-                            let v = (py + (sy as f32 + 0.5) / SUBSAMPLES as f32 - 0.5) / radius;
-                            if clean.transmits(u, v) {
-                                covered += 1;
-                            }
-                        }
-                    }
-                    let value = covered as f32 / (SUBSAMPLES * SUBSAMPLES) as f32;
-                    grid.data[y * n + x].re = value;
-                    sum += value as f64;
-                }
-            }
-            for c in &mut grid.data {
-                *c /= sum as f32;
-            }
-            grid.fft(&mut planner, false);
+            let mut disk = rasterize(n, radius, |p| f32::from(aperture.transmits(p)));
+            normalize(&mut disk.data, |c| &mut c.re);
+            disk.fft(&*fft);
             // The GPU keeps only frequencies below h / 2 on each axis. Cutting the disk's
             // spectrum off there leaves ripples around its edge, which show as dotted ghosts.
             // A Gaussian fade removes them, at the cost of softening the edge by about one
             // texel of the blur's grid.
             let h = blur_grid_size(radius, n);
             let sigma = h as f32 / 5.0;
-            let taper = |k: f32| (-0.5 * (k / sigma).powi(2)).exp();
+            let taper = |k: f32| ops::exp(-0.5 * (k / sigma).squared());
             // The blur grid's frequency `i` in the full grid, and its fade.
             let at = |i: usize| (if i < h / 2 { i } else { i + n - h }, taper(wrapped(i, h)));
             let mut spectrum = Vec::with_capacity(h * h);
@@ -773,7 +886,7 @@ pub fn disk_kernels(
                 let (fx, wx) = at(x);
                 for y in 0..h {
                     let (fy, wy) = at(y);
-                    let value = grid.data[fy * n + fx] * wx * wy;
+                    let value = disk.data[fy * n + fx] * wx * wy;
                     // Half a turn in the image is the conjugate of its spectrum.
                     spectrum.push(if flipped { value.conj() } else { value });
                 }
@@ -786,6 +899,28 @@ pub fn disk_kernels(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use bevy::{
+        asset::RenderAssetUsages,
+        render::render_resource::{Extent3d, TextureDimension, TextureFormat},
+    };
+
+    fn settings(aperture: Aperture) -> GlareSettings {
+        GlareSettings {
+            aperture,
+            airy_radius: 4.0,
+            halo: 0.3,
+            mask: None,
+        }
+    }
+
+    /// A round aperture with one obstruction.
+    fn round(obstruction: Option<Obstruction>) -> Aperture {
+        Aperture {
+            blades: 0,
+            obstructions: obstruction.into_iter().collect(),
+            ..Aperture::default()
+        }
+    }
 
     /// Transformed back on its blur grid, each disk must come back without ripples around it.
     #[test]
@@ -799,7 +934,7 @@ mod tests {
             assert_eq!(h, size, "radius {radius}");
             let mut blur = Grid::new(h);
             blur.data = spectrum;
-            blur.fft(&mut FftPlanner::new(), true);
+            blur.fft(&*FftPlanner::new().plan_fft_inverse(h));
             let values: Vec<f32> = blur.data.iter().map(|c| c.re).collect();
             let max = values.iter().copied().fold(f32::MIN, f32::max);
             let min = values.iter().copied().fold(f32::MAX, f32::min);
@@ -810,38 +945,235 @@ mod tests {
         }
     }
 
-    #[test]
-    fn glare_kernel_conserves_energy() {
-        let settings = GlareSettings {
-            aperture: Aperture {
-                roundness: 0.2,
-                ..Aperture::iris(6).with_dust(0.3)
-            },
-            airy_radius: 2.0,
-            halo: 0.3,
-            halo_falloff: 2.5,
-            mask: None,
-        };
-        let kernels = glare_kernel(&settings, 128);
-        // The spectrum at frequency zero is the PSF's total energy.
-        for c in 0..3 {
-            assert!(
-                (kernels.glare[0][c] - 1.0).abs() < 1e-3,
-                "{:?}",
-                kernels.glare[0]
-            );
+    /// The spectrum at frequency zero is the PSF's total energy.
+    fn assert_unit_energy(spectrum: &[[f32; 3]]) {
+        assert!(spectrum.iter().flatten().all(|v| v.is_finite()));
+        for energy in spectrum[0] {
+            assert!((energy - 1.0).abs() < 1e-3, "{energy}");
         }
-        // The PSF is symmetric about its centre, so its spectrum is real: check by comparing
-        // the PSF with its mirror image.
+    }
+
+    #[test]
+    fn glare_conserves_energy_and_is_symmetric() {
         let n = 128;
+        let settings = settings(Aperture::iris(6).with_dust(0.3));
+        assert_unit_energy(&glare_kernel(&settings, n));
+        // Only a symmetric PSF has the real spectrum that the kernel keeps.
+        let psf = glare_psf(&settings, n);
         for y in 0..n {
             for x in 0..n {
-                let a = kernels.psf[y * n + x];
-                let b = kernels.psf[((n - y) % n) * n + (n - x) % n];
+                let (a, b) = (psf[y * n + x], psf[mirrored(x, y, n)]);
                 for c in 0..3 {
                     assert!((a[c] - b[c]).abs() <= 1e-6 + a[c].abs() * 1e-3);
                 }
             }
+        }
+    }
+
+    #[test]
+    fn gaussians_conserve_energy() {
+        for height in [1.0, 135.0] {
+            assert_unit_energy(&gaussian_kernel(&BLOOM_GAUSSIANS, height, 512));
+        }
+    }
+
+    fn mask(value: f32) -> Option<Arc<MaskPixels>> {
+        let size = Extent3d {
+            width: 2,
+            height: 2,
+            ..Extent3d::default()
+        };
+        let texel: Vec<u8> = [value, value, value, 1.0]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let image = Image::new_fill(
+            size,
+            TextureDimension::D2,
+            &texel,
+            TextureFormat::Rgba32Float,
+            RenderAssetUsages::default(),
+        );
+        Some(Arc::new(MaskPixels::from_image(&image).unwrap()))
+    }
+
+    /// With no light through the aperture there is no pattern, and the kernel leaves the image as it
+    /// is.
+    #[test]
+    fn a_blocked_aperture_makes_no_glare() {
+        let covered = round(Some(Obstruction::Disk {
+            center: Vec2::ZERO,
+            radius: 1.5,
+        }));
+        for (aperture, mask) in [
+            (covered, None),
+            (round(None), mask(0.0)),
+            (round(None), mask(f32::NAN)),
+        ] {
+            let settings = GlareSettings {
+                mask,
+                halo: 0.0,
+                ..settings(aperture)
+            };
+            let psf = glare_psf(&settings, 64);
+            assert_eq!(psf[0], [1.0; 3]);
+            assert!(psf[1..].iter().all(|texel| *texel == [0.0; 3]));
+            assert_unit_energy(&glare_kernel(&settings, 64));
+            assert_unit_energy(&glare_kernel(
+                &GlareSettings {
+                    halo: 0.3,
+                    ..settings
+                },
+                64,
+            ));
+        }
+    }
+
+    /// A NaN texel in a mask is opaque, and the rest of the mask still counts.
+    #[test]
+    fn masks_read_nan_as_opaque() {
+        assert_eq!(mask(f32::NAN), mask(0.0));
+        assert_eq!(mask(0.5).unwrap().sample(Vec2::ZERO), 0.5);
+        assert_eq!(mask(2.0), mask(1.0));
+    }
+
+    /// The outline turns counter-clockwise, in the same space that obstructions are drawn in.
+    #[test]
+    fn the_outline_turns_with_the_obstructions() {
+        let (n, radius) = (64, 20.0);
+        // Three straight blades, with a corner up.
+        let aperture = Aperture {
+            rotation: PI / 2.0,
+            roundness: 0.0,
+            ..Aperture::iris(3)
+        };
+        let blockers = Blockers::new(
+            &round(Some(Obstruction::Line {
+                start: Vec2::ZERO,
+                end: Vec2::Y,
+                width: 0.2,
+            })),
+            0.0,
+        );
+        let outline = rasterize(n, radius, |p| f32::from(aperture.transmits(p)));
+        let line = rasterize(n, radius, |p| f32::from(blockers.blocks(p)));
+        // Rows run down the image, so 16 texels up is the 16th row from the end.
+        let (up, down) = ((n - 16) * n, 16 * n);
+        for grid in [&outline, &line] {
+            assert_eq!(grid.data[up].re, 1.0);
+            assert_eq!(grid.data[down].re, 0.0);
+        }
+        // A small turn counter-clockwise moves the corner at `+x` up.
+        let turned = Aperture {
+            rotation: 0.3,
+            ..aperture
+        };
+        assert!(turned.transmits(Vec2::from_angle(0.3) * 0.95));
+        assert!(!turned.transmits(Vec2::from_angle(-0.3) * 0.95));
+    }
+
+    #[test]
+    fn obstructions_block_their_shapes() {
+        let blocks = |obstruction, x, y| {
+            Blockers::new(&round(Some(obstruction)), 0.0).blocks(Vec2::new(x, y))
+        };
+        let line = Obstruction::Line {
+            start: Vec2::new(0.0, 0.5),
+            end: Vec2::new(0.5, 0.5),
+            width: 0.1,
+        };
+        assert!(blocks(line, 0.25, 0.54));
+        assert!(!blocks(line, 0.25, 0.56));
+        assert!(!blocks(line, 0.25, -0.5));
+        assert!(!blocks(line, 0.6, 0.5));
+
+        let disk = Obstruction::Disk {
+            center: Vec2::new(0.2, 0.3),
+            radius: 0.1,
+        };
+        assert!(blocks(disk, 0.2, 0.39));
+        assert!(!blocks(disk, 0.2, 0.41));
+        assert!(!blocks(disk, 0.2, -0.3));
+
+        // Each quarter turn starts with a line that covers half of it.
+        let lines = |count| Obstruction::RadialLines {
+            count,
+            inner: 0.5,
+            coverage: 0.5,
+        };
+        for quarter in 0..4 {
+            let at = |angle: f32, r: f32| {
+                let p = Vec2::from_angle(angle + quarter as f32 * PI / 2.0) * r;
+                blocks(lines(4), p.x, p.y)
+            };
+            assert!(at(0.1, 0.6));
+            assert!(!at(0.1, 0.4));
+            assert!(!at(1.0, 0.6));
+        }
+        assert!(!blocks(lines(0), 0.6, 0.0));
+    }
+
+    #[test]
+    fn dust_blocks_its_specks_and_scratches() {
+        let dust = Dust::new(1.0, 0);
+        assert_eq!((dust.specks.len(), dust.scratches.len()), (160, 10));
+        for speck in &dust.specks {
+            assert!(dust.blocks(speck.center, 0.001));
+        }
+        for scratch in &dust.scratches {
+            let along = scratch.direction * scratch.half_length * 0.9;
+            assert!(dust.blocks(scratch.center + along, 0.001));
+            assert!(dust.blocks(scratch.center - along, 0.001));
+        }
+        // Most of the aperture stays clear.
+        let clear = rasterize(128, 60.0, |p| {
+            f32::from(p.length() <= 1.0 && !dust.blocks(p, 0.001))
+        });
+        let open: f32 = clear.data.iter().map(|c| c.re).sum();
+        assert!((0.8..0.99).contains(&(open / (PI * 60.0 * 60.0))));
+    }
+
+    #[test]
+    fn with_dust_keeps_the_seed() {
+        let dust = |amount, seed| Obstruction::Dust { amount, seed };
+        let dusty = round(Some(dust(0.5, 7))).with_dust(0.2);
+        assert_eq!(dusty.obstructions, [dust(0.2, 7)]);
+        assert_eq!(round(None).with_dust(0.2).obstructions, [dust(0.2, 0)]);
+        assert_eq!(dusty.with_dust(0.0).obstructions, []);
+    }
+
+    /// A round aperture's pattern has its first dark ring at the requested radius.
+    #[test]
+    fn the_first_dark_ring_is_at_the_airy_radius() {
+        for airy_radius in [10.0, 20.0] {
+            let settings = GlareSettings {
+                airy_radius,
+                ..settings(round(None))
+            };
+            let pattern = diffraction_pattern(&settings, 512);
+            let ring = (1..).find(|&x| pattern[x + 1] > pattern[x]).unwrap();
+            assert!((ring as f32 - airy_radius).abs() <= 1.0, "{ring}");
+            assert!(pattern[ring] < 1e-3 * pattern[0]);
+        }
+    }
+
+    /// The share of the halo's light that lands far from its source is the same on every grid.
+    #[test]
+    fn the_halo_is_as_strong_on_every_grid() {
+        // An image 1920 x 1080 pixels, at the default starburst size.
+        let far_light = |n: usize| {
+            let height = n as f32 * 135.0 / 512.0;
+            let halo = halo_profile(0.004 * height, n);
+            let light = halo.iter().enumerate();
+            light
+                .filter(|(i, _)| wrapped_distance(i % n, i / n, n) > 0.1 * height)
+                .map(|(_, h)| *h as f64)
+                .sum::<f64>()
+        };
+        let finest = far_light(2048);
+        for n in [512, 1024] {
+            let share = far_light(n) / finest;
+            assert!((share - 1.0).abs() < 0.01, "{n}: {share}");
         }
     }
 }

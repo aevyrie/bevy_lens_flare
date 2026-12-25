@@ -1,12 +1,11 @@
 # bevy_lens_flare
 
-Lens glare and ghosts for Bevy (tracking its main branch), by convolution. The HDR image is convolved with the
-lens's point spread function by FFT, so every bright pixel (the sun, a lamp, a specular glint)
-gets a starburst, halo and (when turned on) ghosts, with no sprites or per-light setup. It
-replaces Bevy's `Bloom`.
+Lens glare and ghosts for Bevy, by convolution. The HDR image is convolved with the lens's point
+spread function by FFT, so every bright pixel (the sun, a lamp, a specular glint) gets a starburst,
+halo and (when turned on) ghosts, with no sprites or per-light setup. It replaces Bevy's `Bloom`.
 
 The [report](https://aevyrie.github.io/bevy_lens_flare/) covers the method, its accuracy and its
-cost, with comparisons to Bloom. It is built from `report/` on every push to `main`.
+cost, with comparisons to Bloom. It is published when `report/` changes on `main`.
 
 - **Glare**: the PSF is computed from the aperture, summed over wavelength, plus a power-law halo
   for scatter in the glass. An `Aperture` is an n-blade iris plus any `Obstruction`s (dust, lines,
@@ -21,17 +20,28 @@ cost, with comparisons to Bloom. It is built from `report/` on every push to `ma
 - **Bloom's look**: `LensFlare::bevy_bloom()` reproduces Bevy's `Bloom::NATURAL` by FFT: its
   blur, taken from Bloom's mip chain, and `Fireflies::Bloom`, Bloom's dimming of bright pixels.
 - It is made from the image before temporal antialiasing, which dims small lights and loses the
-  smallest, and averaged over frames so it doesn't flicker. It is added after TAA, depth of field and
-  motion blur, which would smear it by the depth or motion of what is behind it. The flare of a
-  light that is out of focus or moving stays sharp.
-  `Fireflies::Clamp` keeps single glinting pixels from flaring.
+  smallest. With TAA, it is averaged over frames so it doesn't flicker. It is added after TAA, depth
+  of field and motion blur, which would smear it by the depth or motion of what is behind it. The
+  flare of a light that is out of focus or moving stays sharp. `Fireflies::Clamp` keeps single
+  glinting pixels from flaring.
+
+## Use
+
+The plugin tracks Bevy's main branch, so it needs the Bevy revision in its
+[`Cargo.toml`](Cargo.toml):
+
+```toml
+[dependencies]
+bevy = { git = "https://github.com/bevyengine/bevy", rev = "277894e176939340d808f8e277536874b20c7229" }
+bevy_lens_flare = { git = "https://github.com/aevyrie/bevy_lens_flare" }
+```
 
 ```rust
 use bevy::prelude::*;
 use bevy_lens_flare::{LensFlare, LensFlarePlugin};
 
 App::new()
-    .add_plugins((DefaultPlugins, LensFlarePlugin::default()))
+    .add_plugins((DefaultPlugins, LensFlarePlugin))
     .add_systems(Startup, |mut commands: Commands| {
         commands.spawn((Camera3d::default(), LensFlare::default()));
     })
@@ -41,24 +51,48 @@ App::new()
 See `LensFlare` for the settings and limitations. It needs compute shaders, so WebGL2 is not
 supported.
 
-## Example
+## Examples
 
-`examples/lens_flare_eval.rs` renders several scenes: point sources, a sunlit colonnade, a night
-street and a car showroom, among others. It can run interactively or capture frames headless. Its environment variables are listed
-at the top of the file.
+[`lens_flare`](examples/lens_flare.rs) is the place to start: a camera with the plugin, and three
+bright lights.
 
 ```sh
-LF_PLAY=1 LF_SCENE=sun cargo run --release --example lens_flare_eval --features timing
+cargo run --release --example lens_flare
 ```
 
-With `LF_TIMING=1`, the `timing` feature logs the GPU time of the whole effect. On a machine that
-shares its GPU through a `gpuq` daemon, headless runs queue for slots on their own.
+[`lens_flare_eval`](examples/lens_flare_eval/main.rs) has the scenes the report is made with: point
+sources, a sunlit colonnade, a night street, a car showroom and a neon-signed building. It opens a
+window, or saves frames without one. Its settings are environment variables, listed with the
+downloaded models it needs at the top of the file.
+
+```sh
+LF_SCENE=night cargo run --release --example lens_flare_eval
+LF_SCENE=night LF_HEADLESS=1 cargo run --release --example lens_flare_eval
+```
+
+With `LF_TIMING=1` and `--features timing`, it logs the GPU time of the whole effect. On a machine
+that shares its GPU through a `gpuq` daemon, headless runs queue for slots on their own.
+
+## Web build
+
+`tools/build-web.sh` builds `lens_flare_eval` for WebGPU into `target-web/site`, and
+`tools/serve-web.py` serves it at <http://127.0.0.1:8790>. The build needs the
+`wasm32-unknown-unknown` target, `wasm-bindgen-cli` at the version of `wasm-bindgen` in
+`Cargo.lock`, and `wasm-opt`.
+
+```sh
+tools/build-web.sh
+python3 tools/serve-web.py
+```
+
+`tools/publish-demo.sh` builds the published demo and uploads it. It also needs `gh` and the
+downloaded models.
 
 ## Benchmarks
 
 `tools/bench.py` times the effect and Bevy's Bloom at 1080p and 4K with no frame cap, and writes
 `report/bench/<machine>.json`, which the report's performance chart reads. To add a machine, run
-it there and commit its file:
+it there and commit its file. It needs only Python 3 and the Rust toolchain:
 
 ```sh
 python3 tools/bench.py --name "Your machine"
@@ -66,8 +100,9 @@ python3 tools/bench.py --name "Your machine"
 
 ## Hero video
 
-`tools/reel.sh` renders the report's video, `report/studio-shots.mp4`, on the 2048 grid. It needs
-the downloaded showroom models and a native GPU:
+`tools/reel.sh` renders the report's video, `report/studio-shots.mp4`, on the 2048 grid. It runs on
+macOS, and needs the downloaded showroom model and a Python environment in `tools/.venv` with pillow
+and imageio-ffmpeg:
 
 ```sh
 tools/reel.sh
@@ -77,12 +112,12 @@ tools/reel.sh
 
 `tools/validate.py` compares the plugin's linear output with `scipy.signal.fftconvolve`, at full
 resolution and at the FFT grid's resolution, using the PSF that the `dump_psf` test writes. The
-Python environment is `tools/.venv` (numpy, scipy, pillow). Scenes with TAA (all but `points`)
-need `LF_TAA=0`, since TAA changes each frame's light slightly.
+Python environment is `tools/.venv`, with numpy, scipy and pillow. Scenes with TAA (all but
+`points`) need `LF_TAA=0`, since TAA changes each frame's light slightly.
 
 ```sh
 cargo test --release dump_psf -- --ignored
-LF_SCENE=points LF_HEADLESS=1 LF_HDR=1 LF_OFF=1 LF_TAG=val-points-off cargo run --release --example lens_flare_eval --features timing
-LF_SCENE=points LF_HEADLESS=1 LF_HDR=1 LF_GHOSTS=0 LF_TAG=val-points-on cargo run --release --example lens_flare_eval --features timing
+LF_SCENE=points LF_HEADLESS=1 LF_HDR=1 LF_OFF=1 LF_TAG=val-points-off cargo run --release --example lens_flare_eval
+LF_SCENE=points LF_HEADLESS=1 LF_HDR=1 LF_GHOSTS=0 LF_TAG=val-points-on cargo run --release --example lens_flare_eval
 tools/.venv/bin/python tools/validate.py out/val-points-off-f030.hdr16 out/val-points-on-f030.hdr16 out/psf-1024.f32 points
 ```
