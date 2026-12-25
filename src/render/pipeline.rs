@@ -6,6 +6,7 @@ use bevy::{
     ecs::{
         component::Component,
         entity::Entity,
+        query::With,
         resource::Resource,
         system::{Commands, Query, Res, ResMut},
     },
@@ -414,13 +415,17 @@ pub(super) fn prepare_bind_groups(
     render_device: Res<RenderDevice>,
     pipeline_cache: Res<PipelineCache>,
     pipeline: Res<LensFlarePipeline>,
-    views: Query<(
-        Entity,
-        &ExtractedLensFlare,
-        &ViewKernels,
-        &ViewTextures,
-        &ViewUniforms,
-    )>,
+    // A camera that is turned off has no `ExtractedView`, but keeps the rest.
+    views: Query<
+        (
+            Entity,
+            &ExtractedLensFlare,
+            &ViewKernels,
+            &ViewTextures,
+            &ViewUniforms,
+        ),
+        With<ExtractedView>,
+    >,
 ) {
     for (entity, extracted, kernels, textures, uniforms) in &views {
         if !extracted.settings.is_on() {

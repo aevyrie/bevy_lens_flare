@@ -10,19 +10,17 @@
 //! sum of rescaled copies (Ritschel et al. 2009, *Temporal Glare*). The weights are the CIE 1931
 //! colour matching functions converted to linear sRGB, so white light keeps its colour.
 
-use std::{
-    f32::consts::{PI, TAU},
-    sync::Arc,
-};
+use std::f32::consts::{PI, TAU};
 
 use bevy::{
     asset::Handle,
-    color::Luminance,
     image::Image,
     math::{FloatPow, Vec2, ops},
     reflect::{Reflect, std_traits::ReflectDefault},
 };
 use rustfft::{Fft, FftPlanner, num_complex::Complex32};
+
+use crate::mask::MaskKey;
 
 /// The wavelength the monochrome pattern is computed at, in nanometres.
 const REFERENCE_WAVELENGTH: f32 = 550.0;
@@ -45,71 +43,25 @@ pub struct Aperture {
     /// circle).
     pub roundness: f32,
     /// What blocks light within the outline, drawn in aperture units: the outline's corners are
-    /// at radius 1, and `+y` is up.
+    /// at radius 1, and `+y` is up. They shape the glare; ghosts keep the outline.
     pub obstructions: Vec<Obstruction>,
-    /// An image over the whole aperture, read as how much light it lets through: white is
-    /// open, black is opaque, and grey lets part through. It covers the square around the
-    /// outline, top up. Use it for shapes the outline and obstructions can't draw, such as a
-    /// painted iris or scanned dust. The image needs its pixels kept on the CPU (the default
-    /// for loaded images). It shapes the glare; ghosts keep the outline.
+    /// An image over the whole aperture, read as how much of each spot is open: white is open,
+    /// black or transparent is opaque, and grey is partly covered, as at the smooth edge of a
+    /// shape. It covers the square around the outline, top up. Use it for shapes the outline and
+    /// obstructions can't draw, such as a painted iris or scanned dust. It shapes the glare;
+    /// ghosts keep the outline.
     ///
-    /// The aperture fills at most half of the FFT grid's width: 512 texels at the default
-    /// resolution and starburst size, and fewer for a larger starburst. Finer detail in the image
-    /// is averaged away.
+    /// The open share is the image's linear luminance times its alpha, so a middle grey in an sRGB
+    /// image is about 22% open. The image needs an uncompressed format, and its pixels kept on the
+    /// CPU (the default for loaded images). Until it has loaded, or if it can't be read, the
+    /// aperture is drawn without it.
+    ///
+    /// The aperture is drawn half as wide as the FFT grid: 512 texels across at the default
+    /// [`resolution`](crate::LensFlare::resolution) of `1024`. A larger starburst makes it smaller.
+    /// Finer detail in the image is averaged away. An image more than 8 times as wide as the drawn
+    /// aperture has pixels that are never read. That limit is 4096 pixels at the default resolution,
+    /// 2048 at `512` and 8192 at `2048`.
     pub mask: Option<Handle<Image>>,
-}
-
-/// An aperture mask's transmission, read from its image on the CPU.
-#[derive(Debug, PartialEq)]
-pub(crate) struct MaskPixels {
-    width: usize,
-    height: usize,
-    transmission: Vec<f32>,
-}
-
-impl MaskPixels {
-    /// Reads an image's luminance times alpha. `None` if its pixels aren't on the CPU.
-    pub fn from_image(image: &Image) -> Option<Self> {
-        let (width, height) = (image.width(), image.height());
-        if width == 0 || height == 0 {
-            return None;
-        }
-        let mut transmission = Vec::with_capacity((width * height) as usize);
-        for y in 0..height {
-            for x in 0..width {
-                let color = image.get_color_at(x, y).ok()?.to_linear();
-                let value = color.luminance() * color.alpha;
-                // Float images can hold NaN, which is read as opaque.
-                transmission.push(if value > 0.0 { value.min(1.0) } else { 0.0 });
-            }
-        }
-        Some(Self {
-            width: width as usize,
-            height: height as usize,
-            transmission,
-        })
-    }
-
-    /// Bilinear transmission at `p` in aperture units, the image spanning `-1..1` on both axes.
-    /// Outside it, opaque.
-    fn sample(&self, p: Vec2) -> f32 {
-        let (w, h) = (self.width as f32, self.height as f32);
-        let fx = (p.x + 1.0) * 0.5 * w - 0.5;
-        let fy = (1.0 - p.y) * 0.5 * h - 0.5;
-        if fx < -0.5 || fy < -0.5 || fx > w - 0.5 || fy > h - 0.5 {
-            return 0.0;
-        }
-        let at = |x: f32, y: f32| {
-            let x = (x.max(0.0) as usize).min(self.width - 1);
-            let y = (y.max(0.0) as usize).min(self.height - 1);
-            self.transmission[y * self.width + x]
-        };
-        let (x0, y0) = (fx.floor(), fy.floor());
-        let (tx, ty) = (fx - x0, fy - y0);
-        let top = at(x0, y0) * (1.0 - tx) + at(x0 + 1.0, y0) * tx;
-        let bottom = at(x0, y0 + 1.0) * (1.0 - tx) + at(x0 + 1.0, y0 + 1.0) * tx;
-        top * (1.0 - ty) + bottom * ty
-    }
 }
 
 /// Something that blocks light inside an [`Aperture`], in aperture units (radius 1, `+y` up).
@@ -268,9 +220,11 @@ impl Aperture {
     /// The aperture's outline alone: the shape that blurs out-of-focus ghosts.
     pub(crate) fn outline(&self) -> Self {
         Self {
+            blades: self.blades,
+            rotation: self.rotation,
+            roundness: self.roundness,
             obstructions: Vec::new(),
             mask: None,
-            ..self.clone()
         }
     }
 
@@ -580,7 +534,7 @@ fn wavelength_rgb(wavelength: f32) -> [f32; 3] {
 }
 
 /// Settings that determine the glare kernel.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, PartialEq)]
 pub(crate) struct GlareSettings {
     pub aperture: Aperture,
     /// The radius of the diffraction pattern's central disk at 550 nm, in texels of the FFT
@@ -589,7 +543,7 @@ pub(crate) struct GlareSettings {
     /// The fraction of the glare that is a smooth halo rather than diffraction.
     pub halo: f32,
     /// The pixels of [`Aperture::mask`], once loaded.
-    pub mask: Option<Arc<MaskPixels>>,
+    pub mask: MaskKey,
 }
 
 /// The radius of the first dark ring of a circular aperture's pattern on an `n` grid, times the
@@ -609,39 +563,23 @@ pub(crate) fn effective_airy_radius(airy_radius: f32) -> f32 {
 /// The blur of Bevy's `Bloom::NATURAL`, as a sum of Gaussians `(sigma, weight)`, with `sigma` a
 /// fraction of the image's height. Bloom blurs through a chain of mips whose first is 512 texels
 /// tall at any screen size, so its blur scales with the screen's height. This is a fit, within 2.4%,
-/// to that chain simulated from Bevy's shaders without its firefly weighting. The weights sum to 1.
-pub(crate) const BLOOM_GAUSSIANS: [(f32, f32); 14] = {
-    // Fitted weights, normalized below to sum to 1.
-    const FIT: [(f32, f32); 14] = [
-        (0.002222, 0.295178),
-        (0.003143, 0.087321),
-        (0.006285, 0.164641),
-        (0.008889, 0.033751),
-        (0.012571, 0.055219),
-        (0.017778, 0.073206),
-        (0.025142, 0.020581),
-        (0.035556, 0.054771),
-        (0.050283, 0.025788),
-        (0.071111, 0.017536),
-        (0.100566, 0.048759),
-        (0.142222, 0.000286),
-        (0.284444, 0.117606),
-        (0.402265, 0.038663),
-    ];
-    let mut total = 0.0;
-    let mut i = 0;
-    while i < FIT.len() {
-        total += FIT[i].1;
-        i += 1;
-    }
-    let mut out = FIT;
-    let mut i = 0;
-    while i < FIT.len() {
-        out[i].1 = FIT[i].1 / total;
-        i += 1;
-    }
-    out
-};
+/// to that chain simulated from Bevy's shaders without its firefly weighting.
+pub(crate) const BLOOM_GAUSSIANS: [(f32, f32); 14] = [
+    (0.002222, 0.295178),
+    (0.003143, 0.087321),
+    (0.006285, 0.164641),
+    (0.008889, 0.033751),
+    (0.012571, 0.055219),
+    (0.017778, 0.073206),
+    (0.025142, 0.020581),
+    (0.035556, 0.054771),
+    (0.050283, 0.025788),
+    (0.071111, 0.017536),
+    (0.100566, 0.048759),
+    (0.142222, 0.000286),
+    (0.284444, 0.117606),
+    (0.402265, 0.038663),
+];
 
 /// The share of the image Bevy's `Bloom::NATURAL` replaces with its blur.
 pub(crate) const BLOOM_INTENSITY: f32 = 0.15;
@@ -649,7 +587,7 @@ pub(crate) const BLOOM_INTENSITY: f32 = 0.15;
 /// The spectrum of a sum of Gaussians `(sigma, weight)` on an `n` by `n` grid, in the layout of
 /// [`glare_kernel`]. The sigmas are fractions of the image's height, and `texels_per_height` is that
 /// height in grid texels. Each Gaussian is averaged over each texel and normalized on the grid, so
-/// ones narrower than a texel become a single texel.
+/// ones narrower than a texel become a single texel. The sum is scaled to unit energy.
 pub(crate) fn gaussian_kernel(
     gaussians: &[(f32, f32)],
     texels_per_height: f32,
@@ -678,6 +616,7 @@ pub(crate) fn gaussian_kernel(
             }
         }
     }
+    normalize(&mut grid.data, |c| &mut c.re);
     grid.fft(&*FftPlanner::new().plan_fft_forward(n));
     grid.data.iter().map(|c| [c.re; 3]).collect()
 }
@@ -722,7 +661,7 @@ fn diffraction_pattern(settings: &GlareSettings, n: usize) -> Vec<f32> {
         if !aperture.transmits(p) || blockers.blocks(p) {
             return 0.0;
         }
-        settings.mask.as_ref().map_or(1.0, |mask| mask.sample(p))
+        settings.mask.0.as_ref().map_or(1.0, |mask| mask.sample(p))
     });
     pupil.fft(&*FftPlanner::new().plan_fft_forward(n));
     pupil.data.iter().map(Complex32::norm_sqr).collect()
@@ -898,7 +837,10 @@ pub(crate) fn disk_kernels(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use super::*;
+    use crate::mask::MaskPixels;
     use bevy::{
         asset::RenderAssetUsages,
         render::render_resource::{Extent3d, TextureDimension, TextureFormat},
@@ -909,7 +851,7 @@ mod tests {
             aperture,
             airy_radius: 4.0,
             halo: 0.3,
-            mask: None,
+            mask: MaskKey(None),
         }
     }
 
@@ -977,7 +919,7 @@ mod tests {
         }
     }
 
-    fn mask(value: f32) -> Option<Arc<MaskPixels>> {
+    fn mask(value: f32) -> MaskKey {
         let size = Extent3d {
             width: 2,
             height: 2,
@@ -994,7 +936,7 @@ mod tests {
             TextureFormat::Rgba32Float,
             RenderAssetUsages::default(),
         );
-        Some(Arc::new(MaskPixels::from_image(&image).unwrap()))
+        MaskKey(Some(Arc::new(MaskPixels::from_image(&image).unwrap())))
     }
 
     /// With no light through the aperture there is no pattern, and the kernel leaves the image as it
@@ -1006,7 +948,7 @@ mod tests {
             radius: 1.5,
         }));
         for (aperture, mask) in [
-            (covered, None),
+            (covered, MaskKey(None)),
             (round(None), mask(0.0)),
             (round(None), mask(f32::NAN)),
         ] {
@@ -1027,14 +969,6 @@ mod tests {
                 64,
             ));
         }
-    }
-
-    /// A NaN texel in a mask is opaque, and the rest of the mask still counts.
-    #[test]
-    fn masks_read_nan_as_opaque() {
-        assert_eq!(mask(f32::NAN), mask(0.0));
-        assert_eq!(mask(0.5).unwrap().sample(Vec2::ZERO), 0.5);
-        assert_eq!(mask(2.0), mask(1.0));
     }
 
     /// The outline turns counter-clockwise, in the same space that obstructions are drawn in.

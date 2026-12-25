@@ -10,6 +10,7 @@ use bevy::{
     pbr::ScreenSpaceReflections,
     post_process::bloom::Bloom,
     prelude::*,
+    render::camera::{MipBias, TemporalJitter},
     window::WindowResolution,
 };
 use bevy_lens_flare::{Fireflies, LensFlare};
@@ -23,7 +24,7 @@ use crate::{
     animation::Frame,
     controls::Gesture,
     scenes::{car::CarPaint, studio},
-    settings::{AperturePreset, FlareSettings, LensPreset, Scene, Settings},
+    settings::{AperturePreset, FlarePreset, FlareSettings, LensPreset, Scene, Settings},
 };
 
 pub fn plugin(app: &mut App) {
@@ -226,9 +227,11 @@ fn apply_controls(
     let mut camera = commands.entity(*camera);
     if settings.scene != Scene::Points {
         if controls.taa {
-            camera.insert(TemporalAntiAliasing::default());
+            // Only if it is off: inserting it again would restart its history.
+            camera.insert_if_new(TemporalAntiAliasing::default());
         } else {
-            camera.remove::<TemporalAntiAliasing>();
+            // With the jitter and mip bias it brought. Other effects may need its prepasses.
+            camera.remove::<(TemporalAntiAliasing, TemporalJitter, MipBias)>();
         }
     }
     // Only the showroom shades deferred, which screen-space reflections need.
@@ -239,19 +242,26 @@ fn apply_controls(
             camera.remove::<ScreenSpaceReflections>();
         }
     }
-    camera.remove::<(LensFlare, Bloom)>();
-    match controls.effect {
-        EffectChoice::LensFlare => {
-            let flare = controls.flare(&settings.flare);
-            camera.insert(flare.build(settings.scene, &asset_server));
-        }
-        EffectChoice::BevyBloom => {
-            camera.insert(Bloom::NATURAL);
-        }
-        EffectChoice::BloomByFft => {
-            camera.insert(LensFlare::bevy_bloom());
-        }
-        EffectChoice::Off => {}
+    let flare = match controls.effect {
+        EffectChoice::LensFlare => Some(
+            controls
+                .flare(&settings.flare)
+                .build(settings.scene, &asset_server),
+        ),
+        EffectChoice::BloomByFft => Some(LensFlare::bevy_bloom()),
+        EffectChoice::BevyBloom | EffectChoice::Off => None,
+    };
+    // Replaced in place while it is on: removing it drops its kernels, and the next frame would
+    // stop to rebuild them.
+    if let Some(flare) = flare {
+        camera.insert(flare);
+    } else {
+        camera.remove::<LensFlare>();
+    }
+    if matches!(controls.effect, EffectChoice::BevyBloom) {
+        camera.insert(Bloom::NATURAL);
+    } else {
+        camera.remove::<Bloom>();
     }
 }
 
@@ -260,6 +270,8 @@ impl Controls {
     /// controls for.
     fn flare(&self, settings: &FlareSettings) -> FlareSettings {
         FlareSettings {
+            // The page chooses the camera, and has its own button for Bloom's look.
+            preset: FlarePreset::Camera,
             intensity: Some(self.intensity),
             halo: Some(self.halo),
             ghost_intensity: Some(self.ghost_intensity),

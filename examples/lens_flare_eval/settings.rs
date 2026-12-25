@@ -180,8 +180,6 @@ pub struct Sink {
 /// The images to save, and how to run while saving them.
 #[derive(Clone, PartialEq, Debug)]
 pub struct CaptureSettings {
-    /// `LF_HEADLESS`: whether to run without a window.
-    pub headless: bool,
     /// `LF_UNCAPPED`: whether to run without a frame cap.
     pub uncapped: bool,
     /// `LF_SHOTS`: the frames to save, in order. Never empty.
@@ -700,7 +698,6 @@ fn read_capture(
         );
     }
     let settings = CaptureSettings {
-        headless,
         uncapped: r.flag("LF_UNCAPPED").unwrap_or(false),
         shots: shots.unwrap_or_else(|| vec![30]),
         tag: r.text("LF_TAG").unwrap_or_else(|| scene.name().into()),

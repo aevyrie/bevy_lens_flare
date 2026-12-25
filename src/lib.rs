@@ -1,7 +1,20 @@
 //! Physically based lens glare and lens flare for Bevy, as a standalone plugin.
 //!
-//! Add [`LensFlarePlugin`] to the app and [`LensFlare`] to an HDR camera. See [`LensFlare`] for
-//! how it works.
+//! Add [`LensFlarePlugin`] to the app and [`LensFlare`] to a 3D camera:
+//!
+//! ```no_run
+//! use bevy::prelude::*;
+//! use bevy_lens_flare::{LensFlare, LensFlarePlugin};
+//!
+//! App::new()
+//!     .add_plugins((DefaultPlugins, LensFlarePlugin))
+//!     .add_systems(Startup, |mut commands: Commands| {
+//!         commands.spawn((Camera3d::default(), LensFlare::default()));
+//!     })
+//!     .run();
+//! ```
+//!
+//! See [`LensFlare`] for how it works, its settings and its limitations.
 
 mod lens;
 mod mask;

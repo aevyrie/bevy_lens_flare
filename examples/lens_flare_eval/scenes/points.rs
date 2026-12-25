@@ -54,9 +54,13 @@ pub fn plugin(app: &mut App) {
         .add_systems(Update, swing.after(count_frames));
 }
 
-/// A source that `LF_ANIMATE` moves, with the phase of its swing.
+/// A source that `LF_ANIMATE` moves from side to side.
 #[derive(Component)]
-struct Swing(f32);
+struct Swing {
+    /// Where it starts, in x.
+    start: f32,
+    phase: f32,
+}
 
 fn setup(
     mut commands: Commands,
@@ -74,7 +78,10 @@ fn setup(
             Mesh3d(sphere.clone()),
             MeshMaterial3d(materials.add(glowing(color * brightness * settings.point_scale))),
             Transform::from_translation(position),
-            Swing(i as f32),
+            Swing {
+                start: position.x,
+                phase: i as f32,
+            },
         ));
     }
     // A grey card, far dimmer than the sources, so the glare has something to spread over.
@@ -88,14 +95,14 @@ fn setup(
 /// With `LF_ANIMATE`, moves the sources slowly from side to side. The camera's own moves,
 /// `LF_PAN` and `LF_DRIVE`, leave them still.
 fn swing(frame: Res<Frame>, settings: Res<Settings>, mut sources: Query<(&mut Transform, &Swing)>) {
-    let Some(frame) = frame.scene_frame() else {
+    let Some(t) = frame.scene_time() else {
         return;
     };
     if !settings.animate || settings.pan.is_some() || settings.drive.is_some() {
         return;
     }
-    let t = frame as f32 / 60.0 + settings.start_time;
     for (mut transform, swing) in &mut sources {
-        transform.translation.x += 0.01 * ops::sin(t * 0.7 + swing.0);
+        let offset = 0.86 * (ops::cos(swing.phase) - ops::cos(t * 0.7 + swing.phase));
+        transform.translation.x = swing.start + offset;
     }
 }

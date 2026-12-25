@@ -16,7 +16,8 @@ cost, with comparisons to Bloom. It is published when `report/` changes on `main
 - **Lenses**: `LensDesign` is a list of glass surfaces you can write yourself. It has presets for a
   double-Gauss 50 mm (the default), a Cooke triplet, a Tessar, a 24 mm wide angle, a 180 mm
   telephoto and the human eye. `LensFlare::human_eye()` pairs the eye with a pupil aperture.
-- Energy is conserved: glare moves light and adds none. Use physical light units and exposure.
+- Glare conserves energy: it moves light and adds none. Ghosts are added to the image. Use physical
+  light units and exposure.
 - **Bloom's look**: `LensFlare::bevy_bloom()` reproduces Bevy's `Bloom::NATURAL` by FFT: its
   blur, taken from Bloom's mip chain, and `Fireflies::Bloom`, Bloom's dimming of bright pixels.
 - It is made from the image before temporal antialiasing, which dims small lights and loses the
@@ -78,7 +79,9 @@ that shares its GPU through a `gpuq` daemon, headless runs queue for slots on th
 `tools/build-web.sh` builds `lens_flare_eval` for WebGPU into `target-web/site`, and
 `tools/serve-web.py` serves it at <http://127.0.0.1:8790>. The build needs the
 `wasm32-unknown-unknown` target, `wasm-bindgen-cli` at the version of `wasm-bindgen` in
-`Cargo.lock`, and `wasm-opt`.
+`Cargo.lock`, and `wasm-opt`. The page opens on the showroom, which, like the neon scene, needs its
+downloaded model (see the top of [`main.rs`](examples/lens_flare_eval/main.rs)). Without the models,
+open <http://127.0.0.1:8790/?scene=sun>.
 
 ```sh
 tools/build-web.sh
@@ -108,6 +111,15 @@ and imageio-ffmpeg:
 tools/reel.sh
 ```
 
+## Lens comparison
+
+`tools/lenses.sh` renders the report's clip of the six lenses, `report/lenses.mp4`, and its still. It
+needs the same as the hero video:
+
+```sh
+tools/lenses.sh
+```
+
 ## Checking accuracy
 
 `tools/validate.py` compares the plugin's linear output with `scipy.signal.fftconvolve`, at full
@@ -121,3 +133,20 @@ LF_SCENE=points LF_HEADLESS=1 LF_HDR=1 LF_OFF=1 LF_TAG=val-points-off cargo run 
 LF_SCENE=points LF_HEADLESS=1 LF_HDR=1 LF_GHOSTS=0 LF_TAG=val-points-on cargo run --release --example lens_flare_eval
 tools/.venv/bin/python tools/validate.py out/val-points-off-f030.hdr16 out/val-points-on-f030.hdr16 out/psf-1024.f32 points
 ```
+
+## License
+
+Dual licensed under either of:
+
+* MIT License ([LICENSE-MIT](LICENSE-MIT) or <https://opensource.org/licenses/MIT>)
+* Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE) or
+  <https://www.apache.org/licenses/LICENSE-2.0>)
+
+The web demo's car and building models are not part of this repository, and are CC-BY 4.0. The
+[report](https://aevyrie.github.io/bevy_lens_flare/) credits their authors.
+
+### Contribution
+
+Unless you explicitly state otherwise, any contribution intentionally submitted for inclusion in the
+work by you, as defined in the Apache-2.0 license, shall be dual licensed as above, without any
+additional terms or conditions.

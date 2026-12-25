@@ -8,6 +8,7 @@ description = "Physically based lens glare and ghosts for Bevy, by FFT convoluti
 repository = "https://github.com/aevyrie/bevy_lens_flare"
 homepage = "https://aevyrie.github.io/bevy_lens_flare/"
 readme = "README.md"
+license = "MIT OR Apache-2.0"
 keywords = ["bevy", "lens-flare", "bloom", "glare", "fft"]
 categories = ["game-development", "graphics", "rendering"]
 exclude = ["/report", "/tools", "/web", "/.github"]
@@ -103,6 +104,12 @@ lto = "fat"
 codegen-units = 1
 debug = false
 panic = "abort"
+
+# The web has no threads, so building the flare's kernels holds up the page. These are built for
+# speed.
+[profile.web.package]
+bevy_lens_flare.opt-level = 3
+rustfft.opt-level = 3
 
 # Build the motion blur above against the same Bevy as this crate.
 [patch."https://github.com/aevyrie/bevy"]

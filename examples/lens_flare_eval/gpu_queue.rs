@@ -11,7 +11,9 @@
 
 use bevy::{
     prelude::*,
-    render::{render_resource::PollType, renderer::RenderDevice},
+    render::{
+        Extract, ExtractSchedule, RenderApp, render_resource::PollType, renderer::RenderDevice,
+    },
 };
 use std::{
     io::{self, BufRead, BufReader, Read, Write},
@@ -71,11 +73,11 @@ impl Drop for Slot {
 }
 
 impl GpuQueue {
-    /// Waits for a slot, if the run has no window and this machine has a daemon.
+    /// Waits for a slot, if the run captures and this machine has a daemon.
     pub fn join(settings: &Settings) -> Option<Self> {
         let capture = settings.capture.as_ref()?;
         // Inside `gpuq run`, the enclosing slot is this run's.
-        if !capture.headless || std::env::var_os("GPUQ_SLOT_DEADLINE").is_some() {
+        if std::env::var_os("GPUQ_SLOT_DEADLINE").is_some() {
             return None;
         }
         let client = Client {
@@ -92,6 +94,15 @@ impl GpuQueue {
             client,
             slot: Some(slot),
         }))))
+    }
+
+    /// Has the app take turns between its frames. An app that doesn't render won't use the GPU, so
+    /// the slot is handed back at once and this returns `None`.
+    pub fn add_to(self, app: &mut App) -> Option<Self> {
+        app.get_sub_app_mut(RenderApp)?
+            .add_systems(ExtractSchedule, take_turns);
+        app.insert_resource(self.clone());
+        Some(self)
     }
 }
 
@@ -214,10 +225,13 @@ fn json_field<'a>(json: &'a str, key: &str) -> Option<&'a str> {
 
 /// Between frames: near the end of the slot, lets the GPU finish, hands the slot back and waits
 /// for the next one.
-pub fn take_turns(
-    queue: Res<GpuQueue>,
-    device: Option<Res<RenderDevice>>,
-    frame: Res<Frame>,
+///
+/// Runs in [`ExtractSchedule`], when the render thread has submitted the last frame and hasn't
+/// started the next.
+fn take_turns(
+    queue: Extract<Res<GpuQueue>>,
+    frame: Extract<Res<Frame>>,
+    device: Res<RenderDevice>,
     mut started: Local<bool>,
 ) {
     let mut turn = queue.0.lock().unwrap();
@@ -231,12 +245,7 @@ pub fn take_turns(
         return;
     }
     turn.client.log(format_args!("handing back"));
-    // The render thread may still be drawing the last frame: let it submit, then wait for the
-    // GPU.
-    std::thread::sleep(Duration::from_millis(100));
-    if let Some(device) = device {
-        let _ = device.poll(PollType::wait_indefinitely());
-    }
+    let _ = device.poll(PollType::wait_indefinitely());
     turn.slot = None;
     turn.slot = Some(turn.client.wait_for_slot(None));
 }

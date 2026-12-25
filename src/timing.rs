@@ -7,9 +7,10 @@
 //! from the end of the first marker to the end of the second. TAA, motion blur and depth of field run
 //! between the two parts, and are left out.
 //!
-//! Bevy's `RenderDiagnosticsPlugin` measures a span with timestamps inside an encoder, which Metal
-//! and WebGPU don't have, so there it gives only CPU times. The stamps here are all at the ends of
-//! render passes because on Metal a compute pass's stamps and a render pass's don't share a timeline.
+//! Bevy's `RenderDiagnosticsPlugin` measures a span with timestamps inside an encoder, which Apple
+//! GPUs and WebGPU don't have, so there it gives only CPU times. The stamps here are all at the ends
+//! of render passes because on Metal a compute pass's stamps and a render pass's don't share a
+//! timeline.
 //!
 //! Needs the device feature `TIMESTAMP_QUERY`; without it, nothing is measured.
 
@@ -27,11 +28,14 @@ use bevy::{
     ecs::{
         query::With,
         resource::Resource,
-        schedule::{IntoScheduleConfigs, ScheduleConfigs},
-        system::{Commands, Res, ScheduleSystem},
+        schedule::IntoScheduleConfigs,
+        system::{Commands, Res},
     },
     log::info,
-    post_process::bloom::{Bloom, bloom},
+    post_process::{
+        bloom::{Bloom, bloom},
+        motion_blur::motion_blur,
+    },
     render::{
         Render, RenderStartup, RenderSystems,
         render_resource::{
@@ -44,7 +48,10 @@ use bevy::{
 };
 use wgpu::{QuerySet, QuerySetDescriptor, QueryType, RenderPassTimestampWrites};
 
-use crate::render::{ExtractedLensFlare, ViewTextures};
+use crate::{
+    ordering::{Systems, depth_of_field_sets},
+    render::{ExtractedLensFlare, ViewTextures},
+};
 
 /// The marker pass: one texel that reads the input image.
 const MARKER: &str = r#"
@@ -98,8 +105,9 @@ struct Slot {
 struct State {
     slots: Vec<Slot>,
     frame: usize,
-    /// The measurement under way in the view being rendered.
-    current: Option<u32>,
+    /// The measurement under way in the view being rendered, for each [`Effect`]. Bloom's runs
+    /// between the two parts of the flare's on a camera that has both.
+    current: [Option<u32>; 2],
     /// Times in ms, for each [`Effect`].
     samples: [Vec<f64>; 2],
 }
@@ -115,20 +123,20 @@ struct Timing {
     state: Mutex<State>,
 }
 
-type Systems = ScheduleConfigs<ScheduleSystem>;
-
 /// Times the flare's two passes, and Bevy's Bloom. Returns the passes with their markers around
 /// them.
 pub(crate) fn install(render_app: &mut SubApp, make: Systems, add: Systems) -> (Systems, Systems) {
+    // Motion blur and depth of field run just before and after Bloom, and aren't part of its time.
+    let mut end_bloom = bloom_end.after(bloom).before(tonemapping);
+    for pass in depth_of_field_sets() {
+        end_bloom = end_bloom.before(pass);
+    }
     render_app
         .add_systems(RenderStartup, init)
         .add_systems(Render, read_back.in_set(RenderSystems::Cleanup))
         .add_systems(
             Core3d,
-            (
-                bloom_start.before(bloom),
-                bloom_end.after(bloom).before(tonemapping),
-            )
+            (bloom_start.after(motion_blur).before(bloom), end_bloom)
                 .in_set(Core3dSystems::PostProcess),
         );
     (
@@ -150,22 +158,22 @@ fn make_start(view: FlareView, timing: Option<Res<Timing>>, mut ctx: RenderConte
 fn make_end(view: FlareView, timing: Option<Res<Timing>>, mut ctx: RenderContext) {
     if let Some(timing) = timing {
         let (_, textures) = view.into_inner();
-        timing.mark(1, &textures.flare.default_view, &mut ctx);
+        timing.mark(Effect::LensFlare, 1, &textures.flare.default_view, &mut ctx);
     }
 }
 
 fn add_start(view: FlareView, timing: Option<Res<Timing>>, mut ctx: RenderContext) {
     if let Some(timing) = timing {
         let (target, _) = view.into_inner();
-        timing.mark(2, target.main_texture_view(), &mut ctx);
+        timing.mark(Effect::LensFlare, 2, target.main_texture_view(), &mut ctx);
     }
 }
 
 fn add_end(view: FlareView, timing: Option<Res<Timing>>, mut ctx: RenderContext) {
     if let Some(timing) = timing {
         let (target, _) = view.into_inner();
-        timing.mark(3, target.main_texture_view(), &mut ctx);
-        timing.finish(ctx.command_encoder());
+        timing.mark(Effect::LensFlare, 3, target.main_texture_view(), &mut ctx);
+        timing.finish(Effect::LensFlare, ctx.command_encoder());
     }
 }
 
@@ -179,8 +187,9 @@ fn bloom_start(view: BloomView, timing: Option<Res<Timing>>, mut ctx: RenderCont
 
 fn bloom_end(view: BloomView, timing: Option<Res<Timing>>, mut ctx: RenderContext) {
     if let Some(timing) = timing {
-        timing.mark(1, view.into_inner().main_texture_view(), &mut ctx);
-        timing.finish(ctx.command_encoder());
+        let target = view.into_inner();
+        timing.mark(Effect::Bloom, 1, target.main_texture_view(), &mut ctx);
+        timing.finish(Effect::Bloom, ctx.command_encoder());
     }
 }
 
@@ -264,7 +273,7 @@ fn init(mut commands: Commands, device: Res<RenderDevice>, queue: Res<RenderQueu
                 })
                 .collect(),
             frame: 0,
-            current: None,
+            current: [None; 2],
             samples: default(),
         }),
     });
@@ -277,22 +286,22 @@ impl Timing {
         {
             let mut state = self.state.lock().unwrap();
             let frame = state.frame;
-            state.current = None;
+            state.current[effect as usize] = None;
             for (i, slot) in state.slots.iter_mut().enumerate() {
                 if slot.state == SlotState::Free {
                     slot.state = SlotState::Stamped(frame);
                     slot.effect = effect;
-                    state.current = Some(i as u32);
+                    state.current[effect as usize] = Some(i as u32);
                     break;
                 }
             }
         }
-        self.mark(0, target.main_texture_view(), ctx);
+        self.mark(effect, 0, target.main_texture_view(), ctx);
     }
 
-    /// Marks stamp `index` of the current measurement, once `input` is written.
-    fn mark(&self, index: u32, input: &wgpu::TextureView, ctx: &mut RenderContext) {
-        let current = self.state.lock().unwrap().current;
+    /// Marks stamp `index` of the effect's current measurement, once `input` is written.
+    fn mark(&self, effect: Effect, index: u32, input: &wgpu::TextureView, ctx: &mut RenderContext) {
+        let current = self.state.lock().unwrap().current[effect as usize];
         if let Some(slot) = current {
             self.stamp(ctx.command_encoder(), input, slot * STAMPS + index);
         }
@@ -333,10 +342,11 @@ impl Timing {
         pass.draw(0..3, 0..1);
     }
 
-    /// Ends the current measurement, and resolves those stamped at least [`RESOLVE_AGE`] frames ago.
-    fn finish(&self, encoder: &mut CommandEncoder) {
+    /// Ends the effect's current measurement, and resolves those stamped at least [`RESOLVE_AGE`]
+    /// frames ago.
+    fn finish(&self, effect: Effect, encoder: &mut CommandEncoder) {
         let mut state = self.state.lock().unwrap();
-        state.current = None;
+        state.current[effect as usize] = None;
         let frame = state.frame;
         for (i, slot) in state.slots.iter_mut().enumerate() {
             if let SlotState::Stamped(stamped) = slot.state

@@ -24,9 +24,9 @@ use crate::{Aperture, LensDesign};
 ///   and coating reflectance, per channel, then applied to the whole image: a ghost is the image
 ///   scaled about its centre and blurred by the aperture's shape.
 ///
-/// Both conserve energy: glare takes its light from the image rather than adding it. Like a real
-/// camera, they are only visible from sources far brighter than the exposure: use physical light
-/// units and exposure.
+/// Glare conserves energy: it takes its light from the image rather than adding to it. Ghosts are
+/// added to the image. As in a real camera, both are only visible from sources far brighter than
+/// the exposure: use physical light units and exposure.
 ///
 /// This replaces [`Bloom`](bevy::post_process::bloom::Bloom); don't use both on one camera.
 ///
@@ -35,10 +35,12 @@ use crate::{Aperture, LensDesign};
 /// by the motion and depth of what is behind it. So the flare of a light that is out of focus or
 /// moving stays sharp.
 ///
-/// The glare's pattern is computed on the CPU. The first one is ready with the first frame. When the
-/// aperture, f-number, halo, starburst size, grid or window size changes, the new one is made in the
-/// background, in a tenth of a second or so, and the old one is drawn until then. The
-/// intensities can change every frame at no cost.
+/// The patterns of the glare and the ghosts are computed on the CPU. The first ones are ready with the
+/// first frame. When the window size or a setting that shapes them changes, the new ones are made in
+/// the background, and the old ones are drawn until then. That takes about a tenth of a second on the
+/// smallest grid, and up to most of a second on the largest. For ghosts, the field of view is one of
+/// those settings. The intensities can change every frame at no cost, but raising
+/// [`ghost_intensity`](Self::ghost_intensity) from `0.0` computes the ghosts within that frame.
 ///
 /// Limitations:
 /// - Only what is on screen flares: a light just outside the view casts no ghosts.
@@ -58,7 +60,8 @@ pub struct LensFlare {
     /// diffraction at [`f_number`](Self::f_number), on a full-frame sensor (24 mm tall). The
     /// starburst is drawn larger than a real one ([`starburst_size`](Self::starburst_size)), so
     /// this sets the share of each pixel's light that goes into it to match: about 3% at f/8
-    /// with the defaults. Values above `1.0` are stronger than a real lens.
+    /// with the defaults. Values above `1.0` are stronger than a real lens, up to where all of the
+    /// light is glare. `0.0` turns the glare off.
     pub intensity: f32,
     /// The shape of the iris, which shapes the starburst and the ghosts.
     pub aperture: Aperture,
@@ -73,10 +76,12 @@ pub struct LensFlare {
     pub starburst_size: f32,
     /// The share of the light that the glass scatters into a smooth halo, at an
     /// [`intensity`](Self::intensity) of `1.0`. Unlike the starburst, it doesn't change with the
-    /// [`f_number`](Self::f_number).
+    /// [`f_number`](Self::f_number). From `0.0` (no halo) to `1.0`; the default is `0.0044`.
     pub halo: f32,
-    /// The lens's f-number. A smaller f-number makes larger, dimmer ghosts and weaker
-    /// diffraction spikes.
+    /// The lens's f-number, at least `0.5`. A smaller f-number makes larger, dimmer ghosts and
+    /// weaker diffraction spikes. The ghosts stop growing at the widest that the stop of the
+    /// [`lens`](Self::lens) opens, about f/2 for the default lens. It is separate from the camera's
+    /// exposure and depth of field.
     pub f_number: f32,
     /// The lens whose internal reflections make the ghosts.
     pub lens: LensDesign,
@@ -113,8 +118,9 @@ pub enum Fireflies {
     /// A lone bright pixel loses most of its glare. A light more than a pixel across keeps all of
     /// it. For rendering without temporal antialiasing.
     Clamp,
-    /// Dim every pixel as Bevy's bloom does, by about `1 / (1 + luminance / 4)`: everything
-    /// much brighter than 4 makes about the same, small glare, lamps and the sun included. For
+    /// Dim every pixel as Bevy's bloom does. A pixel of luminance `L` is multiplied by
+    /// `0.5 / (1 + L / 8) + 0.5 / (1 + L / 32)`, so it counts as 20 at most. Everything much
+    /// brighter than that makes about the same small glare, lamps and the sun included. For
     /// matching Bloom.
     Bloom,
 }

@@ -4,8 +4,7 @@ use bevy::{
     camera::MainPassResolutionOverride,
     ecs::{
         component::Component,
-        entity::Entity,
-        system::{Commands, Query, Res},
+        system::{Query, Res},
     },
     math::{UVec2, UVec4, Vec2, Vec4},
     render::{
@@ -123,10 +122,10 @@ impl BlurPlace {
 const BLUR_FADE: u32 = 4;
 
 /// The rows of its own grid that a blur reaches past the image, above and below: its radius, its
-/// soft edge, and two more for bilinear reads.
+/// soft edge, and two more for bilinear reads. Capped where the two margins meet, or share one row.
 pub(super) fn blur_margin(n: u32, size: u32, region: UVec2, radius: f32) -> u32 {
     let margin = (radius * size as f32 / n as f32).ceil() as u32 + BLUR_FADE + 2;
-    margin.min((size - blur_rows(n, size, region)) / 2)
+    margin.min((size - blur_rows(n, size, region)).div_ceil(2))
 }
 
 /// The image region's rows in a blur's grid.
@@ -135,20 +134,18 @@ pub(super) fn blur_rows(n: u32, size: u32, region: UVec2) -> u32 {
 }
 
 pub(super) fn prepare_uniforms(
-    mut commands: Commands,
     render_device: Res<RenderDevice>,
     render_queue: Res<RenderQueue>,
     mut views: Query<(
-        Entity,
         &ExtractedView,
         &ExtractedLensFlare,
         &ViewKernels,
         &ViewTextures,
         Option<&MainPassResolutionOverride>,
-        Option<&mut ViewUniforms>,
+        &mut ViewUniforms,
     )>,
 ) {
-    for (entity, view, extracted, kernels, textures, resolution, uniforms) in &mut views {
+    for (view, extracted, kernels, textures, resolution, mut uniforms) in &mut views {
         let settings = &extracted.settings;
         if !settings.is_on() {
             continue;
@@ -159,31 +156,20 @@ pub(super) fn prepare_uniforms(
             textures,
             view.main_pass_viewport(resolution),
         );
-        let composite = Composite {
+        uniforms.composite.set(Composite {
             view: view.viewport,
             intensity: glare.intensity,
-        };
-        let ghosts = match &kernels.ghosts {
+        });
+        uniforms.glare.set(glare);
+        uniforms.ghosts.set(match &kernels.ghosts {
             Some(ghosts) => ghost_params(settings, ghosts),
             None => default(),
-        };
-        let write = |uniforms: &mut ViewUniforms| {
-            uniforms.glare.set(glare);
-            uniforms.ghosts.set(ghosts);
-            uniforms.composite.set(composite);
-            uniforms.glare.write_buffer(&render_device, &render_queue);
-            uniforms.ghosts.write_buffer(&render_device, &render_queue);
-            uniforms
-                .composite
-                .write_buffer(&render_device, &render_queue);
-        };
-        if let Some(mut uniforms) = uniforms {
-            write(&mut uniforms);
-        } else {
-            let mut uniforms = ViewUniforms::default();
-            write(&mut uniforms);
-            commands.entity(entity).insert(uniforms);
-        }
+        });
+        uniforms.glare.write_buffer(&render_device, &render_queue);
+        uniforms.ghosts.write_buffer(&render_device, &render_queue);
+        uniforms
+            .composite
+            .write_buffer(&render_device, &render_queue);
     }
 }
 
@@ -255,7 +241,7 @@ mod tests {
         }
     }
 
-    /// A blur's rows, with its margins, always fit in its grid.
+    /// A blur's rows, with its margins, fit in its grid, but for the row that both margins can share.
     #[test]
     fn blur_margins_fit_the_grid() {
         for region in [
@@ -266,7 +252,7 @@ mod tests {
             for size in BLUR_SHRINKS.map(|shrink| 512 / shrink) {
                 for radius in [0.5, 20.0, 500.0] {
                     let margin = blur_margin(512, size, region, radius);
-                    assert!(blur_rows(512, size, region) + 2 * margin <= size);
+                    assert!(blur_rows(512, size, region) + 2 * margin <= size + 1);
                 }
             }
         }

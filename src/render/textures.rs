@@ -7,9 +7,10 @@ use bevy::{
         entity::Entity,
         system::{Commands, Query, Res, ResMut},
     },
+    image::ToExtents,
     math::{UVec2, Vec4Swizzles as _},
     render::{
-        render_resource::{Extent3d, TextureDescriptor, TextureDimension, TextureUsages},
+        render_resource::{TextureDescriptor, TextureDimension, TextureUsages},
         renderer::RenderDevice,
         texture::{CachedTexture, TextureCache},
         view::ExtractedView,
@@ -66,11 +67,7 @@ pub(super) fn prepare_textures(
                 &render_device,
                 TextureDescriptor {
                     label: Some(label),
-                    size: Extent3d {
-                        width: size.x,
-                        height: size.y,
-                        depth_or_array_layers: layers,
-                    },
+                    size: size.extend(layers).to_extents(),
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: TextureDimension::D2,
@@ -80,16 +77,15 @@ pub(super) fn prepare_textures(
                 },
             )
         };
-        let mut texture = |label, size| layers(label, size, 1);
         let region = kernels.glare.key.region;
         let screen = view.main_pass_viewport(resolution).zw().max(UVec2::ONE);
         let half = (screen + 1) / 2;
         let clamped = (extracted.settings.fireflies == Fireflies::Clamp)
-            .then(|| texture("lens_flare_clamped", half));
+            .then(|| layers("lens_flare_clamped", half, 1));
         let source = if clamped.is_some() { half } else { screen };
         let columns = shrunk_columns_size(region, source)
-            .map(|size| texture("lens_flare_shrunk_columns", size));
-        let flare = texture("lens_flare", region);
+            .map(|size| layers("lens_flare_shrunk_columns", size, 1));
+        let flare = layers("lens_flare", region, 1);
         let ghosts = kernels.visible_ghosts().map(|ghosts| GhostTextures {
             image: layers("lens_flare_shrunk", region, 1),
             blurs: layers(
@@ -110,7 +106,7 @@ pub(super) fn prepare_textures(
 }
 
 /// How far a cell can be from a whole number of pixels, and be treated as whole. `cell_size` in the
-/// shader rounds with this.
+/// shader rounds with this, when the remainder over the whole image is also small.
 const CELL_TOLERANCE: f32 = 0.05;
 
 /// When cells are more than 4 pixels across, the shrink runs in two steps (`shrink_columns`, then

@@ -18,12 +18,19 @@ pub struct Frame {
     count: u32,
     loaded: Option<u32>,
     started: Option<u32>,
+    /// The time in the scene's moves, in seconds.
+    seconds: f32,
 }
 
 impl Frame {
     /// How many frames the scene has run for, or `None` while it loads.
     pub fn scene_frame(&self) -> Option<u32> {
         self.started.map(|started| self.count - started)
+    }
+
+    /// The time that the scene's moves have reached, in seconds, or `None` while it loads.
+    pub fn scene_time(&self) -> Option<f32> {
+        self.started.map(|_| self.seconds)
     }
 
     /// Whether every asset has loaded.
@@ -40,6 +47,8 @@ impl Frame {
 
 pub fn count_frames(
     mut frame: ResMut<Frame>,
+    time: Res<Time>,
+    settings: Res<Settings>,
     asset_server: Res<AssetServer>,
     loading: Query<&WorldAssetRoot, With<Loading>>,
 ) {
@@ -47,16 +56,27 @@ pub fn count_frames(
     let loaded = loading
         .iter()
         .all(|root| asset_server.is_loaded_with_dependencies(&root.0));
-    if !loaded {
-        frame.loaded = None;
-        return;
-    }
     let count = frame.count;
-    let loaded_at = *frame.loaded.get_or_insert(count);
-    // Pipelines compile in the render world, so give them a fixed number of frames after the
-    // assets load.
-    if frame.started.is_none() && count >= 120 && count >= loaded_at + 90 {
-        frame.started = Some(count);
+    if loaded {
+        let loaded_at = *frame.loaded.get_or_insert(count);
+        // Pipelines compile in the render world, so give them a fixed number of frames after the
+        // assets load.
+        if frame.started.is_none() && count >= 120 && count >= loaded_at + 90 {
+            frame.started = Some(count);
+        }
+    } else {
+        frame.loaded = None;
+    }
+
+    if let Some(frames) = frame.scene_frame() {
+        frame.seconds = if frames == 0 {
+            settings.start_time
+        } else if settings.capture.is_some() {
+            // Captures are frames of a 60 fps clip, however long each takes to render.
+            frames as f32 / 60.0 + settings.start_time
+        } else {
+            frame.seconds + time.delta_secs()
+        };
     }
 }
 
@@ -66,10 +86,9 @@ pub fn move_camera(
     settings: Res<Settings>,
     mut cameras: Query<&mut Transform, With<Camera3d>>,
 ) {
-    let Some(frame) = frame.scene_frame() else {
+    let Some(t) = frame.scene_time() else {
         return;
     };
-    let t = frame as f32 / 60.0 + settings.start_time;
     for mut transform in &mut cameras {
         if let Some(pan) = settings.pan {
             transform.look_to(pan.direction(t), Vec3::Y);

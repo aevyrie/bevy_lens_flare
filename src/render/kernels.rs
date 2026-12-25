@@ -28,7 +28,7 @@ use super::{
 use crate::{
     Aperture, Glare, LensFlare,
     lens::{Ghost, GhostSetup, Ghosts},
-    mask::{ApertureMasks, MaskKey},
+    mask::{ApertureMasks, MaskKey, MaskPixels},
     psf,
 };
 
@@ -63,11 +63,9 @@ pub(super) struct GlareKey {
 #[derive(Clone, PartialEq)]
 enum GlareSource {
     Lens {
-        aperture: Aperture,
-        /// [`LensFlare::starburst_size`] in grid texels.
-        airy_radius: f32,
-        split: GlareSplit,
-        mask: MaskKey,
+        settings: psf::GlareSettings,
+        /// See [`GlareSplit::share`].
+        share: f32,
     },
     Bloom,
 }
@@ -119,8 +117,9 @@ impl Disks {
 /// grid's size over the blur's, largest grid first.
 pub(super) const BLUR_SHRINKS: [u32; 3] = [2, 4, 8];
 
-/// A result being computed on another thread, and what it is computed from. One at a time: while an
-/// input keeps changing, as in a window resize, each result is still finished and shown.
+/// A result being computed on another thread, and what it is computed from. Only one is waited for:
+/// while an input keeps changing, as in a window resize, each result is still finished and shown.
+/// Dropping it discards the result, but a computation that has begun runs to its end.
 struct Background<K, T>(Option<(K, Task<T>)>);
 
 impl<K: Clone + Send + 'static, T: Send + 'static> Background<K, T> {
@@ -170,11 +169,16 @@ pub(super) fn prepare_kernels(
         let key = GlareKey::new(settings, n, image_region(n, size), mask);
         if let Some(mut kernels) = kernels {
             let kernels = &mut *kernels;
-            if let Some((key, spectrum)) = kernels.next_glare.take() {
+            if kernels.glare.key != key
+                && let Some((key, spectrum)) = kernels.next_glare.take()
+            {
                 kernels.glare =
                     ViewGlare::new(key, &spectrum, Some(&kernels.glare), &render_device);
             }
-            if kernels.glare.key != key {
+            if kernels.glare.key == key {
+                // If the settings changed and changed back, a kernel for the change isn't shown.
+                kernels.next_glare = Background(None);
+            } else {
                 kernels.next_glare.start(key, GlareKey::build);
             }
             prepare_ghosts(kernels, extracted, n / 2, size, &render_device);
@@ -203,13 +207,10 @@ fn prepare_ghosts(
 ) {
     let settings = &extracted.settings;
     // Their brightness is applied each frame, so it can change freely above 0.
-    if settings.ghost_intensity <= 0.0 {
+    if settings.ghost_intensity.is_nan() || settings.ghost_intensity <= 0.0 {
         kernels.ghosts = None;
         kernels.next_ghosts = Background(None);
         return;
-    }
-    if let Some((build, disks)) = kernels.next_ghosts.take() {
-        kernels.ghosts = Some(ViewGhosts::new(build, &disks, render_device));
     }
     let region = image_region(n, size);
     let setup = GhostSetup {
@@ -220,11 +221,19 @@ fn prepare_ghosts(
         turn_shows: settings.aperture.turn_shows(),
     };
     let outline = settings.aperture.outline();
-    if let Some(old) = &kernels.ghosts
-        && old.setup == setup
-        && old.disks_key.n == n
-        && old.disks_key.outline == outline
+    let is_current = |ghosts: &Option<ViewGhosts>| {
+        ghosts.as_ref().is_some_and(|ghosts| {
+            ghosts.setup == setup && ghosts.disks_key.n == n && ghosts.disks_key.outline == outline
+        })
+    };
+    if !is_current(&kernels.ghosts)
+        && let Some((build, disks)) = kernels.next_ghosts.take()
     {
+        kernels.ghosts = Some(ViewGhosts::new(build, &disks, render_device));
+    }
+    if is_current(&kernels.ghosts) {
+        // As for the glare: disks for settings that have changed back aren't shown.
+        kernels.next_ghosts = Background(None);
         return;
     }
     let Ghosts { ghosts, radii } = setup.ghosts();
@@ -238,6 +247,7 @@ fn prepare_ghosts(
         Some(old) if old.disks_key == disks_key => {
             old.setup = setup;
             old.ghosts = ghosts;
+            kernels.next_ghosts = Background(None);
         }
         current => {
             let build = GhostBuild {
@@ -287,19 +297,22 @@ impl ViewGlare {
 }
 
 impl GlareKey {
-    fn new(
-        settings: &LensFlare,
-        n: u32,
-        region: UVec2,
-        mask: Option<Arc<psf::MaskPixels>>,
-    ) -> Self {
+    fn new(settings: &LensFlare, n: u32, region: UVec2, mask: Option<Arc<MaskPixels>>) -> Self {
         let source = match settings.glare {
-            Glare::Lens => GlareSource::Lens {
-                aperture: settings.aperture.clone(),
-                airy_radius: settings.starburst_size * region.y as f32,
-                split: GlareSplit::new(settings, region),
-                mask: MaskKey(mask),
-            },
+            Glare::Lens => {
+                let split = GlareSplit::new(settings, region);
+                GlareSource::Lens {
+                    settings: psf::GlareSettings {
+                        aperture: settings.aperture.clone(),
+                        // `max` also turns a NaN into 0. A NaN never equals itself, so the kernel
+                        // would be rebuilt without end.
+                        airy_radius: (settings.starburst_size * region.y as f32).max(0.0),
+                        halo: split.halo,
+                        mask: MaskKey(mask),
+                    },
+                    share: split.share,
+                }
+            }
             Glare::Bloom => GlareSource::Bloom,
         };
         Self { n, region, source }
@@ -308,27 +321,14 @@ impl GlareKey {
     /// The share of each pixel's light that goes into the glare, at `intensity`.
     pub fn share(&self, intensity: f32) -> f32 {
         let share = match &self.source {
-            GlareSource::Lens { split, .. } => split.share,
+            GlareSource::Lens { share, .. } => *share,
             GlareSource::Bloom => psf::BLOOM_INTENSITY,
         };
-        (intensity.max(0.0) * share).min(1.0)
-    }
-
-    /// What a lens's kernel is made from, or `None` for Bloom's.
-    fn lens_settings(&self) -> Option<psf::GlareSettings> {
-        match &self.source {
-            GlareSource::Lens {
-                aperture,
-                airy_radius,
-                split,
-                mask,
-            } => Some(psf::GlareSettings {
-                aperture: aperture.clone(),
-                airy_radius: *airy_radius,
-                halo: split.halo,
-                mask: mask.0.clone(),
-            }),
-            GlareSource::Bloom => None,
+        // Also catches an infinite share at no intensity, which would multiply to NaN.
+        if intensity > 0.0 {
+            (intensity * share).min(1.0)
+        } else {
+            0.0
         }
     }
 
@@ -336,9 +336,11 @@ impl GlareKey {
     fn build(&self) -> Vec<[u32; 2]> {
         let start = Instant::now();
         let n = self.n as usize;
-        let spectrum = match self.lens_settings() {
-            Some(settings) => psf::glare_kernel(&settings, n),
-            None => psf::gaussian_kernel(&psf::BLOOM_GAUSSIANS, self.region.y as f32, n),
+        let spectrum = match &self.source {
+            GlareSource::Lens { settings, .. } => psf::glare_kernel(settings, n),
+            GlareSource::Bloom => {
+                psf::gaussian_kernel(&psf::BLOOM_GAUSSIANS, self.region.y as f32, n)
+            }
         };
         let packed = pack_glare(&spectrum, n);
         debug!(
@@ -351,7 +353,6 @@ impl GlareKey {
 }
 
 /// How a lens's glare divides its light.
-#[derive(Clone, Copy, PartialEq, Debug)]
 struct GlareSplit {
     /// The share of each pixel's light that goes into the glare, at an intensity of 1.
     share: f32,
@@ -375,7 +376,11 @@ impl GlareSplit {
         let share = diffraction + halo;
         Self {
             share,
-            halo: if share > 0.0 { halo / share } else { 0.0 },
+            halo: if share > 0.0 && share.is_finite() {
+                halo / share
+            } else {
+                0.0
+            },
         }
     }
 }
@@ -431,7 +436,7 @@ impl GhostBuild {
                 let margin = blur_margin(n, size, region, radius);
                 packed.extend([margin, layer as u32]);
                 count += 1;
-                rows = rows.max(blur_rows(n, size, region) + 2 * margin);
+                rows = rows.max((blur_rows(n, size, region) + 2 * margin).min(size));
             }
             if count > 0 {
                 disks.push(DiskSpectra {
@@ -588,9 +593,9 @@ mod tests {
         }
     }
 
-    /// At f/8 the default glare matches real diffraction with about 3% of the light, whatever the
-    /// grid size. The starburst's light halves with the f-number. The halo's stays the same, at every
-    /// starburst size too.
+    /// The starburst's spikes match real diffraction on every grid and at every starburst size, and
+    /// their light halves with the f-number. The halo's light stays the same. At f/8 on the default
+    /// grid, the glare takes about 3% of the light.
     #[test]
     fn glare_split_follows_the_lens() {
         for n in [512, 1024, 2048] {
@@ -662,11 +667,12 @@ mod tests {
         }
     }
 
-    /// Writes the default glare PSF (or with `LF_ROUNDNESS`, `LF_HALO`, `LF_BLADES`, `LF_DUST` or
-    /// `LF_FNUMBER` set) for a 1920 x 1080 view, for checking the convolution against a reference
-    /// and for the report's figures. `out/psf-<LF_TAG or n>.f32` holds `n`, the image region's width
-    /// and height as little-endian u32, the fraction of light moved into glare as an f32, then
-    /// `n * n` RGB f32 texels with the PSF's centre at texel 0.
+    /// Writes the default glare PSF for a 1920 x 1080 view, for checking the convolution against a
+    /// reference and for the report's figures. `LF_EYE`, `LF_RES`, `LF_APERTURE=reflector`,
+    /// `LF_ROUNDNESS`, `LF_HALO`, `LF_BLADES`, `LF_DUST` and `LF_FNUMBER` change its settings.
+    /// `out/psf-<LF_TAG or n>.f32` holds `n`, the image region's width and height as little-endian
+    /// u32, the fraction of light moved into glare as an f32, then `n * n` RGB f32 texels with the
+    /// PSF's centre at texel 0.
     #[test]
     #[ignore = "writes a file"]
     fn dump_psf() {
@@ -701,14 +707,19 @@ mod tests {
         let n = fft_size(settings.resolution, 2048);
         let region = image_region(n, UVec2::new(1920, 1080));
         let key = GlareKey::new(&settings, n, region, None);
-        let glare = key.lens_settings().unwrap();
+        let GlareSource::Lens {
+            settings: glare, ..
+        } = &key.source
+        else {
+            panic!("the default glare is a lens's");
+        };
         let mut bytes = Vec::new();
         for v in [n, region.x, region.y] {
             bytes.extend_from_slice(&v.to_le_bytes());
         }
         // The fraction of light the plugin moves into glare at these settings.
         bytes.extend_from_slice(&key.share(settings.intensity).to_le_bytes());
-        bytes.extend_from_slice(bytemuck::cast_slice(&psf::glare_psf(&glare, n as usize)));
+        bytes.extend_from_slice(bytemuck::cast_slice(&psf::glare_psf(glare, n as usize)));
         std::fs::create_dir_all("out").unwrap();
         let tag = std::env::var("LF_TAG").unwrap_or_else(|_| n.to_string());
         std::fs::write(format!("out/psf-{tag}.f32"), bytes).unwrap();

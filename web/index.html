@@ -100,7 +100,7 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{ou
   <button id="toggle" type="button" aria-expanded="false" aria-controls="panel">Settings</button>
  </div>
  <div id="panel">
-  <label class="check"><input id="taa" type="checkbox" checked> Temporal antialiasing</label>
+  <label id="taa-row" class="check"><input id="taa" type="checkbox" checked> Temporal antialiasing</label>
   <label class="check" id="full-row"><input type="checkbox" id="full"> Full resolution</label>
   <label id="ssr-row" class="check"><input id="ssr" type="checkbox"> Screen-space reflections</label>
   <label id="metal-row" class="check"><input id="metal" type="checkbox"> Metallic red paint</label>
@@ -120,8 +120,9 @@ button:focus-visible,a:focus-visible,select:focus-visible,input:focus-visible{ou
 <script type="module">
 const scenes=[['studio','Showroom'],['neon','Neon'],['sun','Sunlit colonnade'],['night','Night street'],['points','Point sources']];
 const params=new URLSearchParams(location.search);
-const current=params.get('scene')||'studio';
-if(!params.get('scene')){params.set('scene',current);history.replaceState(null,'','?'+params);}
+// The engine reads the scene from the address too.
+if(!scenes.some(([id])=>id===params.get('scene'))){params.set('scene','studio');history.replaceState(null,'','?'+params);}
+const current=params.get('scene');
 const orbits={studio:'the car',neon:'the building',points:'the lights'};
 const how=touch=>orbits[current]?`Drag to circle ${orbits[current]}, ${touch?'pinch':'scroll'} to move in and out.`
   :touch?'Drag to look, use the stick to move.':'';
@@ -204,9 +205,10 @@ else{
   $('ssr').onchange=send;
   $('ssr-row').hidden=current!=='studio';
   $('taa').onchange=send;$('metal').onchange=send;$('fireflies').onchange=send;
-  const query=new URLSearchParams(location.search);
-  $('metal-row').hidden=!(current==='studio'||query.get('LF_SUNCAR')==='1');
-  $('metal').checked=query.get('LF_METALLIC')==='1';
+  // The point sources are never antialiased.
+  $('taa-row').hidden=current==='points';
+  $('metal-row').hidden=!(current==='studio'||params.get('LF_SUNCAR')==='1');
+  $('metal').checked=params.get('LF_METALLIC')==='1';
   // A preset sets the f-number and halo too. The lens shapes only the ghosts, so picking a
   // camera turns them back on, at their physical strength, if they were off.
   camera.onchange=()=>{

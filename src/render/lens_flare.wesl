@@ -1,6 +1,8 @@
 // Lens glare and ghosts by FFT convolution.
 //
 // Every frame:
+// 0. If needed, the image is made smaller first: `clamp_fireflies` halves it and dims lone bright
+//    pixels, and `shrink_columns` averages it down each grid cell's height when cells are large.
 // 1. `fft_rows_forward`: each row of the image region is averaged down from the HDR image and
 //    transformed. The grid is N x N with the image in its top left corner; the rest is zero,
 //    which keeps the circular convolution from wrapping light around the screen's edges, and
@@ -19,7 +21,7 @@
 //    kernel's spectrum, and transformed back, keeping only the image region's rows.
 // 4. `fft_rows_inverse_glare`: transforms those rows back, scales them by `intensity`, the glare's
 //    share of the light, and adds the ghosts. The result is the flare, one image the size of the
-//    region.
+//    region. On cameras with a jittered image, `settle.wesl` then averages it over frames.
 // 5. `composite.wesl`: the full resolution image keeps `1 - intensity` of its light and
 //    gets the flare added.
 //
@@ -102,6 +104,10 @@ struct Params {
 // blur grid's frequencies, complex, in half floats; how many rows past the image, above and below,
 // the blur reaches; and its layer.
 @group(0) @binding(6) var<storage, read> disk_kernel: array<u32>;
+// The image blurred by each aperture disk, over the whole grid.
+@group(0) @binding(7) var blurs: texture_2d_array<f32>;
+
+// What a pass writes, if not `data`: an image, or the blurs' layers.
 @group(1) @binding(0) var output: texture_storage_2d<rgba16float, write>;
 @group(1) @binding(0) var blur_layers: texture_storage_2d_array<rgba16float, write>;
 
@@ -203,9 +209,13 @@ var<workgroup> tile: array<vec2<u32>, BORDERED * BORDERED>;
 fn clamp_fireflies(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
     let corner_of_view = vec2<i32>(params.view.xy);
     let size = vec2<i32>(params.view.zw);
+    let last = size - 1;
     let origin = vec2<i32>(group.xy) * i32(TILE) - 1;
     for (var i = thread; i < BORDERED * BORDERED; i += THREADS) {
-        let q = clamp(origin + vec2<i32>(vec2(i % BORDERED, i / BORDERED)), vec2(0), size - 1);
+        // Past the view's edges, the image is mirrored about its outermost pixels. Repeating those
+        // pixels would make each its own neighbour, and a firefly on the edge would keep its light.
+        let p = origin + vec2<i32>(vec2(i % BORDERED, i / BORDERED));
+        let q = clamp(last - abs(last - abs(p)), vec2(0), last);
         let c = finite(textureLoad(source, corner_of_view + q, 0).rgb);
         tile[i] = vec2(pack2x16float(c.rg), pack2x16float(vec2(c.b, luminance(c))));
     }
@@ -245,10 +255,15 @@ const CELL_TOLERANCE: f32 = 0.05;
 // across (see `image_region`). Rounded to whole pixels when within a few percent: at sizes the
 // region doesn't divide exactly, such as 1366 x 768, the remainder would otherwise build up
 // across the screen and move the taps off the pixel corners. The last pixel or so of a row is
-// then left unread.
+// then left unread. An upscaler can render at any size, where rounding could move the far side of the
+// image by many pixels, and its glare with it. So the remainder, over the whole image, must also be
+// what rounding the region's size leaves: half a cell at most, and a pixel for the image's own size.
 fn cell_size(pixels: vec2<f32>) -> vec2<f32> {
-    let exact = pixels / vec2<f32>(params.region);
-    return select(exact, round(exact), abs(exact - round(exact)) < vec2(CELL_TOLERANCE));
+    let region = vec2<f32>(params.region);
+    let exact = pixels / region;
+    let whole = round(exact);
+    let tolerance = min(vec2(CELL_TOLERANCE), (0.5 * whole + 1.0) / region);
+    return select(exact, whole, abs(exact - whole) < tolerance);
 }
 
 // The part of `source` that holds the image, its corner then its size: the view's part of the
@@ -280,8 +295,9 @@ fn shrink_columns(@builtin(global_invocation_id) id: vec3<u32>) {
     }
     let cell = cell_size(pixels).y;
     let origin = f32(id.y) * cell;
-    // The 0.01 keeps rounding in `cell` from adding a tap.
-    let taps = u32(ceil(cell * 0.5 - 0.01));
+    // The 0.01 keeps rounding in `cell` from adding a tap. While a view that shrank still has its old
+    // kernel, a cell can be a tiny part of a pixel, and still needs one.
+    let taps = max(u32(ceil(cell * 0.5 - 0.01)), 1u);
     var color = vec3(0.0);
     var total = 0.0;
     for (var i = 0u; i < taps; i++) {
@@ -308,8 +324,8 @@ fn downsample(texel: vec2<u32>) -> vec4<f32> {
     // axis sits on a pixel's centre and reads that one pixel, weighted half as much.
     let cell = cell_size(pixels);
     let origin = vec2<f32>(texel) * cell;
-    // The 0.01 keeps rounding in `cell` from adding a tap.
-    let taps = vec2<u32>(ceil(cell * 0.5 - 0.01));
+    // The 0.01 keeps rounding in `cell` from adding a tap. At least one, as in `shrink_columns`.
+    let taps = max(vec2<u32>(ceil(cell * 0.5 - 0.01)), vec2(1u));
     var color = vec3(0.0);
     var total = 0.0;
     for (var j = 0u; j < taps.y; j++) {
@@ -347,9 +363,8 @@ fn fft_rows_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invo
     }
 }
 
-@compute @workgroup_size(256, 1, 1)
-fn fft_columns_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
-    let x = group.x;
+// Loads column `x` into `line` for `butterflies`. Rows below the image region are zero.
+fn load_column(x: u32, thread: u32) {
     for (var y = thread; y < N; y += THREADS) {
         var value = vec4(0.0);
         if y < params.region.y {
@@ -357,6 +372,12 @@ fn fft_columns_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_i
         }
         line[slot(y, LOG2_N)] = value;
     }
+}
+
+@compute @workgroup_size(256, 1, 1)
+fn fft_columns_forward(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_invocation_index) thread: u32) {
+    let x = group.x;
+    load_column(x, thread);
     butterflies(-1.0, thread, N);
     for (var y = thread; y < N; y += THREADS) {
         data[x * N + y] = line[y];
@@ -393,26 +414,14 @@ fn fft_columns_glare(@builtin(workgroup_id) group: vec3<u32>, @builtin(local_inv
     let xm = (N - x) % N;
     // Column `x`'s spectrum, held while the opposite column is transformed.
     var held: array<vec4<f32>, N / THREADS>;
-    for (var y = thread; y < N; y += THREADS) {
-        var value = vec4(0.0);
-        if y < params.region.y {
-            value = data[x * N + y];
-        }
-        line[slot(y, LOG2_N)] = value;
-    }
+    load_column(x, thread);
     butterflies(-1.0, thread, N);
     for (var j = 0u; j < N / THREADS; j++) {
         held[j] = line[thread + j * THREADS];
     }
     workgroupBarrier();
     // Columns 0 and N / 2 are their own opposites; they are simply transformed twice.
-    for (var y = thread; y < N; y += THREADS) {
-        var value = vec4(0.0);
-        if y < params.region.y {
-            value = data[xm * N + y];
-        }
-        line[slot(y, LOG2_N)] = value;
-    }
+    load_column(xm, thread);
     butterflies(-1.0, thread, N);
     // `line` now holds the opposite column's spectrum, in natural order.
     var opposite: array<vec4<f32>, N / THREADS>;
@@ -527,12 +536,12 @@ fn fft_rows_inverse_blur(@builtin(workgroup_id) group: vec3<u32>, @builtin(local
     let border = (vec2(N) - params.region) / 2u * H / N;
     for (var x = thread; x < H; x += THREADS) {
         let value = line[x] * (1.0 / f32(H));
-        textureStore(blur_layers, (vec2(x, y) + border) % H, layer, vec4(max(value.xyz, vec3(0.0)), 1.0));
+        // A blur overshoots slightly at the edges of a light, which can take the brightest past what
+        // a half float holds.
+        let color = clamp(value.xyz, vec3(0.0), vec3(MAX_HALF));
+        textureStore(blur_layers, (vec2(x, y) + border) % H, layer, vec4(color, 1.0));
     }
 }
-
-// The image blurred by each aperture disk, over the whole grid.
-@group(0) @binding(7) var blurs: texture_2d_array<f32>;
 
 // Reads blur `layer` at `p`, in the grid's texels from the image's centre.
 fn blur_sample(p: vec2<f32>, layer: u32) -> vec4<f32> {

@@ -17,7 +17,8 @@
 //!
 //! Settings are environment variables. On the web they are the page address's query parameters of
 //! the same names, but `scene` for `LF_SCENE`, and the web build never captures. A flag is `1` or
-//! `0`. An empty value counts as unset. A bad value is an error, or on the web, a warning.
+//! `0`. An empty value counts as unset, but for `LF_SHOTS`, where it is an error. A bad value is an
+//! error, or on the web, a warning. The web page's own controls override the settings they cover.
 //!
 //! ## Scene
 //!
@@ -25,7 +26,7 @@
 //! |---|---|---|
 //! | `LF_SCENE` | `points` (point sources on black, for measuring), `sun` (a low sun behind a colonnade), `night` (a street of lamps), `studio` (a car showroom) or `neon` (a building with neon signs) | `sun` |
 //! | `LF_POINT_SCALE` | `points`: scales the sources' brightness | 1 |
-//! | `LF_PILLARS` | `sun`: slides the camera close past the pillars | 0 |
+//! | `LF_PILLARS` | `sun`: starts the camera low and close to the pillars; with `LF_ANIMATE`, it slides past them | 0 |
 //! | `LF_SUNCAR` | `sun`: parks the showroom's car in the sun, and raises the sun | 0 |
 //! | `LF_METALLIC` | `studio`, `LF_SUNCAR`: metallic paint on the car | 0 |
 //! | `LF_LAMP=metres` | `studio`: the radius of the lamps' lenses | 0.07 |
@@ -36,23 +37,23 @@
 //!
 //! | Name | Meaning | Default |
 //! |---|---|---|
-//! | `LF_FOV=degrees` | vertical field of view | 40 |
+//! | `LF_FOV=degrees` | vertical field of view; a narrow window widens it | 40 |
 //! | `LF_STOPS=n` | `sun`, `neon`, `studio`: exposes n stops brighter | 0 |
 //! | `LF_TAA` | temporal antialiasing; always off in `points` | 1 |
 //! | `LF_DOF=metres[,f-number]` | depth of field, focused at that distance | off, f/1 |
 //! | `LF_MOTION_BLUR=shutter` | motion blur, with the shutter open for this share of a frame | off |
 //! | `LF_MOTION_BLUR_SAMPLES=n` | motion blur's samples; fast motion needs more | 8 |
 //! | `LF_MOTION_BLUR_BEVY` | uses Bevy's motion blur, as the web always does | 0 |
-//! | `LF_CAM=x,y,z`, `LF_LOOK=x,y,z` | `neon`, `studio`: the camera's position and the point it looks at; `studio` needs both | the scene's |
+//! | `LF_CAM=x,y,z`, `LF_LOOK=x,y,z` | `neon`, `studio`: the camera's position and the point it looks at; `studio` needs both. With the mouse, the camera starts from there but looks at the scene's subject | the scene's |
 //!
 //! ## Camera moves
 //!
-//! These replace the mouse and keyboard controls. When several are set, `LF_GLINT` comes first,
-//! then `LF_PAN`, `LF_DRIVE` and `LF_ANIMATE`.
+//! A move of the camera replaces the mouse and keyboard controls. When several are set, `LF_GLINT`
+//! comes first, then `LF_PAN`, `LF_DRIVE` and `LF_ANIMATE`.
 //!
 //! | Name | Meaning | Default |
 //! |---|---|---|
-//! | `LF_ANIMATE` | plays the scene's own camera move; in `points`, moves the sources instead | 0 |
+//! | `LF_ANIMATE` | plays the scene's own camera move; `points` moves its sources instead, and `night` has none | 0 |
 //! | `LF_T0=seconds` | starts the move this far in, to render a clip in pieces | 0 |
 //! | `LF_PAN=from,to,seconds,pitch` | turns the camera between two yaws, in degrees | off |
 //! | `LF_DRIVE=speed,yaw,pitch,height` | drives down a longer night street | off |
@@ -87,13 +88,13 @@
 //! | Name | Meaning | Default |
 //! |---|---|---|
 //! | `LF_PLAY` | opens a window, as with nothing set; can't be combined with capturing | 0 |
-//! | `LF_HEADLESS` | captures, without a window | 0 |
-//! | `LF_SHOTS=frames` | captures these frames: a comma-separated list with ranges, as in `30,60-90` | 30 |
+//! | `LF_HEADLESS` | captures the frames in `LF_SHOTS`, without a window | 0 |
+//! | `LF_SHOTS=frames` | captures these frames, without a window: a comma-separated list with ranges, as in `30,60-90` | 30 |
 //! | `LF_TAG` | the start of the captures' file names | the scene's name |
 //! | `LF_HDR` | captures the linear image before tonemapping, as `.hdr16`: width and height as little-endian u32, then rows of RGBA half floats | 0 |
 //! | `LF_SIZE=WxH` | the captures' size | 1920x1080 |
 //! | `LF_SPLIT` | `points`, capturing: splits the screen, with the lens flare on the left (`1`) or right (`2`) half only | off |
-//! | `LF_UNCAPPED` | `LF_HEADLESS`: no 60 fps cap, under which the GPU lowers its clock and timings swing | 0 |
+//! | `LF_UNCAPPED` | capturing: no 60 fps cap, under which the GPU lowers its clock and timings swing | 0 |
 //! | `LF_TIMING` | logs the effect's GPU time every 120 frames; needs the `timing` feature | 0 |
 //! | `LF_GPUQ_DEBUG` | prints the exchange with a `gpuq` daemon: see `gpu_queue.rs` | 0 |
 
@@ -135,13 +136,9 @@ fn main() -> AppExit {
         warn!("{warning}");
     }
     #[cfg(not(target_arch = "wasm32"))]
-    {
-        app.add_plugins(bevy_mb_reconstruction::ReconstructionMotionBlurPlugin::default());
-        if let Some(queue) = queue.clone() {
-            app.insert_resource(queue)
-                .add_systems(First, gpu_queue::take_turns);
-        }
-    }
+    app.add_plugins(bevy_mb_reconstruction::ReconstructionMotionBlurPlugin::default());
+    #[cfg(not(target_arch = "wasm32"))]
+    let queue = queue.and_then(|queue| queue.add_to(&mut app));
     add_example(&mut app, settings);
     let exit = app.run();
     // Hands the slot back once the app, and its use of the GPU, is gone.
@@ -190,8 +187,8 @@ fn default_plugins(settings: &Settings) -> PluginGroupBuilder {
     return web::page(plugins);
     #[cfg(not(target_arch = "wasm32"))]
     match &settings.capture {
-        Some(capture) if capture.headless => capture::without_window(plugins, capture.uncapped),
-        _ => plugins.set(WindowPlugin {
+        Some(capture) => capture::without_window(plugins, capture.uncapped),
+        None => plugins.set(WindowPlugin {
             primary_window: Some(Window {
                 title: format!("lens flare: {}", settings.scene.name()),
                 resolution: bevy::window::WindowResolution::new(1600, 900),
@@ -212,7 +209,6 @@ mod tests {
     #[test]
     fn schedules_build() {
         let capture = CaptureSettings {
-            headless: true,
             uncapped: false,
             shots: vec![30],
             tag: "test".into(),

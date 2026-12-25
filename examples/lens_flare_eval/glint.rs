@@ -232,7 +232,9 @@ pub fn glint_camera(
     mut cameras: Query<&mut Transform, With<Camera3d>>,
     mut found: Local<Option<Reflection>>,
 ) {
-    let (Some(shot), Some(frame)) = (settings.glint, frame.scene_frame()) else {
+    let (Some(shot), Some(count), Some(t)) =
+        (settings.glint, frame.scene_frame(), frame.scene_time())
+    else {
         return;
     };
     let beam = Beam::new(settings.scene, shot.lamp);
@@ -245,13 +247,13 @@ pub fn glint_camera(
         rays.reflect(&beam, beam.center())
     };
     let Some(reflection) = reflection else {
-        if frame.is_multiple_of(30) {
-            info!("frame {frame}: no glint yet");
+        if count.is_multiple_of(30) {
+            info!("frame {count}: no glint yet");
         }
         return;
     };
     // It sets off half a second in, while temporal antialiasing settles.
-    let s = ((frame as f32 / 60.0 - 0.5) / shot.seconds.max(0.01)).clamp(0.0, 1.0);
+    let s = ((t - 0.5) / shot.seconds.max(0.01)).clamp(0.0, 1.0);
     let pose = shot.camera(settings.sink.unwrap_or_default(), reflection, s);
     for mut transform in &mut cameras {
         *transform = pose;

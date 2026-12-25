@@ -19,7 +19,7 @@
 use std::f32::consts::PI;
 
 use bevy::{
-    math::{FloatPow, UVec2, Vec4, ops},
+    math::{FloatPow, Mat2, UVec2, Vec2, Vec4, mat2, ops, vec2},
     reflect::{Reflect, std_traits::ReflectDefault},
 };
 
@@ -28,9 +28,10 @@ use bevy::{
 #[reflect(Debug, Clone, PartialEq)]
 pub struct LensSurface {
     /// Radius of curvature in mm, positive when the centre of curvature is behind the surface.
-    /// `0.0` is flat.
+    /// `0.0` is flat, and so is infinity.
     pub radius: f32,
-    /// Distance to the next surface along the axis, in mm.
+    /// Distance to the next surface along the axis, in mm. The last surface's isn't used: the
+    /// sensor is put where the lens focuses light from infinity.
     pub thickness: f32,
     /// Refractive index (d line, 587.6 nm) of the medium after the surface. `1.0` is air.
     pub n_d: f32,
@@ -69,7 +70,7 @@ impl LensSurface {
 #[derive(Clone, Copy, Debug, PartialEq, Reflect)]
 #[reflect(Debug, Clone, PartialEq)]
 pub enum Coating {
-    /// Bare glass, as on lenses before the 1940s: about 4 to 6% reflected at each air-glass
+    /// Bare glass, as on lenses before the 1940s: about 4 to 8% reflected at each air-glass
     /// surface, so the ghosts are bright and untinted.
     None,
     /// A single layer a quarter of a wavelength thick, which reflects least at `wavelength`
@@ -94,6 +95,13 @@ impl Coating {
 /// A lens whose internal reflections make the ghosts: its surfaces from front to back, which of
 /// them is the aperture stop, and the coating on its air-glass surfaces.
 ///
+/// The sensor is taken to be the size that gives the camera's field of view, so any design works
+/// with any field of view, and only the proportions of a design matter. A design that forms no image
+/// makes no ghosts.
+///
+/// Each pair of surfaces on the same side of the stop makes a ghost, and the 32 brightest are drawn.
+/// Pairs on opposite sides of the stop are left out.
+///
 /// Use one of the built-in designs, or describe your own from a prescription, for example from
 /// a lens patent:
 ///
@@ -115,7 +123,7 @@ pub struct LensDesign {
     /// The refracting surfaces in order from the front, including the stop.
     pub surfaces: Vec<LensSurface>,
     /// The index in [`surfaces`](Self::surfaces) of the aperture stop. The stop reflects
-    /// nothing.
+    /// nothing. There are no ghosts if it is out of range.
     pub stop: usize,
     /// The coating on every surface between air and glass.
     pub coating: Coating,
@@ -285,11 +293,15 @@ fn index(n_d: f32, v_d: f32, wavelength: f32) -> f32 {
 }
 
 /// Reflectance at normal incidence of the boundary between media `n1` and `n2`. Boundaries
-/// between air and another medium carry `coating`.
+/// between air and another medium carry `coating`. An opening in air has no glass to coat, and
+/// reflects nothing.
 fn reflectance(n1: f32, n2: f32, wavelength: f32, coating: Coating) -> f32 {
-    let air = (n1 - 1.0).abs() < 1e-4 || (n2 - 1.0).abs() < 1e-4;
+    // Wide enough for the index of real air, 1.0003.
+    let is_air = |n: f32| (n - 1.0).abs() < 1e-3;
     let (film, design) = match coating {
-        Coating::QuarterWave { index, wavelength } if air => (index, wavelength),
+        Coating::QuarterWave { index, wavelength } if is_air(n1) != is_air(n2) => {
+            (index, wavelength)
+        }
         _ => return ((n1 - n2) / (n1 + n2)).squared(),
     };
     let r01 = (n1 - film) / (n1 + film);
@@ -303,46 +315,21 @@ fn reflectance(n1: f32, n2: f32, wavelength: f32, coating: Coating) -> f32 {
     num / den
 }
 
-/// A paraxial ray: height and slope (dy/dz), in mm.
-#[derive(Clone, Copy, Debug)]
-struct Ray {
-    y: f32,
-    u: f32,
+// Ray transfer matrices, for a ray as (height in mm, slope dy/dz).
+
+fn translation(dz: f32) -> Mat2 {
+    mat2(vec2(1.0, 0.0), vec2(dz, 1.0))
 }
 
-/// The two rays that span every paraxial ray: one entering at height 1 and slope 0, one at
-/// height 0 and slope 1. Any ray is a combination of them, so tracing both gives the path's
-/// matrix.
-#[derive(Clone, Copy, Debug)]
-struct Basis([Ray; 2]);
+/// From index `n1` into `n2` at a surface of curvature `c`. In terms of slopes along z, this is the
+/// same in either direction of travel.
+fn refraction(c: f32, n1: f32, n2: f32) -> Mat2 {
+    mat2(vec2(1.0, -c * (n2 - n1) / n2), vec2(0.0, n1 / n2))
+}
 
-impl Basis {
-    const IDENTITY: Self = Self([Ray { y: 1.0, u: 0.0 }, Ray { y: 0.0, u: 1.0 }]);
-
-    fn translate(&mut self, dz: f32) {
-        for ray in &mut self.0 {
-            ray.y += ray.u * dz;
-        }
-    }
-
-    /// Refraction from index `n1` into `n2` at a surface of curvature `c`. In terms of slopes
-    /// along z, this is the same in either direction of travel.
-    fn refract(&mut self, c: f32, n1: f32, n2: f32) {
-        for ray in &mut self.0 {
-            ray.u = (n1 * ray.u - ray.y * c * (n2 - n1)) / n2;
-        }
-    }
-
-    /// Reflection at a surface of curvature `c`.
-    fn reflect(&mut self, c: f32) {
-        for ray in &mut self.0 {
-            ray.u = -ray.u - 2.0 * c * ray.y;
-        }
-    }
-
-    fn heights(&self) -> [f32; 2] {
-        self.0.map(|ray| ray.y)
-    }
+/// At a surface of curvature `c`.
+fn reflection(c: f32) -> Mat2 {
+    mat2(vec2(1.0, -2.0 * c), vec2(0.0, -1.0))
 }
 
 /// What a light path does at a surface.
@@ -365,10 +352,11 @@ struct Reflections {
 
 /// A light path traced through the whole lens.
 struct TracedPath {
-    /// The heights of the basis rays at the stop, on the first pass through it.
-    at_stop: [f32; 2],
-    /// The basis rays as they leave the last surface.
-    exit: Basis,
+    /// The heights at the stop, on the first pass through it, of the rays that enter the lens at
+    /// (height 1, slope 0) and (height 0, slope 1).
+    at_stop: Vec2,
+    /// The path's matrix, up to the last surface. Its columns are those two rays as they leave it.
+    exit: Mat2,
     /// The largest height at the front surface of light from straight ahead that clears every
     /// surface on the path but the stop.
     entry: f32,
@@ -378,12 +366,10 @@ impl TracedPath {
     /// How a ray's height at the stop (`t`) and its angle (`θ`) map to its height on a sensor
     /// `distance` behind the last surface, `y = a t + b θ`. Returns `(a, b)`.
     fn stop_to_sensor(&self, distance: f32) -> (f32, f32) {
-        let mut sensor = self.exit;
-        sensor.translate(distance);
         // The basis rays are (height 1, slope 0) and (height 0, slope 1) at the front surface:
         // y_stop = p y0 + q θ, y_sensor = r y0 + s θ. Eliminate y0.
-        let [p, q] = self.at_stop;
-        let [r, s] = sensor.heights();
+        let [p, q] = self.at_stop.to_array();
+        let [r, s] = (translation(distance) * self.exit).row(0).to_array();
         (r / p, s - r * q / p)
     }
 }
@@ -447,31 +433,32 @@ impl Layout {
                 .collect(),
         };
 
-        let mut basis = Basis::IDENTITY;
+        let mut path = Mat2::IDENTITY;
         let mut z = 0.0;
         let mut at_stop = None;
         let mut entry = f32::MAX;
         for (i, step) in steps {
-            basis.translate(self.z[i] - z);
+            path = translation(self.z[i] - z) * path;
             z = self.z[i];
             if i == self.stop {
                 // The f-number sets how far the stop opens, so it doesn't limit `entry`.
-                at_stop.get_or_insert(basis.heights());
+                at_stop.get_or_insert(path.row(0));
             } else {
-                let height = basis.0[0].y.abs().max(1e-6);
+                let height = path.x_axis.x.abs().max(1e-6);
                 entry = entry.min(self.semi_diameter[i] / height);
             }
             let (curvature, before, after) = (self.curvature[i], self.n_before[i], self.n_after[i]);
-            match step {
-                Step::Forward => basis.refract(curvature, before, after),
-                Step::Backward => basis.refract(curvature, after, before),
-                Step::Reflect => basis.reflect(curvature),
-            }
+            let surface = match step {
+                Step::Forward => refraction(curvature, before, after),
+                Step::Backward => refraction(curvature, after, before),
+                Step::Reflect => reflection(curvature),
+            };
+            path = surface * path;
         }
         TracedPath {
             // Every path crosses every surface.
             at_stop: at_stop.unwrap_or_default(),
-            exit: basis,
+            exit: path,
             entry,
         }
     }
@@ -479,8 +466,8 @@ impl Layout {
     /// The paraxial focus of light from infinity, as a distance behind the last surface: where a
     /// ray that enters parallel to the axis crosses it. `None` if it leaves parallel too.
     fn focus(&self) -> Option<f32> {
-        let [parallel, _] = self.trace(None).exit.0;
-        let distance = -parallel.y / parallel.u;
+        let parallel = self.trace(None).exit.x_axis;
+        let distance = -parallel.x / parallel.y;
         distance.is_finite().then_some(distance)
     }
 }
@@ -585,11 +572,13 @@ struct Candidate {
 }
 
 impl Candidate {
-    fn is_finite(&self) -> bool {
-        [self.scale, self.radius, self.gain]
-            .as_flattened()
-            .iter()
-            .all(|v| v.is_finite())
+    /// Whether it has any light, and a size and place that can be drawn.
+    fn is_visible(&self) -> bool {
+        self.peak() > 0.0
+            && [self.scale, self.radius, self.gain]
+                .as_flattened()
+                .iter()
+                .all(|v| v.is_finite())
     }
 
     /// Its brightness per unit area.
@@ -632,7 +621,7 @@ impl GhostSetup {
                     continue;
                 }
                 let candidate = self.trace_ghost(image, &layouts, Reflections { first, second });
-                if candidate.is_finite() {
+                if candidate.is_visible() {
                     candidates.push(candidate);
                 }
             }
@@ -845,6 +834,23 @@ mod tests {
         let mut lens = LensDesign::default();
         lens.surfaces[lens.stop].diameter = 0.0;
         assert_no_ghosts(lens, 8.0);
+    }
+
+    #[test]
+    fn a_stop_out_of_range_has_no_ghosts() {
+        let mut lens = LensDesign::default();
+        lens.stop = lens.surfaces.len();
+        assert_no_ghosts(lens, 8.0);
+    }
+
+    /// Prescriptions often list openings besides the stop, which have no glass to reflect light.
+    #[test]
+    fn an_opening_in_air_makes_no_ghosts() {
+        let glass = LensDesign::default();
+        let mut opening = glass.clone();
+        opening.surfaces.push(LensSurface::air(0.0, 0.0, 20.0));
+        let count = |lens| ghosts_of(lens, 8.0).ghosts.len();
+        assert_eq!(count(opening), count(glass));
     }
 
     #[test]

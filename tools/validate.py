@@ -24,7 +24,6 @@ from scipy.ndimage import map_coordinates
 from scipy.signal import fftconvolve
 
 
-
 def load_hdr16(path):
     raw = open(path, "rb").read()
     w, h = np.frombuffer(raw[:8], "<u4")

@@ -2,7 +2,7 @@
 //! input rather than snapping, and stay inside the scene.
 
 use bevy::{
-    input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll},
+    input::mouse::{AccumulatedMouseMotion, AccumulatedMouseScroll, MouseScrollPixelsPerLine},
     math::ops,
     prelude::*,
 };
@@ -92,10 +92,13 @@ fn fly(
     buttons: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
+    pixels_per_line: Res<MouseScrollPixelsPerLine>,
     gesture: Res<Gesture>,
     mut cameras: Query<(&mut Transform, &mut Fly)>,
 ) {
     let dt = time.delta_secs();
+    // Trackpads and browsers scroll in pixels.
+    let scroll = scroll.to_lines(&pixels_per_line).delta.y;
     for (mut transform, mut fly) in &mut cameras {
         let (mut current, mut target) = fly.look.unwrap_or_else(|| {
             let (yaw, pitch, _) = transform.rotation.to_euler(EulerRot::YXZ);
@@ -111,8 +114,8 @@ fn fly(
         fly.look = Some((current, target));
         transform.rotation = Quat::from_euler(EulerRot::YXZ, current.x, current.y, 0.0);
 
-        fly.speed = (fly.speed * ops::exp(scroll.delta.y * 0.1)).clamp(0.1, 100.0);
-        let fast = if keys.pressed(KeyCode::ShiftLeft) {
+        fly.speed = (fly.speed * ops::exp(scroll * 0.1)).clamp(0.1, 100.0);
+        let fast = if keys.any_pressed([KeyCode::ShiftLeft, KeyCode::ShiftRight]) {
             4.0
         } else {
             1.0
@@ -224,10 +227,13 @@ fn orbit(
     buttons: Res<ButtonInput<MouseButton>>,
     motion: Res<AccumulatedMouseMotion>,
     scroll: Res<AccumulatedMouseScroll>,
+    pixels_per_line: Res<MouseScrollPixelsPerLine>,
     gesture: Res<Gesture>,
     mut cameras: Query<(&mut Transform, &mut Orbit)>,
 ) {
     let dt = time.delta_secs();
+    // Trackpads and browsers scroll in pixels.
+    let scroll = scroll.to_lines(&pixels_per_line).delta.y;
     for (mut transform, mut orbit) in &mut cameras {
         let limits = orbit.limits;
         let (mut current, mut target) = orbit.view.unwrap_or_else(|| {
@@ -240,7 +246,7 @@ fn orbit(
         }
         target.x -= gesture.drag.x * 0.008;
         target.y += gesture.drag.y * 0.006;
-        target.z *= ops::exp(-scroll.delta.y * 0.1 - gesture.pinch);
+        target.z *= ops::exp(-scroll * 0.1 - gesture.pinch);
         target = limits.clamp(target);
         // Most of the way in about a tenth of a second.
         current = limits.clamp(current.lerp(target, ease(18.0, dt)));

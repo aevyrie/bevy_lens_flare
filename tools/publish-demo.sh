@@ -19,6 +19,7 @@ rm "$stage/index.html.bak"
 for m in free_1975_porsche_911_930_turbo hw_4_cyberpunk_sci-fi_building; do
     cp "assets/scenes/$m.glb" "$stage/assets/scenes/"
 done
+cp -R assets/masks "$stage/assets/"
 tar -czf target-web/demo-site.tar.gz -C "$stage" .
 gh release view demo >/dev/null 2>&1 || gh release create demo --title "Web demo" \
     --notes "The WebGPU demo's built files, unpacked into the report site's /demo/ by the Pages workflow."

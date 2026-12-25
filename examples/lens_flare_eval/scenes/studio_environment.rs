@@ -210,7 +210,7 @@ impl RadianceMap {
         let lod = lod.clamp(0.0, (MIPS - 3) as f32);
         let mip = lod.floor() as u32;
         let part = lod - mip as f32;
-        if part > 0.0 && mip + 1 < MIPS {
+        if part > 0.0 {
             self.sample_mip(face, uv, mip) * (1.0 - part)
                 + self.sample_mip(face, uv, mip + 1) * part
         } else {

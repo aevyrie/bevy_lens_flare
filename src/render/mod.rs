@@ -12,13 +12,13 @@ mod uniforms;
 
 use bevy::{
     app::{App, PostUpdate},
-    asset::embedded_asset,
+    asset::{AssetEventSystems, embedded_asset},
     camera::{Camera3d, Projection},
     core_pipeline::schedule::Core3d,
     ecs::{
         component::Component,
         entity::Entity,
-        query::{Or, QueryItem, With},
+        query::{QueryItem, With},
         schedule::{IntoScheduleConfigs, Schedules},
         system::{Commands, Query},
     },
@@ -60,14 +60,13 @@ const SMALLEST_GRID: u32 = 512;
 
 /// The workgroup memory that the `n` grid needs: one row or column, 16 bytes a texel. On the
 /// smallest grid, `clamp_fireflies` needs a little more.
-const fn workgroup_memory(n: u32) -> u32 {
-    let line = n * 16;
-    let tile = 34 * 34 * 8;
-    if line > tile { line } else { tile }
+fn workgroup_memory(n: u32) -> u32 {
+    (n * 16).max(34 * 34 * 8)
 }
 
 /// [`LensFlare`] and the camera's vertical field of view, in the render world.
 #[derive(Component, Clone)]
+#[require(ViewUniforms)]
 pub struct ExtractedLensFlare {
     pub(crate) settings: LensFlare,
     vertical_fov: f32,
@@ -110,7 +109,8 @@ pub(crate) fn build(app: &mut App) {
     app.add_plugins(ExtractComponentPlugin::<LensFlare>::default());
     if app.get_sub_app(RenderApp).is_some() {
         app.init_resource::<ApertureMasks>()
-            .add_systems(PostUpdate, update_aperture_masks)
+            // Reads this frame's image events, so an image is not read again on the next frame.
+            .add_systems(PostUpdate, update_aperture_masks.after(AssetEventSystems))
             .add_plugins(ExtractResourcePlugin::<ApertureMasks>::default());
     }
 }
@@ -192,10 +192,7 @@ fn unsupported(adapter: &RenderAdapter, device: &RenderDevice) -> Option<&'stati
 
 /// Drops buffers and textures that belong to an earlier render device. `RenderStartup` runs again
 /// when a lost device is replaced.
-fn forget_gpu_state(
-    mut commands: Commands,
-    views: Query<Entity, Or<(With<ViewKernels>, With<ViewHistory>)>>,
-) {
+fn forget_gpu_state(mut commands: Commands, views: Query<Entity, With<ExtractedLensFlare>>) {
     for entity in &views {
         commands
             .entity(entity)

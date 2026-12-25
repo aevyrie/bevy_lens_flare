@@ -19,13 +19,14 @@ use bevy::{
         resource::Resource,
         system::{Commands, Query, Res},
     },
+    image::ToExtents,
     math::UVec2,
     render::{
         camera::TemporalJitter,
         render_resource::{
             BindGroup, BindGroupEntries, BindGroupLayoutDescriptor, BindGroupLayoutEntries,
-            CachedComputePipelineId, ComputePipeline, ComputePipelineDescriptor, Extent3d,
-            PipelineCache, ShaderStages, StorageTextureAccess, TextureDescriptor, TextureDimension,
+            CachedComputePipelineId, ComputePipeline, ComputePipelineDescriptor, PipelineCache,
+            ShaderStages, StorageTextureAccess, TextureDescriptor, TextureDimension,
             TextureSampleType, TextureUsages, TextureView, TextureViewDescriptor, UniformBuffer,
             binding_types::{texture_2d, texture_storage_2d, uniform_buffer},
         },
@@ -61,11 +62,7 @@ impl ViewHistory {
             render_device
                 .create_texture(&TextureDescriptor {
                     label: Some("lens_flare_history"),
-                    size: Extent3d {
-                        width: size.x,
-                        height: size.y,
-                        depth_or_array_layers: 1,
-                    },
+                    size: size.to_extents(),
                     mip_level_count: 1,
                     sample_count: 1,
                     dimension: TextureDimension::D2,
